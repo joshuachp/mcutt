@@ -17,13 +17,10 @@ fn mqtt_3_8_1_1_subscribe_reserved_flags() {
         let (_broker, client, mut peer) = default_client();
 
         client
-            .subscribe(&SubscribeBuilder::with_topic(
-                pkid(1),
-                &SubscribeFilter {
-                    topic: "a/b",
-                    qos: RequestedQos::AtMostOnce,
-                },
-            ))
+            .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+                topic: "a/b",
+                qos: RequestedQos::AtMostOnce,
+            }))
             .unwrap();
 
         let pkt = peer.expect_packet("SUBSCRIBE");
@@ -48,9 +45,7 @@ fn mqtt_3_8_3_1_filters_are_utf8_strings() {
             },
         ];
 
-        client
-            .subscribe(&SubscribeBuilder::new(pkid(1), &filters))
-            .unwrap();
+        client.subscribe(SubscribeBuilder::new(&filters)).unwrap();
 
         let pkt = peer.expect_packet("SUBSCRIBE");
         let mut c = pkt.cursor();
@@ -69,16 +64,12 @@ fn mqtt_3_8_3_1_filter_null_char_rejected() {
     timed(|| {
         let (_broker, client, mut peer) = default_client();
 
-        let res = client.subscribe(&SubscribeBuilder::with_topic(
-            pkid(1),
-            &SubscribeFilter {
-                topic: "a/\0",
-                qos: RequestedQos::AtMostOnce,
-            },
-        ));
+        let res = client.subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+            topic: "a/\0",
+            qos: RequestedQos::AtMostOnce,
+        }));
 
-        assert!(res.is_err());
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, "must be rejected");
     });
 }
 
@@ -88,13 +79,9 @@ fn mqtt_3_8_3_3_empty_subscribe_rejected() {
     timed(|| {
         let (_broker, client, mut peer) = default_client();
 
-        let res = client.subscribe(&SubscribeBuilder::new(pkid(1), &[]));
+        let res = client.subscribe(SubscribeBuilder::new(&[]));
 
-        assert!(
-            res.is_err(),
-            "SUBSCRIBE without filters is a protocol violation"
-        );
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, "SUBSCRIBE without filters is a protocol violation");
     });
 }
 
@@ -119,9 +106,7 @@ fn mqtt_3_8_3_4_requested_qos_byte() {
             },
         ];
 
-        client
-            .subscribe(&SubscribeBuilder::new(pkid(1), &filters))
-            .unwrap();
+        client.subscribe(SubscribeBuilder::new(&filters)).unwrap();
 
         let pkt = peer.expect_packet("SUBSCRIBE");
         let mut c = pkt.cursor();
@@ -133,6 +118,35 @@ fn mqtt_3_8_3_4_requested_qos_byte() {
             assert_eq!(qos & 0b1111_1100, 0, "reserved bits must be zero");
             assert_eq!(qos, exp);
         }
+    });
+}
+
+/// [MQTT-3.9.3-2] A SUBACK with a reserved return code MUST close the Network Connection.
+#[rstest::rstest]
+#[case::qos3(0x03)]
+#[case::reserved(0x7F)]
+#[case::failure_bits(0x81)]
+fn mqtt_3_9_3_2_received_reserved_return_code_closes_connection(#[case] code: u8) {
+    use mcutt::sync::Receiver;
+
+    timed(move || {
+        let (_broker, mut client, mut peer) = default_client();
+
+        let pkid = client
+            .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+                topic: "a/b",
+                qos: RequestedQos::AtMostOnce,
+            }))
+            .unwrap();
+        peer.expect_packet("SUBSCRIBE");
+
+        peer.send(&suback(pkid.get(), &[code]));
+
+        assert!(
+            client.recv().is_err(),
+            "SUBACK return code {code:#04x} must be rejected"
+        );
+        peer.assert_closed();
     });
 }
 

@@ -4,7 +4,7 @@
 //! broker over a loopback TCP socket. Every packet the client sends is decoded here, independently
 //! from the crate internals.
 
-#![allow(dead_code, unused_macros, unused_imports)]
+#![allow(dead_code, unused_macros)]
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -12,8 +12,10 @@ use std::num::NonZero;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mcutt::sync::Connection;
+use mcutt::sync::{Connection, Receiver};
 use mcutt::v3::packets::connect::builder::ConnectBuilder;
+use mcutt::v3::packets::publish::PublishAck;
+use mcutt::v3::packets::publish::builder::PublishQos;
 
 /// Declares ignored tests for statements that only apply to an MQTT Server.
 ///
@@ -47,7 +49,10 @@ pub type Client = Connection<mio::net::TcpStream>;
 /// Default timeout to wait for a packet from the client.
 pub const WAIT: Duration = Duration::from_millis(1000);
 /// Short timeout used to check that nothing was sent.
-pub const SHORT: Duration = Duration::from_millis(300);
+///
+/// The client is synchronous: anything it sends is already written to the loopback socket when
+/// the call returns, so a short wait is enough.
+pub const SHORT: Duration = Duration::from_millis(50);
 /// Timeout for a whole networked test.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout passed to [`Connection::create`].
@@ -58,12 +63,13 @@ pub fn pkid(id: u16) -> NonZero<u16> {
     NonZero::new(id).expect("pkid must be non zero")
 }
 
-/// Runs the test body in a separate thread, failing if it doesn't complete in time.
+/// Runs the test body in a separate thread, failing if it doesn't complete in [`TEST_TIMEOUT`].
 ///
 /// A hang in the library (e.g. a `recv` that never returns) becomes a test failure.
-pub fn run_with_timeout<F>(timeout: Duration, f: F)
+pub fn timed<T, F>(f: F) -> T
 where
-    F: FnOnce() + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
 {
     struct Done(mpsc::Sender<()>);
 
@@ -81,22 +87,13 @@ where
         f()
     });
 
-    match rx.recv_timeout(timeout) {
-        Ok(()) => {
-            if let Err(payload) = handle.join() {
-                std::panic::resume_unwind(payload);
-            }
-        }
-        Err(_) => panic!("test timed out after {timeout:?} (the client probably hung)"),
+    if rx.recv_timeout(TEST_TIMEOUT).is_err() {
+        panic!("test timed out after {TEST_TIMEOUT:?} (the client probably hung)");
     }
-}
 
-/// Shorthand for [`run_with_timeout`] with the default [`TEST_TIMEOUT`].
-pub fn timed<F>(f: F)
-where
-    F: FnOnce() + Send + 'static,
-{
-    run_with_timeout(TEST_TIMEOUT, f)
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
 /// Mock MQTT broker listening on the loopback.
@@ -124,8 +121,8 @@ impl MockBroker {
     }
 
     /// Creates a client connected at the TCP level, without sending the CONNECT.
-    pub fn client(&self, timeout: Duration) -> (Client, MockPeer) {
-        let client = Connection::create(self.addr(), timeout).expect("client connection");
+    pub fn client(&self) -> (Client, MockPeer) {
+        let client = Connection::create(self.addr(), CONN_TIMEOUT).expect("client connection");
         let peer = self.accept();
 
         (client, peer)
@@ -256,6 +253,13 @@ impl MockPeer {
         }
     }
 
+    /// Asserts the client refused to send a packet: the call failed and nothing was written.
+    pub fn assert_rejected<T, E>(&mut self, res: Result<T, E>, what: impl std::fmt::Display) {
+        assert!(res.is_err(), "{what}");
+
+        self.assert_no_packet(SHORT);
+    }
+
     /// Asserts the client closed the network connection.
     pub fn assert_closed(&mut self) {
         assert!(
@@ -292,16 +296,8 @@ enum ReadError {
 ///
 /// The broker answers with a successful CONNACK.
 pub fn connected(builder: ConnectBuilder<'_>) -> (MockBroker, Client, MockPeer, RawPacket) {
-    connected_with_timeout(builder, CONN_TIMEOUT)
-}
-
-/// Same as [`connected`] but with a custom timeout for the connection.
-pub fn connected_with_timeout(
-    builder: ConnectBuilder<'_>,
-    timeout: Duration,
-) -> (MockBroker, Client, MockPeer, RawPacket) {
     let broker = MockBroker::new();
-    let (mut client, mut peer) = broker.client(timeout);
+    let (mut client, mut peer) = broker.client();
 
     // Write the CONNACK before the CONNECT is sent, the bytes will wait in the socket buffer.
     peer.send(&connack(false, 0));
@@ -324,6 +320,59 @@ pub fn default_client() -> (MockBroker, Client, MockPeer) {
 
     (broker, client, peer)
 }
+
+/// The broker sends the bytes: the client MUST reject them and close the Network Connection.
+pub fn assert_rejected_and_closed(bytes: Vec<u8>) {
+    timed(move || {
+        let (_broker, mut client, mut peer) = default_client();
+
+        peer.send(&bytes);
+
+        assert!(
+            client.recv().is_err(),
+            "the client must reject the packet: {bytes:02x?}"
+        );
+        peer.assert_closed();
+    });
+}
+
+/// Receives a PUBLISH, returning its topic and payload.
+pub fn recv_publish(client: &mut Client) -> (String, Vec<u8>, Option<PublishAck>) {
+    use mcutt::sync::Receiver;
+    use mcutt::v3::packets::packet::Packet;
+
+    let pkt = client.recv().expect("recv PUBLISH");
+
+    let Packet::Publish(p) = pkt else {
+        panic!("expected PUBLISH, got {pkt}");
+    };
+
+    (p.topic().to_string(), p.payload().to_vec(), p.ack())
+}
+
+/// Acknowledges a received PUBLISH as the application, if it has QoS 1 or 2.
+pub fn ack_publish(client: &Client, ack: Option<PublishAck>) {
+    use mcutt::sync::Sender;
+
+    if let Some(ack) = ack {
+        client.ack(ack).expect("ack PUBLISH");
+    }
+}
+
+/// Receives a PUBLISH and acknowledges it as the application, returning the topic and payload.
+pub fn recv_and_ack(client: &mut Client) -> (String, Vec<u8>) {
+    let (topic, payload, ack) = recv_publish(client);
+
+    ack_publish(client, ack);
+
+    (topic, payload)
+}
+
+/// QoS 1 for a first delivery.
+pub const QOS1: PublishQos = PublishQos::AtLeastOnce { dup: false };
+
+/// QoS 2 for a first delivery.
+pub const QOS2: PublishQos = PublishQos::ExactlyOnce { dup: false };
 
 /// Packet received from the client.
 #[derive(Clone, PartialEq, Eq)]
@@ -621,10 +670,15 @@ pub fn recv_until_sentinel(client: &mut Client) -> Vec<Received> {
 
         match pkt {
             Packet::Publish(p) if p.topic() == SENTINEL => return out,
-            Packet::Publish(p) => out.push(Received::Publish {
-                topic: p.topic().to_string(),
-                payload: p.payload().to_vec(),
-            }),
+            Packet::Publish(p) => {
+                out.push(Received::Publish {
+                    topic: p.topic().to_string(),
+                    payload: p.payload().to_vec(),
+                });
+
+                let ack = p.ack();
+                ack_publish(client, ack);
+            }
             other => out.push(Received::Other(other.to_string())),
         }
     }

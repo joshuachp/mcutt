@@ -40,7 +40,12 @@ impl<B: ?Sized> FixedHeader<B> {
 
     fn validate_type_flags(pk_type: ControlPacketType, flags: TypeFlags) -> Result<(), Error> {
         match pk_type {
-            ControlPacketType::Publish => {}
+            ControlPacketType::Publish => {
+                // A PUBLISH MUST NOT have both QoS bits set [MQTT-3.3.1-4]
+                if flags.contains(TypeFlags::PUBLISH_QOS_1 | TypeFlags::PUBLISH_QOS_2) {
+                    return Err(Error::new(ErrorKind::Invalid, "PUBLISH QoS 3"));
+                }
+            }
             ControlPacketType::PubRel => {
                 if flags != TypeFlags::PUBREL {
                     return Err(Error::new(ErrorKind::Invalid, "pubrel flags"));
@@ -421,6 +426,23 @@ bitflags! {
         const SUBSCRIBE = 0b0000_0010;
         /// Reserved non zero flags for UNSUBSCRIBE
         const UNSUBSCRIBE = 0b0000_0010;
+    }
+}
+
+impl TypeFlags {
+    /// Returns the QoS of the PUBLISH flags.
+    ///
+    /// QoS 3 is rejected when the fixed header is validated.
+    pub(crate) fn publish_qos(self) -> crate::v3::packets::Qos {
+        use crate::v3::packets::Qos;
+
+        if self.contains(Self::PUBLISH_QOS_2) {
+            Qos::ExactlyOnce
+        } else if self.contains(Self::PUBLISH_QOS_1) {
+            Qos::AtLeastOnce
+        } else {
+            Qos::AtMostOnce
+        }
     }
 }
 

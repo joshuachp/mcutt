@@ -13,14 +13,14 @@ use self::common::*;
 
 /// [MQTT-3.3.1-1] The DUP flag MUST be set to 1 when re-delivering a PUBLISH.
 #[rstest]
-#[case::qos1(PublishQos::AtLeastOnce { dup: true, pkid: pkid(1) }, 1)]
-#[case::qos2(PublishQos::ExactlyOnce { dup: true, pkid: pkid(1) }, 2)]
+#[case::qos1(PublishQos::AtLeastOnce { dup: true }, 1)]
+#[case::qos2(PublishQos::ExactlyOnce { dup: true }, 2)]
 fn mqtt_3_3_1_1_dup_flag_set_on_redelivery(#[case] qos: PublishQos, #[case] exp_qos: u8) {
     timed(move || {
         let (_broker, client, mut peer) = default_client();
 
         client
-            .publish(&PublishBuilder::new("a/b", b"payload").qos(qos))
+            .publish(PublishBuilder::new("a/b", b"payload").qos(qos))
             .unwrap();
 
         let publish = peer.expect_packet("PUBLISH").publish();
@@ -32,14 +32,14 @@ fn mqtt_3_3_1_1_dup_flag_set_on_redelivery(#[case] qos: PublishQos, #[case] exp_
 
 /// [MQTT-3.3.1-1] The DUP flag MUST NOT be set on the first delivery.
 #[rstest]
-#[case::qos1(PublishQos::AtLeastOnce { dup: false, pkid: pkid(1) })]
-#[case::qos2(PublishQos::ExactlyOnce { dup: false, pkid: pkid(1) })]
+#[case::qos1(QOS1)]
+#[case::qos2(QOS2)]
 fn mqtt_3_3_1_1_dup_flag_unset_on_first_delivery(#[case] qos: PublishQos) {
     timed(move || {
         let (_broker, client, mut peer) = default_client();
 
         client
-            .publish(&PublishBuilder::new("a/b", b"payload").qos(qos))
+            .publish(PublishBuilder::new("a/b", b"payload").qos(qos))
             .unwrap();
 
         let publish = peer.expect_packet("PUBLISH").publish();
@@ -54,7 +54,7 @@ fn mqtt_3_3_1_2_qos0_dup_flag_zero() {
         let (_broker, client, mut peer) = default_client();
 
         client
-            .publish(&PublishBuilder::new("a/b", b"payload"))
+            .publish(PublishBuilder::new("a/b", b"payload"))
             .unwrap();
 
         let publish = peer.expect_packet("PUBLISH").publish();
@@ -70,13 +70,10 @@ fn mqtt_3_3_1_2_qos_reset_to_0_clears_dup() {
         let (_broker, client, mut peer) = default_client();
 
         let publish = PublishBuilder::new("a/b", b"payload")
-            .qos(PublishQos::AtLeastOnce {
-                dup: true,
-                pkid: pkid(1),
-            })
+            .qos(PublishQos::AtLeastOnce { dup: true })
             .qos(PublishQos::AtMostOnce);
 
-        client.publish(&publish).unwrap();
+        client.publish(publish).unwrap();
 
         let pkt = peer.expect_packet("PUBLISH");
         assert_eq!(pkt.flags() & 0b0110, 0, "QoS 0");
@@ -87,16 +84,7 @@ fn mqtt_3_3_1_2_qos_reset_to_0_clears_dup() {
 /// [MQTT-3.3.1-4] A PUBLISH with both QoS bits set MUST close the Network Connection.
 #[test]
 fn mqtt_3_3_1_4_qos3_closes_connection() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
-
-        peer.send(&publish_raw(0b0110, b"a/b", Some(1), b"payload"));
-
-        assert!(client.recv().is_err(), "QoS 3 must be rejected");
-        peer.assert_closed();
-
-        drop(client);
-    });
+    assert_rejected_and_closed(publish_raw(0b0110, b"a/b", Some(1), b"payload"));
 }
 
 server_side! {
@@ -132,19 +120,15 @@ fn mqtt_3_3_2_1_topic_is_first_field() {
     timed(|| {
         let (_broker, client, mut peer) = default_client();
 
-        client
-            .publish(
-                &PublishBuilder::new("a/b", b"payload").qos(PublishQos::AtLeastOnce {
-                    dup: false,
-                    pkid: pkid(0x0A0B),
-                }),
-            )
-            .unwrap();
+        let pkid = client
+            .publish(PublishBuilder::new("a/b", b"payload").qos(QOS1))
+            .unwrap()
+            .expect("pkid");
 
         let pkt = peer.expect_packet("PUBLISH");
         let mut c = pkt.cursor();
         assert_eq!(c.str(), "a/b");
-        assert_eq!(c.u16(), 0x0A0B);
+        assert_eq!(c.u16(), pkid.get());
         assert_eq!(c.rest(), b"payload");
     });
 }
@@ -155,10 +139,9 @@ fn mqtt_3_3_2_1_topic_null_char_rejected() {
     timed(|| {
         let (_broker, client, mut peer) = default_client();
 
-        let res = client.publish(&PublishBuilder::new("a/\0", b"payload"));
+        let res = client.publish(PublishBuilder::new("a/\0", b"payload"));
 
-        assert!(res.is_err());
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, "must be rejected");
     });
 }
 
@@ -171,26 +154,16 @@ fn mqtt_3_3_2_2_wildcard_topic_rejected(#[case] topic: &'static str) {
     timed(move || {
         let (_broker, client, mut peer) = default_client();
 
-        let res = client.publish(&PublishBuilder::new(topic, b"payload"));
+        let res = client.publish(PublishBuilder::new(topic, b"payload"));
 
-        assert!(res.is_err(), "wildcard topic {topic} must be rejected");
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, format!("wildcard topic {topic} must be rejected"));
     });
 }
 
 /// [MQTT-3.3.2-2] A received PUBLISH with a wildcard Topic Name MUST close the connection.
 #[test]
 fn mqtt_3_3_2_2_received_wildcard_topic_closes_connection() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
-
-        peer.send(&publish_qos0("a/#", b"payload"));
-
-        assert!(client.recv().is_err(), "wildcard topic must be rejected");
-        peer.assert_closed();
-
-        drop(client);
-    });
+    assert_rejected_and_closed(publish_qos0("a/#", b"payload"));
 }
 
 /// [MQTT-3.3.4-1] The receiver of a PUBLISH MUST respond according to its QoS.
@@ -205,7 +178,8 @@ fn mqtt_3_3_4_1_publish_response_by_qos(#[case] qos: u8, #[case] exp: Option<u8>
         let pkid = (qos > 0).then_some(7);
         peer.send(&publish_raw(qos << 1, b"a/b", pkid, b"payload"));
 
-        assert!(matches!(client.recv().unwrap(), Packet::Publish(_)));
+        // The application acknowledges the PUBLISH
+        recv_and_ack(&mut client);
 
         match exp {
             None => peer.assert_no_packet(SHORT),
@@ -224,20 +198,24 @@ fn mqtt_3_6_1_1_pubrel_reserved_flags() {
     timed(|| {
         let (_broker, mut client, mut peer) = default_client();
 
-        client
-            .publish(
-                &PublishBuilder::new("a/b", b"payload").qos(PublishQos::ExactlyOnce {
-                    dup: false,
-                    pkid: pkid(1),
-                }),
-            )
-            .unwrap();
+        let pkid = client
+            .publish(PublishBuilder::new("a/b", b"payload").qos(QOS2))
+            .unwrap()
+            .expect("pkid")
+            .get();
         peer.expect_packet("PUBLISH");
 
-        peer.send(&pubrec(1));
+        peer.send(&pubrec(pkid));
         assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
 
         let rel = peer.expect_packet("PUBREL");
         assert_eq!(rel.header, 0x62);
+        assert_eq!(rel.pkid(), pkid);
     });
+}
+
+/// [MQTT-3.3.1-2] A received QoS 0 PUBLISH with the DUP flag set MUST close the connection.
+#[test]
+fn mqtt_3_3_1_2_received_qos0_dup_closes_connection() {
+    assert_rejected_and_closed(publish_raw(0b1000, b"a/b", None, b"payload"));
 }

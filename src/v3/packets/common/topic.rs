@@ -1,6 +1,43 @@
 //! Utilities for topics and topic filters.
 
-use memchr::memchr2_iter;
+use memchr::{memchr2, memchr2_iter};
+
+use crate::bytes::{Error, ErrorKind};
+
+/// Validates a Topic Name, the string must already be a valid [`MqttStr`](super::string::MqttStr).
+///
+/// It must be at least one character long [MQTT-4.7.3-1] and it must not contain wildcard
+/// characters [MQTT-4.7.1-1].
+pub(crate) fn validate_topic_name(topic: &str) -> Result<(), Error> {
+    if topic.is_empty() {
+        return Err(Error::new(ErrorKind::Invalid, "topic name is empty"));
+    }
+
+    if contains_wildcard_char(topic) {
+        return Err(Error::new(
+            ErrorKind::Invalid,
+            "topic name contains wildcard character",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validates a Topic Filter, the string must already be a valid [`MqttStr`](super::string::MqttStr).
+///
+/// It must be at least one character long [MQTT-4.7.3-1] and the wildcards must be in a valid
+/// position [MQTT-4.7.1-2] [MQTT-4.7.1-3].
+pub(crate) fn validate_topic_filter(filter: &str) -> Result<(), Error> {
+    if filter.is_empty() || !has_valid_wildcard(filter) {
+        return Err(Error::new(ErrorKind::Invalid, "topic filter"));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn contains_wildcard_char(topic: &str) -> bool {
+    memchr2(b'+', b'#', topic.as_bytes()).is_some()
+}
 
 pub(crate) fn has_valid_wildcard(topic: &str) -> bool {
     let bytes = topic.as_bytes();
@@ -49,6 +86,13 @@ mod tests {
     #[case("+/+")]
     fn single_level_wildcard(#[case] topic: &str) {
         assert!(has_valid_wildcard(topic));
+    }
+
+    #[rstest]
+    #[case("/foo/+")]
+    #[case("/foo/#")]
+    fn should_match_wildcard(#[case] topic: &str) {
+        assert!(contains_wildcard_char(topic));
     }
 
     #[rstest]

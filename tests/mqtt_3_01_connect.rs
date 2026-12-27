@@ -17,31 +17,26 @@ use rstest::rstest;
 
 use self::common::*;
 
+/// Function that creates a CONNECT builder.
+type Build = fn() -> ConnectBuilder<'static>;
+
 /// Sends the CONNECT built by the closure and returns it decoded.
-fn capture_connect(build: fn() -> ConnectBuilder<'static>) -> ConnectInfo {
-    let (tx, rx) = std::sync::mpsc::channel();
-
-    timed(move || {
-        let (_broker, _client, _peer, connect) = connected(build());
-        tx.send(connect.connect()).unwrap();
-    });
-
-    rx.recv().unwrap()
+fn capture_connect(build: Build) -> ConnectInfo {
+    timed(move || connected(build()).3.connect())
 }
 
 /// Sends the CONNECT and expects the client to refuse it, without sending anything.
-fn assert_connect_rejected(build: fn() -> ConnectBuilder<'static>) {
+fn assert_connect_rejected(build: Build) {
     timed(move || {
         let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client(CONN_TIMEOUT);
+        let (mut client, mut peer) = broker.client();
 
         // Answer in advance, so the client doesn't wait if the CONNECT is sent.
         peer.send(&connack(false, 0));
 
         let res = client.connect(build());
 
-        assert!(res.is_err(), "the CONNECT must be rejected");
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, "the CONNECT must be rejected");
     });
 }
 
@@ -82,28 +77,16 @@ fn with_keepalive(secs: u16) -> ConnectBuilder<'static> {
     clean().keepalive(KeepAlive::from(secs))
 }
 
-type Build = fn() -> ConnectBuilder<'static>;
-
-const ALL_BUILDERS: &[(&str, Build)] = &[
-    ("plain", plain),
-    ("clean", clean),
-    ("will", with_will),
-    ("username", with_username),
-    ("username_password", with_username_password),
-    ("all", with_all),
-];
-
 /// [MQTT-3.1.0-1] The first packet sent from the Client to the Server MUST be a CONNECT.
 #[test]
 fn mqtt_3_1_0_1_publish_before_connect_is_rejected() {
     timed(|| {
         let broker = MockBroker::new();
-        let (client, mut peer) = broker.client(CONN_TIMEOUT);
+        let (client, mut peer) = broker.client();
 
-        let res = client.publish(&PublishBuilder::new("a/b", b"payload"));
+        let res = client.publish(PublishBuilder::new("a/b", b"payload"));
 
-        assert!(res.is_err(), "PUBLISH before CONNECT must be rejected");
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, "PUBLISH before CONNECT must be rejected");
     });
 }
 
@@ -112,18 +95,14 @@ fn mqtt_3_1_0_1_publish_before_connect_is_rejected() {
 fn mqtt_3_1_0_1_subscribe_before_connect_is_rejected() {
     timed(|| {
         let broker = MockBroker::new();
-        let (client, mut peer) = broker.client(CONN_TIMEOUT);
+        let (client, mut peer) = broker.client();
 
-        let res = client.subscribe(&SubscribeBuilder::with_topic(
-            pkid(1),
-            &SubscribeFilter {
-                topic: "a/b",
-                qos: RequestedQos::AtMostOnce,
-            },
-        ));
+        let res = client.subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+            topic: "a/b",
+            qos: RequestedQos::AtMostOnce,
+        }));
 
-        assert!(res.is_err(), "SUBSCRIBE before CONNECT must be rejected");
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, "SUBSCRIBE before CONNECT must be rejected");
     });
 }
 
@@ -190,17 +169,21 @@ unsupported! {
 }
 
 /// [MQTT-3.1.2-3] The reserved flag in the CONNECT MUST be zero.
-#[test]
-fn mqtt_3_1_2_3_reserved_flag_is_zero() {
-    for (name, build) in ALL_BUILDERS {
-        let connect = capture_connect(*build);
+#[rstest]
+fn mqtt_3_1_2_3_reserved_flag_is_zero(
+    #[values(
+        plain,
+        clean,
+        with_will,
+        with_username,
+        with_username_password,
+        with_all
+    )]
+    build: Build,
+) {
+    let connect = capture_connect(build);
 
-        assert_eq!(
-            connect.flags & ConnectInfo::RESERVED,
-            0,
-            "reserved flag set for {name}"
-        );
-    }
+    assert_eq!(connect.flags & ConnectInfo::RESERVED, 0);
 }
 
 /// [MQTT-3.1.2-9] With Will Flag 1, the Will Topic and Will Message MUST be present.
@@ -221,26 +204,17 @@ fn mqtt_3_1_2_9_will_fields_present() {
 }
 
 /// [MQTT-3.1.2-11] With Will Flag 0, Will QoS and Will Retain MUST be zero and no will fields.
-#[test]
-fn mqtt_3_1_2_11_no_will_no_fields() {
-    for (name, build) in [
-        ("clean", clean as fn() -> _),
-        ("username_password", with_username_password),
-    ] {
-        let connect = capture_connect(build);
+#[rstest]
+fn mqtt_3_1_2_11_no_will_no_fields(#[values(clean, with_username_password)] build: Build) {
+    let connect = capture_connect(build);
 
-        assert_eq!(
-            connect.flags
-                & (ConnectInfo::WILL_FLAG | ConnectInfo::WILL_QOS | ConnectInfo::WILL_RETAIN),
-            0,
-            "will flags set for {name}"
-        );
-        assert_eq!(connect.will_topic, None);
-        assert!(
-            connect.trailing.is_empty(),
-            "unexpected trailing bytes for {name}"
-        );
-    }
+    assert_eq!(
+        connect.flags & (ConnectInfo::WILL_FLAG | ConnectInfo::WILL_QOS | ConnectInfo::WILL_RETAIN),
+        0,
+        "will flags set"
+    );
+    assert_eq!(connect.will_topic, None);
+    assert!(connect.trailing.is_empty(), "unexpected trailing bytes");
 }
 
 /// [MQTT-3.1.2-13] With Will Flag 0, the Will QoS MUST be 0.
@@ -257,17 +231,13 @@ fn mqtt_3_1_2_13_no_will_qos_zero() {
 #[case::qos1(Qos::AtLeastOnce, 1)]
 #[case::qos2(Qos::ExactlyOnce, 2)]
 fn mqtt_3_1_2_14_will_qos_is_valid(#[case] qos: Qos, #[case] exp: u8) {
-    let (tx, rx) = std::sync::mpsc::channel();
-
-    timed(move || {
+    let connect = timed(move || {
         let mut b = clean();
         b.will("will/topic", b"msg", qos, false);
 
-        let (_broker, _client, _peer, connect) = connected(b);
-        tx.send(connect.connect()).unwrap();
+        connected(b).3.connect()
     });
 
-    let connect = rx.recv().unwrap();
     assert_eq!((connect.flags & ConnectInfo::WILL_QOS) >> 3, exp);
 }
 
@@ -303,14 +273,14 @@ fn mqtt_3_1_2_18_no_username_flag_no_username() {
 }
 
 /// [MQTT-3.1.2-19] With User Name Flag 1, a user name MUST be present.
-#[test]
-fn mqtt_3_1_2_19_username_flag_has_username() {
-    for build in [with_username as fn() -> _, with_username_password] {
-        let connect = capture_connect(build);
+#[rstest]
+fn mqtt_3_1_2_19_username_flag_has_username(
+    #[values(with_username, with_username_password)] build: Build,
+) {
+    let connect = capture_connect(build);
 
-        assert_ne!(connect.flags & ConnectInfo::USERNAME, 0);
-        assert_eq!(connect.username.as_deref(), Some(b"user".as_slice()));
-    }
+    assert_ne!(connect.flags & ConnectInfo::USERNAME, 0);
+    assert_eq!(connect.username.as_deref(), Some(b"user".as_slice()));
 }
 
 /// [MQTT-3.1.2-20] With Password Flag 0, a password MUST NOT be present.
@@ -334,18 +304,26 @@ fn mqtt_3_1_2_21_password_flag_has_password() {
 }
 
 /// [MQTT-3.1.2-22] With User Name Flag 0, the Password Flag MUST be 0.
-#[test]
-fn mqtt_3_1_2_22_password_requires_username() {
-    for (name, build) in ALL_BUILDERS {
-        let connect = capture_connect(*build);
+#[rstest]
+fn mqtt_3_1_2_22_password_requires_username(
+    #[values(
+        plain,
+        clean,
+        with_will,
+        with_username,
+        with_username_password,
+        with_all
+    )]
+    build: Build,
+) {
+    let connect = capture_connect(build);
 
-        if connect.flags & ConnectInfo::USERNAME == 0 {
-            assert_eq!(
-                connect.flags & ConnectInfo::PASSWORD,
-                0,
-                "password flag without username for {name}"
-            );
-        }
+    if connect.flags & ConnectInfo::USERNAME == 0 {
+        assert_eq!(
+            connect.flags & ConnectInfo::PASSWORD,
+            0,
+            "password flag without username"
+        );
     }
 }
 
@@ -408,14 +386,7 @@ fn mqtt_3_1_2_23_pingreq_repeated_within_keep_alive() {
 /// Will Message, User Name, Password.
 #[test]
 fn mqtt_3_1_3_1_payload_field_order() {
-    let (tx, rx) = std::sync::mpsc::channel();
-
-    timed(move || {
-        let (_broker, _client, _peer, connect) = connected(with_all());
-        tx.send(connect).unwrap();
-    });
-
-    let connect = rx.recv().unwrap();
+    let connect = timed(|| connected(with_all()).3);
     let mut c = connect.cursor();
     // Variable header
     c.take(10);
@@ -439,14 +410,7 @@ fn mqtt_3_1_3_3_client_id_first_field() {
 /// [MQTT-3.1.3-3] An empty ClientId MUST still be present as a zero length string.
 #[test]
 fn mqtt_3_1_3_3_empty_client_id_present() {
-    let (tx, rx) = std::sync::mpsc::channel();
-
-    timed(move || {
-        let (_broker, _client, _peer, connect) = connected(ConnectBuilder::with_empty_client_id());
-        tx.send(connect).unwrap();
-    });
-
-    let connect = rx.recv().unwrap();
+    let connect = timed(|| connected(ConnectBuilder::with_empty_client_id()).3);
     // 10 bytes of variable header, then the ClientId length
     assert_eq!(&connect.body[10..], &[0x00, 0x00]);
 }
@@ -468,10 +432,10 @@ fn mqtt_3_1_3_4_client_id_null_char_rejected_on_connect() {
 #[case::with_empty_client_id(ConnectBuilder::with_empty_client_id)]
 #[case::create(|| ConnectBuilder::create("").unwrap())]
 #[case::new_unchecked(|| ConnectBuilder::new_unchecked(""))]
-fn mqtt_3_1_3_7_empty_client_id_sets_clean_session(#[case] build: fn() -> ConnectBuilder<'static>) {
+fn mqtt_3_1_3_7_empty_client_id_sets_clean_session(#[case] build: Build) {
     timed(move || {
         let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client(CONN_TIMEOUT);
+        let (mut client, mut peer) = broker.client();
 
         peer.send(&connack(false, 0));
 

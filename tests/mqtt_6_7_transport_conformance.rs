@@ -41,9 +41,7 @@ fn mqtt_7_1_2_1_client_tcp_transport() {
     timed(|| {
         let (_broker, mut client, mut peer) = default_client();
 
-        client
-            .publish(&PublishBuilder::new("a/b", b"ping"))
-            .unwrap();
+        client.publish(PublishBuilder::new("a/b", b"ping")).unwrap();
         let p = peer.expect_packet("PUBLISH").publish();
         assert_eq!(p.payload, b"ping");
 

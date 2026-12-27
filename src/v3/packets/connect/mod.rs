@@ -75,6 +75,14 @@ impl<'a> Input<ConnectBuilder<'a>> for Connect<'a> {
 
         ConnectHeader::validate_value(value)?;
         ClientId::validate_value(client_id)?;
+
+        // A zero-byte ClientId requires the CleanSession [MQTT-3.1.3-7]
+        if client_id.is_empty() && !value.flags.contains(ConnectFlags::CLEAN_SESSION) {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "empty client id requires clean session",
+            ));
+        }
         if let Some(will) = will {
             WillMsg::validate_value(will)?;
         }
@@ -157,6 +165,9 @@ impl<'c> Encode<ConnectBuilder<'c>> for Connect<'c> {
     {
         use super::common::fixed::builder::FixedHeaderBuilder;
 
+        // Validate everything before writing, so an invalid packet is never partially sent.
+        Self::validate_value(value)?;
+
         let rlen = Self::encode_len(value)?;
 
         let mut written = FixedHeaderBuilder::new(ControlPacketType::Connect)
@@ -197,8 +208,12 @@ impl<'a> Decode<'a> for Connect<'a> {
 
     fn parse(buf: &'a [u8]) -> Result<(Self::Out, &'a [u8]), Error> {
         let (fixed, rest) = FixedHeaderSlice::parse(buf)?;
-        // TODO: should this be an error?
-        debug_assert_eq!(fixed.packet_type(), ControlPacketType::Connect);
+        if fixed.packet_type() != ControlPacketType::Connect {
+            return Err(crate::bytes::Error::new(
+                crate::bytes::ErrorKind::Invalid,
+                "unexpected packet type",
+            ));
+        }
 
         let (header, rest) = ConnectHeader::parse(rest)?;
         let (client_id, rest) = ClientId::parse(rest)?;
@@ -462,7 +477,9 @@ impl<'a> ClientId<'a> {
 impl<'a> Input<str> for ClientId<'a> {
     type Validated = ();
 
-    fn validate_value(_value: &str) -> Result<(), Error> {
+    fn validate_value(value: &str) -> Result<(), Error> {
+        MqttStr::validate_value(value)?;
+
         // TODO: should we validate this?
         // if !Self::CLIENT_ID_BYTES.contains(&value.len()) {
         //     return Err(Error::new(

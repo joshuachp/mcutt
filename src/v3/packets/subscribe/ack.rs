@@ -112,8 +112,12 @@ impl<'a> Decode<'a> for SubAck {
 
     fn parse(buf: &'a [u8]) -> Result<(Self::Out, &'a [u8]), Error> {
         let (fixed, rest) = FixedHeaderSlice::parse(buf)?;
-        // TODO: should this be an error?
-        debug_assert_eq!(fixed.packet_type(), ControlPacketType::SubAck);
+        if fixed.packet_type() != ControlPacketType::SubAck {
+            return Err(crate::bytes::Error::new(
+                crate::bytes::ErrorKind::Invalid,
+                "unexpected packet type",
+            ));
+        }
 
         let rem_len = fixed.remaining_length().read_len();
 

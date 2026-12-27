@@ -96,6 +96,9 @@ impl<T> Slab<Vec<Entry<T>>> {
 
         self.store.push(Entry::Free { next_free: None });
 
+        // The new entry is the head of the free list until a value is stored
+        self.next_free = Some(idx);
+
         Some(idx)
     }
 
@@ -116,7 +119,11 @@ impl<T> Slab<Vec<Entry<T>>> {
 
                 None
             }
-            Entry::Occupied(value) => Some(value),
+            Entry::Occupied(value) => {
+                self.next_free = Some(idx);
+
+                Some(value)
+            }
         }
     }
 
@@ -182,5 +189,94 @@ impl<T> Entry<T> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    type VecSlab = Slab<Vec<Entry<&'static str>>>;
+
+    fn insert(slab: &mut VecSlab, value: &'static str) -> Option<u16> {
+        slab.insert(|idx| (value, idx))
+    }
+
+    #[test]
+    fn insert_and_get() {
+        let mut slab = VecSlab::new(4);
+
+        assert_eq!(insert(&mut slab, "a"), Some(0));
+        assert_eq!(insert(&mut slab, "b"), Some(1));
+
+        assert_eq!(slab.get(0), Some(&"a"));
+        assert_eq!(slab.get(1), Some(&"b"));
+        assert_eq!(slab.get(2), None);
+    }
+
+    #[test]
+    fn remove_frees_the_entry() {
+        let mut slab = VecSlab::new(4);
+
+        insert(&mut slab, "a");
+
+        assert_eq!(slab.remove(0), Some("a"));
+        assert_eq!(slab.get(0), None);
+        assert_eq!(slab.remove(0), None);
+    }
+
+    #[test]
+    fn reuses_removed_entries() {
+        let mut slab = VecSlab::new(4);
+
+        for value in ["a", "b", "c"] {
+            insert(&mut slab, value);
+        }
+
+        slab.remove(0);
+        slab.remove(2);
+
+        // Most recently freed first
+        assert_eq!(insert(&mut slab, "d"), Some(2));
+        assert_eq!(insert(&mut slab, "e"), Some(0));
+        assert_eq!(insert(&mut slab, "f"), Some(3));
+        assert_eq!(slab.get(2), Some(&"d"));
+        assert_eq!(slab.get(0), Some(&"e"));
+    }
+
+    #[test]
+    fn full_slab() {
+        let mut slab = VecSlab::new(2);
+
+        insert(&mut slab, "a");
+        insert(&mut slab, "b");
+
+        assert_eq!(insert(&mut slab, "c"), None);
+
+        slab.remove(1);
+
+        assert_eq!(insert(&mut slab, "c"), Some(1));
+    }
+
+    #[test]
+    fn failed_try_insert_keeps_the_entry_free() {
+        let mut slab = VecSlab::new(2);
+
+        insert(&mut slab, "a");
+
+        let res: Result<Option<u16>, ()> = slab.try_insert(|_| Err(()));
+        assert_eq!(res, Err(()));
+
+        assert_eq!(insert(&mut slab, "b"), Some(1));
+        assert_eq!(insert(&mut slab, "c"), None);
+
+        slab.remove(0);
+
+        let res: Result<Option<u16>, ()> = slab.try_insert(|_| Err(()));
+        assert_eq!(res, Err(()));
+
+        assert_eq!(insert(&mut slab, "d"), Some(0));
     }
 }

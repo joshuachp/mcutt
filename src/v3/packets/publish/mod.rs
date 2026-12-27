@@ -1,18 +1,20 @@
 //! Packets related publish operations.
 
 use core::fmt::Display;
-
-use memchr::memchr2;
+use core::num::NonZero;
 
 use crate::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
-use crate::v3::packets::common::fixed::ControlPacketType;
+use crate::v3::packets::common::fixed::{ControlPacketType, TypeFlags};
 
 use self::builder::PublishBuilder;
 
+use super::Qos;
+use super::common::fixed::FixedHeaderSlice;
 use super::common::fixed::builder::FixedHeaderBuilder;
-use super::common::fixed::{FixedHeaderSlice, TypeFlags};
+use super::common::message::Buff;
 use super::common::packet_id::PacketId;
 use super::common::string::MqttStr;
+use super::common::topic::validate_topic_name;
 
 pub mod ack;
 pub mod builder;
@@ -42,9 +44,91 @@ impl<'a> Publish<'a> {
         self.packet_id
     }
 
-    /// Returns the publish QoS.
+    /// Returns the payload of the PUBLISH.
     pub fn payload(&self) -> &[u8] {
         self.payload
+    }
+
+    /// Returns the QoS of the PUBLISH.
+    pub fn qos(&self) -> Qos {
+        self.fixed.flags().publish_qos()
+    }
+
+    /// Returns the acknowledgement to send for the PUBLISH.
+    ///
+    /// It's a PUBACK for QoS 1, a PUBREC for QoS 2 and [`None`] for QoS 0.
+    pub fn ack(&self) -> Option<PublishAck> {
+        let pkid = self.packet_id?.read();
+
+        match self.qos() {
+            Qos::AtMostOnce => None,
+            Qos::AtLeastOnce => Some(PublishAck::PubAck(pkid)),
+            Qos::ExactlyOnce => Some(PublishAck::PubRec(pkid)),
+        }
+    }
+}
+
+/// Acknowledgement for a received PUBLISH with QoS 1 or 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishAck {
+    /// PUBACK for a PUBLISH with QoS 1.
+    PubAck(NonZero<u16>),
+    /// PUBREC for a PUBLISH with QoS 2.
+    PubRec(NonZero<u16>),
+}
+
+impl PublishAck {
+    /// Returns the packet identifier of the acknowledged PUBLISH.
+    #[must_use]
+    pub fn pkid(&self) -> NonZero<u16> {
+        match self {
+            PublishAck::PubAck(pkid) | PublishAck::PubRec(pkid) => *pkid,
+        }
+    }
+
+    /// Returns the QoS of the acknowledged PUBLISH.
+    #[must_use]
+    pub fn qos(&self) -> Qos {
+        match self {
+            PublishAck::PubAck(_) => Qos::AtLeastOnce,
+            PublishAck::PubRec(_) => Qos::ExactlyOnce,
+        }
+    }
+}
+
+impl Display for PublishAck {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kind = match self {
+            PublishAck::PubAck(_) => ControlPacketType::PubAck,
+            PublishAck::PubRec(_) => ControlPacketType::PubRec,
+        };
+
+        write!(f, "{kind} pkid({})", self.pkid())
+    }
+}
+
+impl Input<PublishAck> for PublishAck {
+    type Validated = ();
+
+    fn validate_value(_value: &PublishAck) -> Result<Self::Validated, Error> {
+        Ok(())
+    }
+}
+
+impl Encode<PublishAck> for PublishAck {
+    fn encode_len(value: &PublishAck) -> Result<usize, Error> {
+        PacketId::encode_len(&value.pkid())
+    }
+
+    #[cfg(feature = "std")]
+    fn write_sync<W>(writer: &mut W, value: &PublishAck) -> Result<usize, Error>
+    where
+        W: std::io::Write,
+    {
+        match value {
+            PublishAck::PubAck(pkid) => ack::PubAck::write_sync(writer, pkid),
+            PublishAck::PubRec(pkid) => rec::PubRec::write_sync(writer, pkid),
+        }
     }
 }
 
@@ -63,28 +147,28 @@ impl<'a> Display for Publish<'a> {
 impl<'a> Input<PublishBuilder<'a>> for Publish<'a> {
     type Validated = ();
 
-    fn validate_value(value: &PublishBuilder<'a>) -> Result<Self::Validated, crate::bytes::Error> {
-        if contains_wildcard_char(value.topic) {
+    fn validate_value(value: &PublishBuilder<'a>) -> Result<Self::Validated, Error> {
+        if value.needs_pkid() != value.pkid.is_some() {
             return Err(Error::new(
                 ErrorKind::Invalid,
-                "PUBLISH topic contains wildcard character",
+                "PUBLISH must have a packet identifier only for QoS 1 and 2",
             ));
         }
 
-        Ok(())
+        MqttStr::validate_value(value.topic)?;
+
+        validate_topic_name(value.topic)
     }
 }
 
 impl<'a> Parsed for Publish<'a> {
     fn validate(&self) -> Result<(), crate::bytes::Error> {
-        if contains_wildcard_char(self.topic.as_str()) {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "PUBLISH topic contains wildcard character",
-            ));
+        // The DUP flag MUST be 0 for QoS 0 messages [MQTT-3.3.1-2]
+        if self.qos() == Qos::AtMostOnce && self.fixed.flags().contains(TypeFlags::PUBLISH_DUP) {
+            return Err(Error::new(ErrorKind::Invalid, "PUBLISH QoS 0 with DUP flag"));
         }
 
-        Ok(())
+        validate_topic_name(self.topic.as_str())
     }
 }
 
@@ -118,7 +202,8 @@ impl<'a> Encode<PublishBuilder<'a>> for Publish<'a> {
             .remaining_length(rem_len)?
             .write_sync(writer)?;
 
-        written += MqttStr::write_sync(writer, value.topic)?;
+        // Already validated
+        written += Buff::write_sync(writer, value.topic.as_bytes())?;
 
         if let Some(pkid) = &value.pkid {
             written += PacketId::write_sync(writer, pkid)?;
@@ -140,8 +225,12 @@ impl<'a> Decode<'a> for Publish<'a> {
 
     fn parse(buff: &'a [u8]) -> Result<(Self::Out, &'a [u8]), Error> {
         let (fixed, rest) = FixedHeaderSlice::parse(buff)?;
-        // TODO: should this be an error?
-        debug_assert_eq!(fixed.packet_type(), ControlPacketType::Publish);
+        if fixed.packet_type() != ControlPacketType::Publish {
+            return Err(crate::bytes::Error::new(
+                crate::bytes::ErrorKind::Invalid,
+                "unexpected packet type",
+            ));
+        }
 
         let rem_len = fixed.remaining_length().read_len();
 
@@ -151,11 +240,7 @@ impl<'a> Decode<'a> for Publish<'a> {
 
         let (topic, rest) = MqttStr::parse(rest)?;
 
-        let has_pkid = fixed
-            .flags()
-            .intersects(TypeFlags::PUBLISH_QOS_1 | TypeFlags::PUBLISH_QOS_2);
-
-        let (packet_id, rest) = if has_pkid {
+        let (packet_id, rest) = if fixed.flags().publish_qos() != Qos::AtMostOnce {
             PacketId::parse(rest).map(|(v, r)| (Some(v), r))?
         } else {
             (None, rest)
@@ -174,35 +259,23 @@ impl<'a> Decode<'a> for Publish<'a> {
     }
 }
 
-fn contains_wildcard_char(topic: &str) -> bool {
-    memchr2(b'+', b'#', topic.as_bytes()).is_some()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::num::NonZero;
 
     use pretty_assertions::assert_eq;
-    use rstest::rstest;
 
     use crate::tests::{Hexdump, insta_snapshots};
+    use crate::v3::packets::common::fixed::TypeFlags;
     use crate::v3::packets::publish::builder::PublishQos;
 
     use super::*;
 
-    #[rstest]
-    #[case("/foo/+")]
-    #[case("/foo/#")]
-    fn should_match_whildcard(#[case] topic: &str) {
-        assert!(contains_wildcard_char(topic));
-    }
-
     #[test]
     fn should_encode_and_decode_publish() {
-        let publish = PublishBuilder::new("a/b", &[42]).qos(PublishQos::AtLeastOnce {
-            dup: true,
-            pkid: NonZero::new(10).unwrap(),
-        });
+        let pkid = NonZero::new(10).unwrap();
+        let publish = PublishBuilder::new("a/b", &[42])
+            .qos(PublishQos::AtLeastOnce { dup: true })
+            .pkid(pkid);
 
         let mut buf = Vec::new();
 
@@ -216,12 +289,34 @@ mod tests {
             res.fixed.flags(),
             TypeFlags::PUBLISH_QOS_1 | TypeFlags::PUBLISH_DUP
         );
-        assert_eq!(res.packet_id.map(|p| p.read()), publish.pkid);
+        assert_eq!(res.packet_id.map(|p| p.read()), Some(pkid));
+        assert_eq!(res.ack(), Some(PublishAck::PubAck(pkid)));
         assert_eq!(res.topic.as_str(), publish.topic);
         assert_eq!(res.payload, publish.payload);
 
         insta_snapshots!({
             insta::assert_snapshot!(Hexdump(buf));
         });
+    }
+
+    #[test]
+    fn publish_pkid_must_match_qos() {
+        let mut buf = Vec::new();
+
+        let without = PublishBuilder::new("a/b", &[42]).qos(PublishQos::AtLeastOnce { dup: false });
+        let err = Publish::write_sync(&mut buf, &without).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+
+        let qos0 = PublishBuilder::new("a/b", &[42]).pkid(NonZero::new(1).unwrap());
+        let err = Publish::write_sync(&mut buf, &qos0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+
+        assert!(buf.is_empty());
+
+        // QoS 0 clears the packet identifier
+        let cleared = qos0
+            .qos(PublishQos::AtLeastOnce { dup: false })
+            .qos(PublishQos::AtMostOnce);
+        Publish::write_sync(&mut buf, &cleared).unwrap();
     }
 }

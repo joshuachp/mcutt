@@ -67,6 +67,10 @@ impl Input<str> for MqttStr {
     type Validated = ();
 
     fn validate_value(value: &str) -> Result<(), Error> {
+        if value.len() > Self::MAX_BYTES {
+            return Err(Error::new(ErrorKind::OutOfRange, "string is too long"));
+        }
+
         // check for all valid chars
         if !value.chars().all(is_valid_char) {
             return Err(Error::new(
@@ -187,7 +191,7 @@ mod tests {
 
         let (str, rest) = MqttStr::parse(EXAMPLE_STRING).unwrap();
 
-        assert_eq!(rest, []);
+        assert!(rest.is_empty());
         assert_eq!(str.as_str(), EXPECTED);
     }
 

@@ -79,8 +79,17 @@ impl Input<Self> for ConnAck {
 
 impl Parsed for ConnAck {
     fn validate(&self) -> Result<(), Error> {
-        if !(self.flags & !ConnAckFlags::SESSION_PRESENT).is_empty() {
+        // Compare the raw bits: the bitflags complement only covers the known flags.
+        if self.flags.bits() & !ConnAckFlags::SESSION_PRESENT.bits() != 0 {
             return Err(Error::new(ErrorKind::Invalid, "connack flags reserved"));
+        }
+
+        // A refused connection MUST set Session Present to 0 [MQTT-3.2.2-4]
+        if !self.return_code.is_accepted() && self.session_present() {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "connack session present with a non-zero return code",
+            ));
         }
 
         Ok(())
@@ -113,8 +122,12 @@ impl<'a> Decode<'a> for ConnAck {
     fn parse(buff: &'a [u8]) -> Result<(Self::Out, &'a [u8]), Error> {
         let (fixed, rest) = FixedHeaderArray::<1>::parse(buff)?;
 
-        // TODO: should this be an error?
-        debug_assert_eq!(fixed.packet_type(), ControlPacketType::ConnAck);
+        if fixed.packet_type() != ControlPacketType::ConnAck {
+            return Err(crate::bytes::Error::new(
+                crate::bytes::ErrorKind::Invalid,
+                "unexpected packet type",
+            ));
+        }
 
         let (this, rest) = ConnAck::try_ref_from_prefix(rest).map_err(|error| {
             let kind = match error {

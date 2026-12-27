@@ -18,22 +18,32 @@ pub struct SubscribeFilter<'a> {
 /// Creates a subscribe packet.
 #[derive(Debug)]
 pub struct SubscribeBuilder<'a> {
-    pub(crate) pkid: NonZero<u16>,
+    pub(crate) pkid: Option<NonZero<u16>>,
     pub(crate) filters: &'a [SubscribeFilter<'a>],
 }
 
 impl<'a> SubscribeBuilder<'a> {
-    /// Creates a new subscribe filter
-    pub fn new(pkid: NonZero<u16>, topic_filters: &'a [SubscribeFilter]) -> Self {
+    /// Creates a new subscribe filter.
+    ///
+    /// A packet identifier must be set with [`SubscribeBuilder::pkid`] before encoding it.
+    pub fn new(topic_filters: &'a [SubscribeFilter]) -> Self {
         Self {
-            pkid,
+            pkid: None,
             filters: topic_filters,
         }
     }
 
     /// Set the filter to a single topic
-    pub fn with_topic(pkid: NonZero<u16>, topic: &'a SubscribeFilter) -> Self {
-        Self::new(pkid, core::slice::from_ref(topic))
+    pub fn with_topic(topic: &'a SubscribeFilter) -> Self {
+        Self::new(core::slice::from_ref(topic))
+    }
+
+    /// Sets the packet identifier.
+    #[must_use]
+    pub fn pkid(mut self, pkid: NonZero<u16>) -> Self {
+        self.pkid = Some(pkid);
+
+        self
     }
 }
 

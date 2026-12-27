@@ -69,8 +69,12 @@ impl<'a> Decode<'a> for PubRec<'a> {
 
     fn parse(buf: &'a [u8]) -> Result<(Self::Out, &'a [u8]), crate::bytes::Error> {
         let (fixed, rest) = FixedHeaderArray::<1>::parse(buf)?;
-        // TODO: should this be an error?
-        debug_assert_eq!(fixed.packet_type(), ControlPacketType::PubRec);
+        if fixed.packet_type() != ControlPacketType::PubRec {
+            return Err(crate::bytes::Error::new(
+                crate::bytes::ErrorKind::Invalid,
+                "unexpected packet type",
+            ));
+        }
 
         let (pkid, rest) = PacketId::parse(rest)?;
 

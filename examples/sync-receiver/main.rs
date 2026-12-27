@@ -1,9 +1,9 @@
-use std::num::NonZero;
 use std::time::Duration;
 
 use mcutt::sync::{Connection, Receiver, Sender};
 use mcutt::v3::packets::connect::KeepAlive;
 use mcutt::v3::packets::connect::builder::ConnectBuilder;
+use mcutt::v3::packets::packet::Packet;
 use mcutt::v3::packets::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt::v3::packets::subscribe::topic::RequestedQos;
 use tracing::debug;
@@ -33,17 +33,24 @@ fn main() -> color_eyre::Result<()> {
 
     debug!(%connack);
 
-    const PKID: NonZero<u16> = NonZero::new(1).unwrap();
-
-    connection.subscribe(&SubscribeBuilder::with_topic(
-        PKID,
-        &SubscribeFilter {
-            topic: "interval/seconds",
-            qos: RequestedQos::AtMostOnce,
-        },
-    ))?;
+    connection.subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+        topic: "interval/seconds",
+        qos: RequestedQos::AtLeastOnce,
+    }))?;
 
     loop {
-        connection.recv()?;
+        let ack = match connection.recv()? {
+            Packet::Publish(publish) => {
+                debug!(topic = publish.topic(), payload = ?publish.payload());
+
+                publish.ack()
+            }
+            _ => None,
+        };
+
+        // Acknowledge the PUBLISH once it's processed
+        if let Some(ack) = ack {
+            connection.ack(ack)?;
+        }
     }
 }

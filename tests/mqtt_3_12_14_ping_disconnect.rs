@@ -31,8 +31,6 @@ fn mqtt_3_14_4_1_disconnect_closes_connection() {
 
         // The connection is still in scope, it must be closed by the disconnect.
         peer.assert_closed();
-
-        drop(client);
     });
 }
 
@@ -47,7 +45,7 @@ fn mqtt_3_14_4_2_no_packets_after_disconnect() {
         let pkt = peer.expect_packet("DISCONNECT");
         assert_eq!(pkt.header, 0xE0);
 
-        let res = client.publish(&PublishBuilder::new("a/b", b"payload"));
+        let res = client.publish(PublishBuilder::new("a/b", b"payload"));
         let pkt = peer.next_packet(SHORT);
 
         assert!(res.is_err(), "PUBLISH after DISCONNECT must be rejected");

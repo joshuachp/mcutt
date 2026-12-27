@@ -16,7 +16,7 @@ fn mqtt_3_10_1_1_unsubscribe_reserved_flags() {
         let (_broker, client, mut peer) = default_client();
 
         client
-            .unsubscribe(&UnsubscribeBuilder::with_topic(pkid(1), "a/b"))
+            .unsubscribe(UnsubscribeBuilder::with_topic("a/b"))
             .unwrap();
 
         let pkt = peer.expect_packet("UNSUBSCRIBE");
@@ -31,7 +31,7 @@ fn mqtt_3_10_3_1_filters_packed_contiguously() {
         let (_broker, client, mut peer) = default_client();
 
         client
-            .unsubscribe(&UnsubscribeBuilder::new(pkid(1), ["a/b", "ü/#"]))
+            .unsubscribe(UnsubscribeBuilder::new(["a/b", "ü/#"]))
             .unwrap();
 
         let pkt = peer.expect_packet("UNSUBSCRIBE");
@@ -49,10 +49,9 @@ fn mqtt_3_10_3_1_filter_null_char_rejected() {
     timed(|| {
         let (_broker, client, mut peer) = default_client();
 
-        let res = client.unsubscribe(&UnsubscribeBuilder::with_topic(pkid(1), "a/\0"));
+        let res = client.unsubscribe(UnsubscribeBuilder::with_topic("a/\0"));
 
-        assert!(res.is_err());
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, "must be rejected");
     });
 }
 
@@ -63,13 +62,9 @@ fn mqtt_3_10_3_2_empty_unsubscribe_rejected() {
         let (_broker, client, mut peer) = default_client();
 
         let filters: Vec<&str> = Vec::new();
-        let res = client.unsubscribe(&UnsubscribeBuilder::new(pkid(1), filters));
+        let res = client.unsubscribe(UnsubscribeBuilder::new(filters));
 
-        assert!(
-            res.is_err(),
-            "UNSUBSCRIBE without filters is a protocol violation"
-        );
-        peer.assert_no_packet(SHORT);
+        peer.assert_rejected(res, "UNSUBSCRIBE without filters is a protocol violation");
     });
 }
 
