@@ -3,8 +3,9 @@
 use core::fmt::Display;
 
 use crate::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use crate::v3::packets::common::message::Buff;
 use crate::v3::packets::common::string::MqttStr;
-use crate::v3::packets::common::topic::has_valid_wildcard;
+use crate::v3::packets::common::topic::validate_topic_filter;
 
 use zerocopy::*;
 
@@ -53,11 +54,9 @@ impl<'t> Input<SubscribeFilter<'t>> for TopicFilter<'t> {
     type Validated = ();
 
     fn validate_value(value: &SubscribeFilter<'t>) -> Result<Self::Validated, crate::bytes::Error> {
-        if !has_valid_wildcard(value.topic) {
-            return Err(Error::new(ErrorKind::Invalid, "SUBSCRIBE topic filter"));
-        }
+        MqttStr::validate_value(value.topic)?;
 
-        Ok(())
+        validate_topic_filter(value.topic)
     }
 }
 
@@ -65,11 +64,7 @@ impl<'a> Parsed for TopicFilter<'a> {
     fn validate(&self) -> Result<(), crate::bytes::Error> {
         self.topic.validate()?;
 
-        if !has_valid_wildcard(self.topic.as_str()) {
-            return Err(Error::new(ErrorKind::Invalid, "SUBSCRIBE topic filter"));
-        }
-
-        Ok(())
+        validate_topic_filter(self.topic.as_str())
     }
 }
 
@@ -89,9 +84,8 @@ impl<'a> Encode<SubscribeFilter<'a>> for TopicFilter<'a> {
     where
         W: std::io::Write,
     {
-        Self::validate_value(value)?;
-
-        let topic = MqttStr::write_sync(writer, value.topic)?;
+        // The filters are validated by the SUBSCRIBE before anything is written
+        let topic = Buff::write_sync(writer, value.topic.as_bytes())?;
         writer.write_all(value.qos.as_bytes()).map_err(|error| {
             Error::new(
                 ErrorKind::StdIo(error.kind()),

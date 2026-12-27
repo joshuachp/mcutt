@@ -3,6 +3,7 @@
 use core::num::NonZero;
 use std::fmt::Display;
 
+use crate::v3::packets::Qos;
 use crate::v3::packets::common::fixed::TypeFlags;
 
 /// QoS of a publish packet.
@@ -15,24 +16,20 @@ pub enum PublishQos {
     AtLeastOnce {
         /// Whether the packet is a duplicate.
         dup: bool,
-        /// Packet identifier for the publish.
-        pkid: NonZero<u16>,
     },
     /// Exactly once delivery.
     ExactlyOnce {
         /// Whether the packet is a duplicate.
         dup: bool,
-        /// Packet identifier for the publish.
-        pkid: NonZero<u16>,
     },
 }
 
 impl Display for PublishQos {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            PublishQos::AtMostOnce => write!(f, "QoS(0) PkI"),
-            PublishQos::AtLeastOnce { dup, pkid } => write!(f, "QoS(1) Pkid({pkid}) Dup({dup})"),
-            PublishQos::ExactlyOnce { dup, pkid } => write!(f, "QoS(2) Pkid({pkid}) Dup({dup})"),
+            PublishQos::AtMostOnce => write!(f, "QoS(0)"),
+            PublishQos::AtLeastOnce { dup } => write!(f, "QoS(1) Dup({dup})"),
+            PublishQos::ExactlyOnce { dup } => write!(f, "QoS(2) Dup({dup})"),
         }
     }
 }
@@ -65,31 +62,49 @@ impl<'a> PublishBuilder<'a> {
         self
     }
 
-    /// Sets the QoS of the publish
+    /// Sets the QoS of the publish.
+    ///
+    /// A PUBLISH with QoS 1 or 2 needs a packet identifier, set with [`PublishBuilder::pkid`].
+    /// Setting QoS 0 clears the packet identifier.
     pub fn qos(mut self, qos: PublishQos) -> Self {
         // TODO: maybe add a type parameter to the builder so this can only be called once
-        self.flags &= !(TypeFlags::PUBLISH_QOS_1 | TypeFlags::PUBLISH_QOS_2);
+        self.flags &=
+            !(TypeFlags::PUBLISH_QOS_1 | TypeFlags::PUBLISH_QOS_2 | TypeFlags::PUBLISH_DUP);
 
-        match qos {
-            PublishQos::AtMostOnce => {}
-            PublishQos::AtLeastOnce { dup, pkid } => {
-                if dup {
-                    self.flags |= TypeFlags::PUBLISH_DUP;
-                }
+        let (qos, dup) = match qos {
+            PublishQos::AtMostOnce => {
+                self.pkid = None;
 
-                self.flags |= TypeFlags::PUBLISH_QOS_1;
-                self.pkid = Some(pkid);
+                return self;
             }
-            PublishQos::ExactlyOnce { dup, pkid } => {
-                if dup {
-                    self.flags |= TypeFlags::PUBLISH_DUP;
-                }
+            PublishQos::AtLeastOnce { dup } => (TypeFlags::PUBLISH_QOS_1, dup),
+            PublishQos::ExactlyOnce { dup } => (TypeFlags::PUBLISH_QOS_2, dup),
+        };
 
-                self.flags |= TypeFlags::PUBLISH_QOS_2;
-                self.pkid = Some(pkid);
-            }
+        self.flags |= qos;
+
+        if dup {
+            self.flags |= TypeFlags::PUBLISH_DUP;
         }
 
         self
+    }
+
+    /// Sets the packet identifier, required for QoS 1 and 2 and not allowed for QoS 0.
+    #[must_use]
+    pub fn pkid(mut self, pkid: NonZero<u16>) -> Self {
+        self.pkid = Some(pkid);
+
+        self
+    }
+
+    /// Returns the QoS of the PUBLISH.
+    pub(crate) fn qos_level(&self) -> Qos {
+        self.flags.publish_qos()
+    }
+
+    /// Returns `true` if the PUBLISH has QoS 1 or 2, and needs a packet identifier.
+    pub(crate) fn needs_pkid(&self) -> bool {
+        self.qos_level() != Qos::AtMostOnce
     }
 }

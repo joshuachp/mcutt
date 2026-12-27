@@ -20,7 +20,12 @@ pub struct PacketId {
 }
 
 impl PacketId {
-    pub(crate) fn read(&self) -> NonZeroU16 {
+    /// Size of the encoded packet identifier.
+    pub(crate) const LEN: usize = size_of::<Self>();
+
+    /// Returns the value of the packet identifier.
+    #[must_use]
+    pub fn read(&self) -> NonZeroU16 {
         NonZeroU16::new(self.pkid.get()).expect("packet id must be a non zero u16")
     }
 }

@@ -1,6 +1,7 @@
 //! Handle unsubscribing to topics to the UNSUBSCRIBE packet.
 
 use core::fmt::Display;
+use core::num::NonZero;
 use std::borrow::Borrow;
 
 use crate::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
@@ -10,9 +11,10 @@ use self::builder::UnsubscribeBuilder;
 use self::iter::{RawUnsubscribeCursor, UnsubscribeCursor};
 
 use super::common::fixed::builder::FixedHeaderBuilder;
+use super::common::message::Buff;
 use super::common::packet_id::PacketId;
 use super::common::string::MqttStr;
-use super::common::topic::has_valid_wildcard;
+use super::common::topic::validate_topic_filter;
 
 pub mod ack;
 pub mod builder;
@@ -73,18 +75,31 @@ where
     for<'t> &'t T: IntoIterator<Item = &'t S>,
     S: Borrow<str>,
 {
-    type Validated = ();
+    type Validated = NonZero<u16>;
 
     fn validate_value(
         value: &UnsubscribeBuilder<T>,
     ) -> Result<Self::Validated, crate::bytes::Error> {
-        for filter in &value.filters {
-            if !has_valid_wildcard(filter.borrow()) {
-                return Err(Error::new(ErrorKind::Invalid, "UNSUBSCRIBE topic filter"));
-            }
+        let pkid = value.pkid.ok_or(Error::new(
+            ErrorKind::Invalid,
+            "UNSUBSCRIBE must have a packet identifier",
+        ))?;
+
+        if (&value.filters).into_iter().next().is_none() {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "UNSUBSCRIBE must have at least one topic filter",
+            ));
         }
 
-        Ok(())
+        for filter in &value.filters {
+            let filter = filter.borrow();
+
+            MqttStr::validate_value(filter)?;
+            validate_topic_filter(filter)?;
+        }
+
+        Ok(pkid)
     }
 }
 
@@ -96,10 +111,7 @@ impl<'a> Parsed for Unsubscribe<'a> {
         };
 
         for topic in cursor {
-            let topic = topic?;
-            if !has_valid_wildcard(topic.as_str()) {
-                return Err(Error::new(ErrorKind::Invalid, "UNSUBSCRIBE topic filter"));
-            }
+            validate_topic_filter(topic?.as_str())?;
         }
 
         Ok(())
@@ -112,7 +124,7 @@ where
     S: Borrow<str>,
 {
     fn encode_len(value: &UnsubscribeBuilder<T>) -> Result<usize, Error> {
-        let len = PacketId::encode_len(&value.pkid)?;
+        let len = PacketId::LEN;
 
         value.filters.into_iter().try_fold(len, |len, filter| {
             MqttStr::encode_len(filter.borrow()).and_then(|topic| {
@@ -127,7 +139,7 @@ where
     where
         W: std::io::Write,
     {
-        Self::validate_value(value)?;
+        let pkid = Self::validate_value(value)?;
 
         let rem_len = Self::encode_len(value)?;
 
@@ -135,10 +147,11 @@ where
             .remaining_length(rem_len)?
             .write_sync(writer)?;
 
-        written += PacketId::write_sync(writer, &value.pkid)?;
+        written += PacketId::write_sync(writer, &pkid)?;
 
         value.filters.into_iter().try_fold(written, |acc, filter| {
-            MqttStr::write_sync(writer, filter.borrow()).map(|written| acc + written)
+            // Already validated
+            Buff::write_sync(writer, filter.borrow().as_bytes()).map(|written| acc + written)
         })
     }
 }
@@ -148,8 +161,12 @@ impl<'a> Decode<'a> for Unsubscribe<'a> {
 
     fn parse(buf: &'a [u8]) -> Result<(Self::Out, &'a [u8]), Error> {
         let (fixed, rest) = FixedHeaderSlice::parse(buf)?;
-        // TODO: should this be an error?
-        debug_assert_eq!(fixed.packet_type(), ControlPacketType::Unsubscribe);
+        if fixed.packet_type() != ControlPacketType::Unsubscribe {
+            return Err(crate::bytes::Error::new(
+                crate::bytes::ErrorKind::Invalid,
+                "unexpected packet type",
+            ));
+        }
 
         let rem_len = fixed.remaining_length().read_len();
 
@@ -182,7 +199,8 @@ mod tests {
 
     #[test]
     fn unsubscribe_roundtrip() {
-        let packet = UnsubscribeBuilder::new(NonZero::new(10u16).unwrap(), ["a/b", "c/d"]);
+        let pkid = NonZero::new(10u16).unwrap();
+        let packet = UnsubscribeBuilder::new(["a/b", "c/d"]).pkid(pkid);
 
         let mut buf = Vec::new();
 
@@ -191,7 +209,7 @@ mod tests {
 
         let res = Unsubscribe::consume(&buf).unwrap();
 
-        assert_eq!(res.pkid.read(), packet.pkid);
+        assert_eq!(res.pkid.read(), pkid);
 
         let eq_filters = res.filters().eq(packet.filters.iter().copied());
         assert!(eq_filters);
@@ -199,5 +217,17 @@ mod tests {
         insta_snapshots!({
             insta::assert_snapshot!(Hexdump(buf));
         });
+    }
+
+    #[test]
+    fn unsubscribe_without_pkid_is_rejected() {
+        let packet = UnsubscribeBuilder::with_topic("a/b");
+
+        let mut buf = Vec::new();
+
+        let err = Unsubscribe::write_sync(&mut buf, &packet).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        assert!(buf.is_empty());
     }
 }

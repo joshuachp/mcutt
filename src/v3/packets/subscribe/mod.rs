@@ -1,6 +1,7 @@
 //! Handle subscribing to topics through the SUBSCRIBE packet.
 
 use core::fmt::Display;
+use core::num::NonZero;
 
 use crate::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
 use crate::v3::packets::common::fixed::ControlPacketType;
@@ -66,15 +67,27 @@ impl<'a> Display for Subscribe<'a> {
 }
 
 impl<'a> Input<SubscribeBuilder<'a>> for Subscribe<'a> {
-    type Validated = ();
+    type Validated = NonZero<u16>;
 
     fn validate_value(value: &SubscribeBuilder<'a>) -> Result<Self::Validated, Error> {
+        let pkid = value.pkid.ok_or(Error::new(
+            ErrorKind::Invalid,
+            "SUBSCRIBE must have a packet identifier",
+        ))?;
+
+        if value.filters.is_empty() {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "SUBSCRIBE must have at least one topic filter",
+            ));
+        }
+
         value
             .filters
             .iter()
             .try_for_each(TopicFilter::validate_value)?;
 
-        Ok(())
+        Ok(pkid)
     }
 }
 impl<'a> Parsed for Subscribe<'a> {
@@ -89,7 +102,7 @@ impl<'a> Parsed for Subscribe<'a> {
 
 impl<'a> Encode<SubscribeBuilder<'a>> for Subscribe<'a> {
     fn encode_len(value: &SubscribeBuilder<'a>) -> Result<usize, Error> {
-        let len = PacketId::encode_len(&value.pkid)?;
+        let len = PacketId::LEN;
 
         value.filters.iter().try_fold(len, |len, filter| {
             TopicFilter::encode_len(filter).and_then(|topic| {
@@ -104,7 +117,7 @@ impl<'a> Encode<SubscribeBuilder<'a>> for Subscribe<'a> {
     where
         W: std::io::Write,
     {
-        Self::validate_value(value)?;
+        let pkid = Self::validate_value(value)?;
 
         let rem_len = Self::encode_len(value)?;
 
@@ -112,7 +125,7 @@ impl<'a> Encode<SubscribeBuilder<'a>> for Subscribe<'a> {
             .remaining_length(rem_len)?
             .write_sync(writer)?;
 
-        written += PacketId::write_sync(writer, &value.pkid)?;
+        written += PacketId::write_sync(writer, &pkid)?;
 
         value.filters.iter().try_fold(written, |acc, filter| {
             TopicFilter::write_sync(writer, filter).map(|written| acc + written)
@@ -125,8 +138,12 @@ impl<'a> Decode<'a> for Subscribe<'a> {
 
     fn parse(buf: &'a [u8]) -> Result<(Self::Out, &'a [u8]), Error> {
         let (fixed, rest) = FixedHeaderSlice::parse(buf)?;
-        // TODO: should this be an error?
-        debug_assert_eq!(fixed.packet_type(), ControlPacketType::Subscribe);
+        if fixed.packet_type() != ControlPacketType::Subscribe {
+            return Err(crate::bytes::Error::new(
+                crate::bytes::ErrorKind::Invalid,
+                "unexpected packet type",
+            ));
+        }
 
         let rem_len = fixed.remaining_length().read_len();
 
@@ -153,7 +170,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use crate::bytes::{Decode, Encode};
+    use crate::bytes::{Decode, Encode, ErrorKind};
     use crate::tests::{Hexdump, insta_snapshots};
     use crate::v3::packets::subscribe::Subscribe;
     use crate::v3::packets::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
@@ -162,19 +179,18 @@ mod tests {
 
     #[test]
     fn subscribe_roundtrip() {
-        let packet = SubscribeBuilder::new(
-            NonZero::try_from(10u16).unwrap(),
-            &[
-                SubscribeFilter {
-                    topic: "a/b",
-                    qos: RequestedQos::AtLeastOnce,
-                },
-                SubscribeFilter {
-                    topic: "c/d",
-                    qos: RequestedQos::ExactlyOnce,
-                },
-            ],
-        );
+        let pkid = NonZero::try_from(10u16).unwrap();
+        let packet = SubscribeBuilder::new(&[
+            SubscribeFilter {
+                topic: "a/b",
+                qos: RequestedQos::AtLeastOnce,
+            },
+            SubscribeFilter {
+                topic: "c/d",
+                qos: RequestedQos::ExactlyOnce,
+            },
+        ])
+        .pkid(pkid);
 
         let mut buf = Vec::new();
 
@@ -183,7 +199,7 @@ mod tests {
 
         let subscribe = Subscribe::consume(&buf).unwrap();
 
-        assert_eq!(subscribe.pkid.read(), packet.pkid);
+        assert_eq!(subscribe.pkid.read(), pkid);
 
         let eq_filters = subscribe.filters().eq(packet.filters.iter().copied());
         assert!(eq_filters);
@@ -191,5 +207,20 @@ mod tests {
         insta_snapshots!({
             insta::assert_snapshot!(Hexdump(buf));
         });
+    }
+
+    #[test]
+    fn subscribe_without_pkid_is_rejected() {
+        let packet = SubscribeBuilder::with_topic(&SubscribeFilter {
+            topic: "a/b",
+            qos: RequestedQos::AtLeastOnce,
+        });
+
+        let mut buf = Vec::new();
+
+        let err = Subscribe::write_sync(&mut buf, &packet).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        assert!(buf.is_empty());
     }
 }

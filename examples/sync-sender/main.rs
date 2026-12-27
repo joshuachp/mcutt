@@ -39,7 +39,7 @@ fn main() -> color_eyre::Result<()> {
 
         let publish = PublishBuilder::new("interval/seconds", value.as_slice());
 
-        connection.publish(&publish)?;
+        connection.publish(publish)?;
 
         std::thread::sleep(Duration::from_secs(1));
     }

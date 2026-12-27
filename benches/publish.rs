@@ -29,7 +29,7 @@ pub fn publish(c: &mut Criterion) {
     let publish = PublishBuilder::new("topic", &[42]);
 
     c.bench_function("publish packet", |b| {
-        b.iter(|| connect.publish(black_box(&publish)))
+        b.iter(|| connect.publish(black_box(publish)))
     });
 }
 
