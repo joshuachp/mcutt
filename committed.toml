@@ -1,0 +1,21 @@
+style = "conventional"
+# Longer than git default, but useful in changelog messages. Even more when having to prepend the
+# types and scope to the subject line.
+subject_length = 150
+subject_capitalized = false
+merge_commit = true
+allowed_types = [
+  # User facing
+  "feat",
+  "fix",
+  "perf",
+  "refactor",
+  "deprecate",
+  "removed",
+  "security",
+  # Other
+  "chore",
+  "ci",
+  "style",
+  "test",
+]

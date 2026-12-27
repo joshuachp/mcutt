@@ -180,375 +180,375 @@ for above guidance.
 
 Table of Contents
 
-[1	Introduction	9](#__RefHeading___Toc398718008)
+[1 Introduction 9](#__RefHeading___Toc398718008)
 
-[1.1 Organization of MQTT	9](#__RefHeading___Toc398718009)
+[1.1 Organization of MQTT 9](#__RefHeading___Toc398718009)
 
-[1.2 Terminology	9](#__RefHeading___Toc398718010)
+[1.2 Terminology 9](#__RefHeading___Toc398718010)
 
-[1.3 Normative references	10](#__RefHeading___Toc398718011)
+[1.3 Normative references 10](#__RefHeading___Toc398718011)
 
-[1.4 Non normative references	11](#__RefHeading___Toc398718012)
+[1.4 Non normative references 11](#__RefHeading___Toc398718012)
 
-[1.5 Data representations	13](#__RefHeading___Toc398718013)
+[1.5 Data representations 13](#__RefHeading___Toc398718013)
 
-[1.5.1 Bits	13](#__RefHeading___Toc398718014)
+[1.5.1 Bits 13](#__RefHeading___Toc398718014)
 
-[1.5.2 Integer data values	13](#__RefHeading___Toc398718015)
+[1.5.2 Integer data values 13](#__RefHeading___Toc398718015)
 
-[1.5.3 UTF-8 encoded strings	13](#__RefHeading___Toc398718016)
+[1.5.3 UTF-8 encoded strings 13](#__RefHeading___Toc398718016)
 
-[1.6 Editing conventions	15](#__RefHeading___Toc398718017)
+[1.6 Editing conventions 15](#__RefHeading___Toc398718017)
 
-[2	MQTT Control Packet format	16](#__RefHeading___Toc398718018)
+[2 MQTT Control Packet format 16](#__RefHeading___Toc398718018)
 
-[2.1 Structure of an MQTT Control Packet	16](#__RefHeading___Toc398718019)
+[2.1 Structure of an MQTT Control Packet 16](#__RefHeading___Toc398718019)
 
-[2.2 Fixed header	16](#__RefHeading___Toc398718020)
+[2.2 Fixed header 16](#__RefHeading___Toc398718020)
 
-[2.2.1 MQTT Control Packet type	16](#__RefHeading___Toc398718021)
+[2.2.1 MQTT Control Packet type 16](#__RefHeading___Toc398718021)
 
-[2.2.2 Flags	17](#__RefHeading___Toc398718022)
+[2.2.2 Flags 17](#__RefHeading___Toc398718022)
 
-[2.2.3 Remaining Length	18](#__RefHeading___Toc398718023)
+[2.2.3 Remaining Length 18](#__RefHeading___Toc398718023)
 
-[2.3 Variable header	19](#__RefHeading___Toc398718024)
+[2.3 Variable header 19](#__RefHeading___Toc398718024)
 
-[2.3.1 Packet Identifier	20](#__RefHeading___Toc398718025)
+[2.3.1 Packet Identifier 20](#__RefHeading___Toc398718025)
 
-[2.4 Payload	21](#__RefHeading___Toc398718026)
+[2.4 Payload 21](#__RefHeading___Toc398718026)
 
-[3	MQTT Control Packets	23](#__RefHeading___Toc398718027)
+[3 MQTT Control Packets 23](#__RefHeading___Toc398718027)
 
-[3.1 CONNECT – Client requests a connection to a Server	23](#__RefHeading___Toc398718028)
+[3.1 CONNECT – Client requests a connection to a Server 23](#__RefHeading___Toc398718028)
 
-[3.1.1 Fixed header	23](#__RefHeading___Toc398718029)
+[3.1.1 Fixed header 23](#__RefHeading___Toc398718029)
 
-[3.1.2 Variable header	23](#__RefHeading___Toc398718030)
+[3.1.2 Variable header 23](#__RefHeading___Toc398718030)
 
-[3.1.3 Payload	29](#__RefHeading___Toc398718031)
+[3.1.3 Payload 29](#__RefHeading___Toc398718031)
 
-[3.1.4 Response	30](#__RefHeading___Toc398718032)
+[3.1.4 Response 30](#__RefHeading___Toc398718032)
 
-[3.2 CONNACK – Acknowledge connection request	31](#__RefHeading___Toc398718033)
+[3.2 CONNACK – Acknowledge connection request 31](#__RefHeading___Toc398718033)
 
-[3.2.1 Fixed header	31](#__RefHeading___Toc398718034)
+[3.2.1 Fixed header 31](#__RefHeading___Toc398718034)
 
-[3.2.2 Variable header	31](#__RefHeading___Toc398718035)
+[3.2.2 Variable header 31](#__RefHeading___Toc398718035)
 
-[3.2.3 Payload	33](#__RefHeading___Toc398718036)
+[3.2.3 Payload 33](#__RefHeading___Toc398718036)
 
-[3.3 PUBLISH – Publish message	33](#__RefHeading___Toc398718037)
+[3.3 PUBLISH – Publish message 33](#__RefHeading___Toc398718037)
 
-[3.3.1 Fixed header	33](#__RefHeading___Toc398718038)
+[3.3.1 Fixed header 33](#__RefHeading___Toc398718038)
 
-[3.3.2 Variable header	35](#__RefHeading___Toc398718039)
+[3.3.2 Variable header 35](#__RefHeading___Toc398718039)
 
-[3.3.3 Payload	36](#__RefHeading___Toc398718040)
+[3.3.3 Payload 36](#__RefHeading___Toc398718040)
 
-[3.3.4 Response	36](#__RefHeading___Toc398718041)
+[3.3.4 Response 36](#__RefHeading___Toc398718041)
 
-[3.3.5 Actions	36](#__RefHeading___Toc398718042)
+[3.3.5 Actions 36](#__RefHeading___Toc398718042)
 
-[3.4 PUBACK – Publish acknowledgement	37](#__RefHeading___Toc398718043)
+[3.4 PUBACK – Publish acknowledgement 37](#__RefHeading___Toc398718043)
 
-[3.4.1 Fixed header	37](#__RefHeading___Toc398718044)
+[3.4.1 Fixed header 37](#__RefHeading___Toc398718044)
 
-[3.4.2 Variable header	37](#__RefHeading___Toc398718045)
+[3.4.2 Variable header 37](#__RefHeading___Toc398718045)
 
-[3.4.3 Payload	37](#__RefHeading___Toc398718046)
+[3.4.3 Payload 37](#__RefHeading___Toc398718046)
 
-[3.4.4 Actions	37](#__RefHeading___Toc398718047)
+[3.4.4 Actions 37](#__RefHeading___Toc398718047)
 
-[3.5 PUBREC – Publish received (QoS 2 publish received, part 1)	37](#__RefHeading___Toc398718048)
+[3.5 PUBREC – Publish received (QoS 2 publish received, part 1) 37](#__RefHeading___Toc398718048)
 
-[3.5.1 Fixed header	38](#__RefHeading___Toc398718049)
+[3.5.1 Fixed header 38](#__RefHeading___Toc398718049)
 
-[3.5.2 Variable header	38](#__RefHeading___Toc398718050)
+[3.5.2 Variable header 38](#__RefHeading___Toc398718050)
 
-[3.5.3 Payload	38](#__RefHeading___Toc398718051)
+[3.5.3 Payload 38](#__RefHeading___Toc398718051)
 
-[3.5.4 Actions	38](#__RefHeading___Toc398718052)
+[3.5.4 Actions 38](#__RefHeading___Toc398718052)
 
-[3.6 PUBREL – Publish release (QoS 2 publish received, part 2)	38](#__RefHeading___Toc398718053)
+[3.6 PUBREL – Publish release (QoS 2 publish received, part 2) 38](#__RefHeading___Toc398718053)
 
-[3.6.1 Fixed header	38](#__RefHeading___Toc398718054)
+[3.6.1 Fixed header 38](#__RefHeading___Toc398718054)
 
-[3.6.2 Variable header	39](#__RefHeading___Toc398718055)
+[3.6.2 Variable header 39](#__RefHeading___Toc398718055)
 
-[3.6.3 Payload	39](#__RefHeading___Toc398718056)
+[3.6.3 Payload 39](#__RefHeading___Toc398718056)
 
-[3.6.4 Actions	39](#__RefHeading___Toc398718057)
+[3.6.4 Actions 39](#__RefHeading___Toc398718057)
 
-[3.7 PUBCOMP – Publish complete (QoS 2 publish received, part 3)	39](#__RefHeading___Toc398718058)
+[3.7 PUBCOMP – Publish complete (QoS 2 publish received, part 3) 39](#__RefHeading___Toc398718058)
 
-[3.7.1 Fixed header	39](#__RefHeading___Toc398718059)
+[3.7.1 Fixed header 39](#__RefHeading___Toc398718059)
 
-[3.7.2 Variable header	40](#__RefHeading___Toc398718060)
+[3.7.2 Variable header 40](#__RefHeading___Toc398718060)
 
-[3.7.3 Payload	40](#__RefHeading___Toc398718061)
+[3.7.3 Payload 40](#__RefHeading___Toc398718061)
 
-[3.7.4 Actions	40](#__RefHeading___Toc398718062)
+[3.7.4 Actions 40](#__RefHeading___Toc398718062)
 
-[3.8 SUBSCRIBE - Subscribe to topics	40](#__RefHeading___Toc398718063)
+[3.8 SUBSCRIBE - Subscribe to topics 40](#__RefHeading___Toc398718063)
 
-[3.8.1 Fixed header	40](#__RefHeading___Toc398718064)
+[3.8.1 Fixed header 40](#__RefHeading___Toc398718064)
 
-[3.8.2 Variable header	40](#__RefHeading___Toc398718065)
+[3.8.2 Variable header 40](#__RefHeading___Toc398718065)
 
-[3.8.3 Payload	41](#__RefHeading___Toc398718066)
+[3.8.3 Payload 41](#__RefHeading___Toc398718066)
 
-[3.8.4 Response	42](#__RefHeading___Toc398718067)
+[3.8.4 Response 42](#__RefHeading___Toc398718067)
 
-[3.9 SUBACK – Subscribe acknowledgement	43](#__RefHeading___Toc398718068)
+[3.9 SUBACK – Subscribe acknowledgement 43](#__RefHeading___Toc398718068)
 
-[3.9.1 Fixed header	44](#__RefHeading___Toc398718069)
+[3.9.1 Fixed header 44](#__RefHeading___Toc398718069)
 
-[3.9.2 Variable header	44](#__RefHeading___Toc398718070)
+[3.9.2 Variable header 44](#__RefHeading___Toc398718070)
 
-[3.9.3 Payload	44](#__RefHeading___Toc398718071)
+[3.9.3 Payload 44](#__RefHeading___Toc398718071)
 
-[3.10 UNSUBSCRIBE – Unsubscribe from topics	45](#__RefHeading___Toc398718072)
+[3.10 UNSUBSCRIBE – Unsubscribe from topics 45](#__RefHeading___Toc398718072)
 
-[3.10.1 Fixed header	45](#__RefHeading___Toc398718073)
+[3.10.1 Fixed header 45](#__RefHeading___Toc398718073)
 
-[3.10.2 Variable header	45](#__RefHeading___Toc398718074)
+[3.10.2 Variable header 45](#__RefHeading___Toc398718074)
 
-[3.10.3 Payload	46](#__RefHeading___Toc398718075)
+[3.10.3 Payload 46](#__RefHeading___Toc398718075)
 
-[3.10.4 Response	46](#__RefHeading___Toc398718076)
+[3.10.4 Response 46](#__RefHeading___Toc398718076)
 
-[3.11 UNSUBACK – Unsubscribe acknowledgement	47](#__RefHeading___Toc398718077)
+[3.11 UNSUBACK – Unsubscribe acknowledgement 47](#__RefHeading___Toc398718077)
 
-[3.11.1 Fixed header	47](#__RefHeading___Toc398718078)
+[3.11.1 Fixed header 47](#__RefHeading___Toc398718078)
 
-[3.11.2 Variable header	47](#__RefHeading___Toc398718079)
+[3.11.2 Variable header 47](#__RefHeading___Toc398718079)
 
-[3.11.3 Payload	48](#__RefHeading___Toc398718080)
+[3.11.3 Payload 48](#__RefHeading___Toc398718080)
 
-[3.12 PINGREQ – PING request	48](#__RefHeading___Toc398718081)
+[3.12 PINGREQ – PING request 48](#__RefHeading___Toc398718081)
 
-[3.12.1 Fixed header	48](#__RefHeading___Toc398718082)
+[3.12.1 Fixed header 48](#__RefHeading___Toc398718082)
 
-[3.12.2 Variable header	48](#__RefHeading___Toc398718083)
+[3.12.2 Variable header 48](#__RefHeading___Toc398718083)
 
-[3.12.3 Payload	48](#__RefHeading___Toc398718084)
+[3.12.3 Payload 48](#__RefHeading___Toc398718084)
 
-[3.12.4 Response	48](#__RefHeading___Toc398718085)
+[3.12.4 Response 48](#__RefHeading___Toc398718085)
 
-[3.13 PINGRESP – PING response	48](#__RefHeading___Toc398718086)
+[3.13 PINGRESP – PING response 48](#__RefHeading___Toc398718086)
 
-[3.13.1 Fixed header	48](#__RefHeading___Toc398718087)
+[3.13.1 Fixed header 48](#__RefHeading___Toc398718087)
 
-[3.13.2 Variable header	49](#__RefHeading___Toc398718088)
+[3.13.2 Variable header 49](#__RefHeading___Toc398718088)
 
-[3.13.3 Payload	49](#__RefHeading___Toc398718089)
+[3.13.3 Payload 49](#__RefHeading___Toc398718089)
 
-[3.14 DISCONNECT – Disconnect notification	49](#__RefHeading___Toc398718090)
+[3.14 DISCONNECT – Disconnect notification 49](#__RefHeading___Toc398718090)
 
-[3.14.1 Fixed header	49](#__RefHeading___Toc398718091)
+[3.14.1 Fixed header 49](#__RefHeading___Toc398718091)
 
-[3.14.2 Variable header	49](#__RefHeading___Toc398718092)
+[3.14.2 Variable header 49](#__RefHeading___Toc398718092)
 
-[3.14.3 Payload	49](#__RefHeading___Toc398718093)
+[3.14.3 Payload 49](#__RefHeading___Toc398718093)
 
-[3.14.4 Response	49](#__RefHeading___Toc398718094)
+[3.14.4 Response 49](#__RefHeading___Toc398718094)
 
-[4	Operational behavior	51](#__RefHeading___Toc398718095)
+[4 Operational behavior 51](#__RefHeading___Toc398718095)
 
-[4.1 Storing state	51](#__RefHeading___Toc398718096)
+[4.1 Storing state 51](#__RefHeading___Toc398718096)
 
-[4.1.1 Non normative example	51](#__RefHeading___Toc398718097)
+[4.1.1 Non normative example 51](#__RefHeading___Toc398718097)
 
-[4.2 Network Connections	52](#__RefHeading___Toc398718098)
+[4.2 Network Connections 52](#__RefHeading___Toc398718098)
 
-[4.3 Quality of Service levels and protocol flows	52](#__RefHeading___Toc398718099)
+[4.3 Quality of Service levels and protocol flows 52](#__RefHeading___Toc398718099)
 
-[4.3.1 QoS 0: At most once delivery	52](#__RefHeading___Toc398718100)
+[4.3.1 QoS 0: At most once delivery 52](#__RefHeading___Toc398718100)
 
-[4.3.2 QoS 1: At least once delivery	53](#__RefHeading___Toc398718101)
+[4.3.2 QoS 1: At least once delivery 53](#__RefHeading___Toc398718101)
 
-[4.3.3 QoS 2: Exactly once delivery	54](#__RefHeading___Toc398718102)
+[4.3.3 QoS 2: Exactly once delivery 54](#__RefHeading___Toc398718102)
 
-[4.4 Message delivery retry	55](#__RefHeading___Toc398718103)
+[4.4 Message delivery retry 55](#__RefHeading___Toc398718103)
 
-[4.5 Message receipt	56](#__RefHeading___Toc398718104)
+[4.5 Message receipt 56](#__RefHeading___Toc398718104)
 
-[4.6 Message ordering	56](#__RefHeading___Toc398718105)
+[4.6 Message ordering 56](#__RefHeading___Toc398718105)
 
-[4.7 Topic Names and Topic Filters	57](#__RefHeading___Toc398718106)
+[4.7 Topic Names and Topic Filters 57](#__RefHeading___Toc398718106)
 
-[4.7.1 Topic wildcards	57](#__RefHeading___Toc398718107)
+[4.7.1 Topic wildcards 57](#__RefHeading___Toc398718107)
 
-[4.7.2 Topics beginning with $	58](#__RefHeading___Toc398718108)
+[4.7.2 Topics beginning with $ 58](#__RefHeading___Toc398718108)
 
-[4.7.3 Topic semantic and usage	58](#__RefHeading___Toc398718109)
+[4.7.3 Topic semantic and usage 58](#__RefHeading___Toc398718109)
 
-[4.8 Handling errors	59](#__RefHeading___Toc398718110)
+[4.8 Handling errors 59](#__RefHeading___Toc398718110)
 
-[5	Security	60](#__RefHeading___Toc398718111)
+[5 Security 60](#__RefHeading___Toc398718111)
 
-[5.1 Introduction	60](#__RefHeading___Toc398718112)
+[5.1 Introduction 60](#__RefHeading___Toc398718112)
 
-[5.2 MQTT solutions: security and certification	60](#__RefHeading___Toc398718113)
+[5.2 MQTT solutions: security and certification 60](#__RefHeading___Toc398718113)
 
-[5.3 Lightweight cryptography and constrained devices	61](#__RefHeading___Toc398718114)
+[5.3 Lightweight cryptography and constrained devices 61](#__RefHeading___Toc398718114)
 
-[5.4 Implementation notes	61](#__RefHeading___Toc398718115)
+[5.4 Implementation notes 61](#__RefHeading___Toc398718115)
 
-[5.4.1 Authentication of Clients by the Server	61](#__RefHeading___Toc398718116)
+[5.4.1 Authentication of Clients by the Server 61](#__RefHeading___Toc398718116)
 
-[5.4.2 Authorization of Clients by the Server	61](#__RefHeading___Toc398718117)
+[5.4.2 Authorization of Clients by the Server 61](#__RefHeading___Toc398718117)
 
-[5.4.3 Authentication of the Server by the Client	61](#__RefHeading___Toc398718118)
+[5.4.3 Authentication of the Server by the Client 61](#__RefHeading___Toc398718118)
 
-[5.4.4 Integrity of Application Messages and Control Packets	62](#__RefHeading___Toc398718119)
+[5.4.4 Integrity of Application Messages and Control Packets 62](#__RefHeading___Toc398718119)
 
-[5.4.5 Privacy of Application Messages and Control Packets	62](#__RefHeading___Toc398718120)
+[5.4.5 Privacy of Application Messages and Control Packets 62](#__RefHeading___Toc398718120)
 
-[5.4.6 Non-repudiation of message transmission	62](#__RefHeading___Toc398718121)
+[5.4.6 Non-repudiation of message transmission 62](#__RefHeading___Toc398718121)
 
-[5.4.7 Detecting compromise of Clients and Servers	62](#__RefHeading___Toc398718122)
+[5.4.7 Detecting compromise of Clients and Servers 62](#__RefHeading___Toc398718122)
 
-[5.4.8 Detecting abnormal behaviors	63](#__RefHeading___Toc398718123)
+[5.4.8 Detecting abnormal behaviors 63](#__RefHeading___Toc398718123)
 
-[5.4.9 Other security considerations	63](#__RefHeading___Toc398718124)
+[5.4.9 Other security considerations 63](#__RefHeading___Toc398718124)
 
-[5.4.10 Use of SOCKS	64](#__RefHeading___Toc398718125)
+[5.4.10 Use of SOCKS 64](#__RefHeading___Toc398718125)
 
-[5.4.11 Security profiles	64](#__RefHeading___Toc398718126)
+[5.4.11 Security profiles 64](#__RefHeading___Toc398718126)
 
-[6	Using WebSocket as a network transport	65](#__RefHeading___Toc398718127)
+[6 Using WebSocket as a network transport 65](#__RefHeading___Toc398718127)
 
-[6.1 IANA Considerations	65](#__RefHeading___Toc398718128)
+[6.1 IANA Considerations 65](#__RefHeading___Toc398718128)
 
-[7	Conformance	66](#__RefHeading___Toc398718129)
+[7 Conformance 66](#__RefHeading___Toc398718129)
 
-[7.1 Conformance Targets	66](#__RefHeading___Toc398718130)
+[7.1 Conformance Targets 66](#__RefHeading___Toc398718130)
 
-[7.1.1 MQTT Server	66](#__RefHeading___Toc398718131)
+[7.1.1 MQTT Server 66](#__RefHeading___Toc398718131)
 
-[7.1.2 MQTT Client	66](#__RefHeading___Toc398718132)
+[7.1.2 MQTT Client 66](#__RefHeading___Toc398718132)
 
-[Appendix A.	Acknowledgements (non normative)	68](#__RefHeading___Toc398718133)
+[Appendix A. Acknowledgements (non normative) 68](#__RefHeading___Toc398718133)
 
-[Appendix B.	Mandatory normative statements (non normative)	70](#__RefHeading___Toc398718134)
+[Appendix B. Mandatory normative statements (non normative) 70](#__RefHeading___Toc398718134)
 
-[Appendix C.	Revision history (non normative)	80](#__RefHeading___Toc398718135)
+[Appendix C. Revision history (non normative) 80](#__RefHeading___Toc398718135)
 
 Table of Figures and Tables
 
-[Figure 1.1 Structure of UTF-8 encoded strings	13](#__RefHeading___Toc385349200)
+[Figure 1.1 Structure of UTF-8 encoded strings 13](#__RefHeading___Toc385349200)
 
 [Figure 1.2 UTF-8 encoded string non normative example………………………………………………………………..…14](#_Figure_1.2_UTF-8_1)
 
-[Figure 2.1 – Structure of an MQTT Control Packet	16](#__RefHeading___Toc385349205)
+[Figure 2.1 – Structure of an MQTT Control Packet 16](#__RefHeading___Toc385349205)
 
-[Figure 2.2 - Fixed header format	16](#__RefHeading___Toc385349207)
+[Figure 2.2 - Fixed header format 16](#__RefHeading___Toc385349207)
 
-[Table 2.1 - Control packet types	16](#__RefHeading___Toc385349209)
+[Table 2.1 - Control packet types 16](#__RefHeading___Toc385349209)
 
-[Table 2.2 - Flag Bits	17](#__RefHeading___Toc385349211)
+[Table 2.2 - Flag Bits 17](#__RefHeading___Toc385349211)
 
-[Table 2.4 Size of Remaining Length field	18](#__RefHeading___Toc385349213)
+[Table 2.4 Size of Remaining Length field 18](#__RefHeading___Toc385349213)
 
-[Figure 2.3 - Packet Identifier bytes	20](#__RefHeading___Toc385349216)
+[Figure 2.3 - Packet Identifier bytes 20](#__RefHeading___Toc385349216)
 
-[Table 2.5 - Control Packets that contain a Packet Identifier	20](#__RefHeading___Toc385349217)
+[Table 2.5 - Control Packets that contain a Packet Identifier 20](#__RefHeading___Toc385349217)
 
-[Table 2.6 - Control Packets that contain a Payload	21](#__RefHeading___Toc385349219)
+[Table 2.6 - Control Packets that contain a Payload 21](#__RefHeading___Toc385349219)
 
-[Figure 3.1 – CONNECT Packet fixed header	23](#__RefHeading___Toc385349223)
+[Figure 3.1 – CONNECT Packet fixed header 23](#__RefHeading___Toc385349223)
 
-[Figure 3.2 - Protocol Name bytes	23](#__RefHeading___Toc385349226)
+[Figure 3.2 - Protocol Name bytes 23](#__RefHeading___Toc385349226)
 
-[Figure 3.3 - Protocol Level byte	24](#__RefHeading___Toc385349228)
+[Figure 3.3 - Protocol Level byte 24](#__RefHeading___Toc385349228)
 
-[Figure 3.4 - Connect Flag bits	24](#__RefHeading___Toc385349230)
+[Figure 3.4 - Connect Flag bits 24](#__RefHeading___Toc385349230)
 
-[Figure 3.5 Keep Alive bytes	27](#__RefHeading___Toc385349238)
+[Figure 3.5 Keep Alive bytes 27](#__RefHeading___Toc385349238)
 
-[Figure 3.6 - Variable header non normative example	28](#__RefHeading___Toc385349240)
+[Figure 3.6 - Variable header non normative example 28](#__RefHeading___Toc385349240)
 
-[Figure 3.7 - Password bytes	30](#__RefHeading___Toc385349247)
+[Figure 3.7 - Password bytes 30](#__RefHeading___Toc385349247)
 
-[Figure 3.8 – CONNACK Packet fixed header	31](#__RefHeading___Toc385349251)
+[Figure 3.8 – CONNACK Packet fixed header 31](#__RefHeading___Toc385349251)
 
-[Figure 3.9 – CONNACK Packet variable header	31](#__RefHeading___Toc385349253)
+[Figure 3.9 – CONNACK Packet variable header 31](#__RefHeading___Toc385349253)
 
-[Table 3.1 – Connect Return code values	32](#__RefHeading___Toc385349257)
+[Table 3.1 – Connect Return code values 32](#__RefHeading___Toc385349257)
 
-[Figure 3.10 – PUBLISH Packet fixed header	33](#__RefHeading___Toc385349261)
+[Figure 3.10 – PUBLISH Packet fixed header 33](#__RefHeading___Toc385349261)
 
-[Table 3.2 - QoS definitions	34](#__RefHeading___Toc385349264)
+[Table 3.2 - QoS definitions 34](#__RefHeading___Toc385349264)
 
-[Table 3.3 - Publish Packet non normative example	35](#__RefHeading___Toc385349270)
+[Table 3.3 - Publish Packet non normative example 35](#__RefHeading___Toc385349270)
 
-[Figure 3.11 - Publish Packet variable header non normative example	35](#__RefHeading___Toc385349271)
+[Figure 3.11 - Publish Packet variable header non normative example 35](#__RefHeading___Toc385349271)
 
-[Table 3.4 - Expected Publish Packet response	36](#__RefHeading___Toc385349274)
+[Table 3.4 - Expected Publish Packet response 36](#__RefHeading___Toc385349274)
 
-[Figure 3.12 - PUBACK Packet fixed header	37](#__RefHeading___Toc385349278)
+[Figure 3.12 - PUBACK Packet fixed header 37](#__RefHeading___Toc385349278)
 
-[Figure 3.13 – PUBACK Packet variable header	37](#__RefHeading___Toc385349280)
+[Figure 3.13 – PUBACK Packet variable header 37](#__RefHeading___Toc385349280)
 
-[Figure 3.14 – PUBREC Packet fixed header	38](#__RefHeading___Toc385349285)
+[Figure 3.14 – PUBREC Packet fixed header 38](#__RefHeading___Toc385349285)
 
-[Figure 3.15 – PUBREC Packet variable header	38](#__RefHeading___Toc385349287)
+[Figure 3.15 – PUBREC Packet variable header 38](#__RefHeading___Toc385349287)
 
-[Figure 3.16 – PUBREL Packet fixed header	38](#__RefHeading___Toc385349292)
+[Figure 3.16 – PUBREL Packet fixed header 38](#__RefHeading___Toc385349292)
 
-[Figure 3.17 – PUBREL Packet variable header	39](#__RefHeading___Toc385349294)
+[Figure 3.17 – PUBREL Packet variable header 39](#__RefHeading___Toc385349294)
 
-[Figure 3.18 – PUBCOMP Packet fixed header	39](#__RefHeading___Toc385349299)
+[Figure 3.18 – PUBCOMP Packet fixed header 39](#__RefHeading___Toc385349299)
 
-[Figure 3.19 – PUBCOMP Packet variable header	40](#__RefHeading___Toc385349301)
+[Figure 3.19 – PUBCOMP Packet variable header 40](#__RefHeading___Toc385349301)
 
-[Figure 3.20 – SUBSCRIBE Packet fixed header	40](#__RefHeading___Toc385349306)
+[Figure 3.20 – SUBSCRIBE Packet fixed header 40](#__RefHeading___Toc385349306)
 
-[Figure 3.21 - Variable header with a Packet Identifier of 10, Non normative example	41](#__RefHeading___Toc385349309)
+[Figure 3.21 - Variable header with a Packet Identifier of 10, Non normative example 41](#__RefHeading___Toc385349309)
 
-[Figure 3.22 – SUBSCRIBE Packet payload format	41](#__RefHeading___Toc385349311)
+[Figure 3.22 – SUBSCRIBE Packet payload format 41](#__RefHeading___Toc385349311)
 
-[Table 3.5 - Payload non normative example	42](#__RefHeading___Toc385349313)
+[Table 3.5 - Payload non normative example 42](#__RefHeading___Toc385349313)
 
-[Figure 3.23 - Payload byte format non normative example	42](#__RefHeading___Toc385349314)
+[Figure 3.23 - Payload byte format non normative example 42](#__RefHeading___Toc385349314)
 
-[Figure 3.24 – SUBACK Packet fixed header	44](#__RefHeading___Toc385349318)
+[Figure 3.24 – SUBACK Packet fixed header 44](#__RefHeading___Toc385349318)
 
-[Figure 3.25 – SUBACK Packet variable header	44](#__RefHeading___Toc385349320)
+[Figure 3.25 – SUBACK Packet variable header 44](#__RefHeading___Toc385349320)
 
-[Figure 3.26 – SUBACK Packet payload format	44](#__RefHeading___Toc385349322)
+[Figure 3.26 – SUBACK Packet payload format 44](#__RefHeading___Toc385349322)
 
-[Table 3.6 - Payload non normative example	45](#__RefHeading___Toc385349324)
+[Table 3.6 - Payload non normative example 45](#__RefHeading___Toc385349324)
 
-[Figure 3.27 - Payload byte format non normative example	45](#__RefHeading___Toc385349325)
+[Figure 3.27 - Payload byte format non normative example 45](#__RefHeading___Toc385349325)
 
-[Figure 3.28 – UNSUBSCRIBE Packet Fixed header	45](#__RefHeading___Toc385349328)
+[Figure 3.28 – UNSUBSCRIBE Packet Fixed header 45](#__RefHeading___Toc385349328)
 
-[Figure 3.29 – UNSUBSCRIBE Packet variable header	45](#__RefHeading___Toc385349330)
+[Figure 3.29 – UNSUBSCRIBE Packet variable header 45](#__RefHeading___Toc385349330)
 
-[Table3.7 - Payload non normative example	46](#__RefHeading___Toc385349333)
+[Table3.7 - Payload non normative example 46](#__RefHeading___Toc385349333)
 
-[Figure 3.30 - Payload byte format non normative example	46](#__RefHeading___Toc385349334)
+[Figure 3.30 - Payload byte format non normative example 46](#__RefHeading___Toc385349334)
 
-[Figure 3.31 – UNSUBACK Packet fixed header	47](#__RefHeading___Toc385349338)
+[Figure 3.31 – UNSUBACK Packet fixed header 47](#__RefHeading___Toc385349338)
 
-[Figure 3.32 – UNSUBACK Packet variable header	47](#__RefHeading___Toc385349340)
+[Figure 3.32 – UNSUBACK Packet variable header 47](#__RefHeading___Toc385349340)
 
-[Figure 3.33 – PINGREQ Packet fixed header	48](#__RefHeading___Toc385349344)
+[Figure 3.33 – PINGREQ Packet fixed header 48](#__RefHeading___Toc385349344)
 
-[Figure 3.34 – PINGRESP Packet fixed header	48](#__RefHeading___Toc385349350)
+[Figure 3.34 – PINGRESP Packet fixed header 48](#__RefHeading___Toc385349350)
 
-[Figure 3.35 – DISCONNECT Packet fixed header	49](#__RefHeading___Toc385349355)
+[Figure 3.35 – DISCONNECT Packet fixed header 49](#__RefHeading___Toc385349355)
 
-[Figure 4.1 – QoS 0 protocol flow diagram, non normative example	52](#__RefHeading___Toc385349365)
+[Figure 4.1 – QoS 0 protocol flow diagram, non normative example 52](#__RefHeading___Toc385349365)
 
-[Figure 4.2 – QoS 1 protocol flow diagram, non normative example	53](#__RefHeading___Toc385349367)
+[Figure 4.2 – QoS 1 protocol flow diagram, non normative example 53](#__RefHeading___Toc385349367)
 
-[Figure 4.3 – QoS 2 protocol flow diagram, non normative example	54](#__RefHeading___Toc385349369)
+[Figure 4.3 – QoS 2 protocol flow diagram, non normative example 54](#__RefHeading___Toc385349369)
 
-[Figure 6.1 - IANA WebSocket Identifier	65](#__RefHeading___Toc385349403)
+[Figure 6.1 - IANA WebSocket Identifier 65](#__RefHeading___Toc385349403)
 
 # Introduction
 
@@ -3549,7 +3549,7 @@ conformance requirements. 
 |        \[MQTT-3.1.3-7\]        |                                                                                                                                                                                                                                                                                                                                                        If the Client supplies a zero-byte ClientId, the Client MUST also set CleanSession to 1.                                                                                                                                                                                                                                                                                                                                                         |
 |        \[MQTT-3.1.3-8\]        |                                                                                                                                                                                                                                                                                           If the Client supplies a zero-byte ClientId with CleanSession set to 0, the Server MUST respond to the CONNECT Packet with a CONNACK return code 0x02 (Identifier rejected) and then close the Network Connection.                                                                                                                                                                                                                                                                                            |
 |        \[MQTT-3.1.3-9\]        |                                                                                                                                                                                                                                                                                                                  If the Server rejects the ClientId it MUST respond to the CONNECT Packet with a CONNACK return code 0x02 (Identifier rejected) and then close the Network Connection.                                                                                                                                                                                                                                                                                                                  |
-|       \[MQTT-3.1.3-10\]        |                                                                                                                                                                                                                                                                                                                                                               The Will Topic MUST be a UTF-8 encoded string as defined in Section ‎1.5.3.                                                                                                                                                                                                                                                                                                                                                                |
+|       \[MQTT-3.1.3-10\]        |                                                                                                                                                                                                                                                                                                                                                               The Will Topic MUST be a UTF-8 encoded string as defined in Section ‎1.5.3.                                                                                                                                                                                                                                                                                                                                                               |
 |       \[MQTT-3.1.3-11\]        |                                                                                                                                                                                                                                                                                                                                                                The User Name MUST be a UTF-8 encoded string as defined in Section 1.5.3.                                                                                                                                                                                                                                                                                                                                                                |
 |        \[MQTT-3.1.4-1\]        |                                                                                                                                                                                                                                                                                                                         The Server MUST validate that the CONNECT Packet conforms to section and close the Network Connection without sending a CONNACK if it does not conform.                                                                                                                                                                                                                                                                                                                         |
 |        \[MQTT-3.1.4-2\]        |                                                                                                                                                                                                                                                                                                                                        If the ClientId represents a Client already connected to the Server then the Server MUST disconnect the existing Client.                                                                                                                                                                                                                                                                                                                                         |

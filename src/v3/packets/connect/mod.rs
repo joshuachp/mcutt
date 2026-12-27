@@ -109,7 +109,7 @@ impl<'a> Parsed for Connect<'a> {
         } = self;
 
         if fixed.packet_type() != ControlPacketType::Connect {
-            return Err(Error::new(ErrorKind::Invalid, "controll packet type"));
+            return Err(Error::new(ErrorKind::Invalid, "control packet type"));
         }
 
         header.validate()?;

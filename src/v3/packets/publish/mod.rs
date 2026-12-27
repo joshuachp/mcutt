@@ -165,7 +165,10 @@ impl<'a> Parsed for Publish<'a> {
     fn validate(&self) -> Result<(), crate::bytes::Error> {
         // The DUP flag MUST be 0 for QoS 0 messages [MQTT-3.3.1-2]
         if self.qos() == Qos::AtMostOnce && self.fixed.flags().contains(TypeFlags::PUBLISH_DUP) {
-            return Err(Error::new(ErrorKind::Invalid, "PUBLISH QoS 0 with DUP flag"));
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "PUBLISH QoS 0 with DUP flag",
+            ));
         }
 
         validate_topic_name(self.topic.as_str())

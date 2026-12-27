@@ -132,7 +132,7 @@ impl<'a> Decode<'a> for SubAck {
                     Error::new(ErrorKind::Invalid, "SUBACK return code alignment")
                 }
                 ConvertError::Size(_) => {
-                    Error::new(ErrorKind::NotEnoughSpace, "SUBACK not enought space")
+                    Error::new(ErrorKind::NotEnoughSpace, "SUBACK not enough space")
                 }
                 ConvertError::Validity(_) => {
                     Error::new(ErrorKind::Invalid, "SUBACK return code is reserved")

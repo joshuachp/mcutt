@@ -1,0 +1,91 @@
+name: publish
+# When a release is published or called manually
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - main
+      - release-[0-9]+.[0-9]+
+
+concurrency:
+  group: publish-${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  # It's not safe to cancel the publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+env:
+  CI: "true"
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+  NEXTEST_PROFILE: "ci"
+  MAIN_CRATE: "mcutt"
+  EXPORT_FOR_CI: "true"
+
+jobs:
+  # Release unpublished packages.
+  release-plz-release:
+    name: release-plz-release
+    runs-on: ubuntu-26.04
+    if: github.repository_owner == 'joshuachp'
+    permissions:
+      contents: write # Needed to push to the release PR branch, tag and release
+      id-token: write # Needed to authenticate with crates.io
+      pull-requests: read # Needed to read the release PRs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: $/.github/actions/install-deps
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Run release-plz
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  # Create a PR with the new versions and changelog, preparing the next release.
+  release-plz-pr:
+    name: release-plz-pr
+    runs-on: ubuntu-26.04
+    if: github.repository_owner == 'joshuachp'
+    permissions:
+      contents: write # Needed to push to the release PR branch, tag and release
+      pull-requests: write # Needed to read the release PRs
+      id-token: write # Needed to authenticate with crates.io
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: $/.github/actions/install-deps
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Run release-plz
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

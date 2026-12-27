@@ -23,7 +23,10 @@ fn mqtt_3_2_0_1_client_rejects_non_connack_first() {
             .clean_session();
         let res = client.connect(builder);
 
-        assert!(res.is_err(), "a PUBLISH before the CONNACK must be rejected");
+        assert!(
+            res.is_err(),
+            "a PUBLISH before the CONNACK must be rejected"
+        );
         assert_eq!(peer.expect_packet("CONNECT").packet_type(), 1);
         peer.assert_closed();
     });

@@ -64,7 +64,8 @@ impl<'a> Decode<'a> for Packet<'a> {
     type Out = Self;
 
     fn parse(buf: &'a [u8]) -> Result<(Self::Out, &'a [u8]), crate::bytes::Error> {
-        let (pkg_type, _falgs) = buf.first()
+        let (pkg_type, _flags) = buf
+            .first()
             .ok_or(Error::new(ErrorKind::NotEnoughSpace, "empty buffer"))
             .copied()
             .and_then(ControlPacketType::parse)?;
