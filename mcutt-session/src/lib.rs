@@ -94,6 +94,26 @@ pub fn closed_error() -> Error {
     Error::new(ErrorKind::Closed, "connection")
 }
 
+/// Maximum bytes for a single write on Windows, it's the default size of the send buffer.
+const WINDOWS_MAX_WRITE: usize = 64 * 1024;
+
+/// Returns the first bytes of the buffer, to pass to a single write of a non blocking socket.
+///
+/// On Windows a non blocking write accepts all the bytes, whatever the size, if the send buffer is
+/// not already full. A big packet would be copied in the memory of the system even if the Server is
+/// not reading, so the write never waits and a slow Server can't be told from a dead one. With
+/// smaller writes the socket is full after the size of the send buffer.
+///
+/// On the other platforms it's the whole buffer, since only the bytes that fit are written.
+#[must_use]
+pub fn write_chunk(buf: &[u8]) -> &[u8] {
+    if cfg!(windows) {
+        &buf[..buf.len().min(WINDOWS_MAX_WRITE)]
+    } else {
+        buf
+    }
+}
+
 /// What to do with a received packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -749,6 +769,20 @@ mod tests {
         session
             .handle(&Packet::consume(&[header, 2, msb, lsb]).unwrap())
             .unwrap()
+    }
+
+    #[test]
+    fn write_chunk_is_limited_only_on_windows() {
+        let buf = vec![0x42; WINDOWS_MAX_WRITE + 1];
+        let expected = if cfg!(windows) {
+            WINDOWS_MAX_WRITE
+        } else {
+            buf.len()
+        };
+
+        assert_eq!(write_chunk(&buf).len(), expected);
+        assert_eq!(write_chunk(&buf[..10]), &buf[..10]);
+        assert!(write_chunk(&[]).is_empty());
     }
 
     #[test]

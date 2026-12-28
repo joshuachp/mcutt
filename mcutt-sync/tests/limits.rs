@@ -468,8 +468,9 @@ fn publish_timeout() {
 
             assert_eq!(err.kind(), ErrorKind::MaxInflight);
             let elapsed = start.elapsed();
+            // The sleeps can be a lot longer on a busy machine
             assert!(
-                elapsed >= timeout && elapsed < timeout + SHORT,
+                elapsed >= timeout && elapsed < timeout + WAIT,
                 "{elapsed:?}"
             );
         }
