@@ -10,6 +10,7 @@ set: [errexit, nounset, pipefail]
 
 vars:
   MAIN_CRATE: "mcutt"
+  CRATES: "mcutt-core mcutt-packets mcutt-sync mcutt"
   MSRV: 1.88
 
 env:
@@ -128,12 +129,14 @@ tasks:
   cargo-docs-rs:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Check that the doc build on docs.rs"
-    cmd: cargo +nightly docs-rs --locked -p '{{ .MAIN_CRATE }}'
+    cmds:
+      - for: { var: CRATES }
+        cmd: cargo +nightly docs-rs --locked -p '{{ .ITEM }}'
 
   cargo-features:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Check each feature"
-    cmd: cargo hack --each-feature check --locked -p  '{{ .MAIN_CRATE }}'
+    cmd: cargo hack --each-feature check --locked --workspace
 
   cargo-test:
     if: '[[ "$IS_CRATE" = "true" ]]'
@@ -146,7 +149,7 @@ tasks:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Run check with the msrv {{ .MSRV }}"
     cmds:
-      - cargo '+{{ .MSRV }}' hack --no-dev-deps check --all-features -p '{{ .MAIN_CRATE }}'
+      - cargo '+{{ .MSRV }}' hack --no-dev-deps check --all-features --workspace
 
   cargo-minimal-versions:
     desc: "Check if the minimal versions are correct"

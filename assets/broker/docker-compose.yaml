@@ -8,6 +8,22 @@ services:
     volumes:
       - data:/mosquitto/data:rw
       - log:/mosquitto/log:rw
+    healthcheck:
+      # Receive a message, the port could be open before the broker is ready
+      test:
+        - CMD
+        - mosquitto_sub
+        - --host
+        - 127.0.0.1
+        - --topic
+        - $$SYS/broker/version
+        - -C
+        - "1"
+        - -W
+        - "3"
+      interval: 2s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
 # volumes for mapping data,config and log

@@ -271,6 +271,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
 
 [[package]]
+name = "e2e"
+version = "0.1.0"
+dependencies = [
+ "eyre",
+ "mcutt-sync",
+ "mio",
+ "pretty_assertions",
+ "rstest",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -474,12 +485,42 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "mcutt"
 version = "0.1.0-init1"
 dependencies = [
+ "mcutt-core",
+ "mcutt-packets",
+ "mcutt-sync",
+]
+
+[[package]]
+name = "mcutt-core"
+version = "0.1.0-init1"
+dependencies = [
+ "insta",
+ "pretty_assertions",
+]
+
+[[package]]
+name = "mcutt-packets"
+version = "0.1.0-init1"
+dependencies = [
  "bitflags",
+ "insta",
+ "mcutt-core",
+ "memchr",
+ "pretty_assertions",
+ "rstest",
+ "zerocopy",
+ "zerocopy-derive",
+]
+
+[[package]]
+name = "mcutt-sync"
+version = "0.1.0-init1"
+dependencies = [
  "color-eyre",
  "criterion",
  "eyre",
- "insta",
- "memchr",
+ "mcutt-core",
+ "mcutt-packets",
  "mio",
  "nix",
  "pretty_assertions",
@@ -487,8 +528,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber",
- "zerocopy",
- "zerocopy-derive",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,0 +1,18 @@
+[package]
+name = "e2e"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "End-to-end tests of the mcutt clients against a real MQTT broker"
+
+[dependencies]
+eyre = { workspace = true }
+mcutt-sync = { workspace = true }
+mio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+rstest = { workspace = true }

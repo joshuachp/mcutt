@@ -25,7 +25,10 @@ listPackage() {
 }
 
 pkgsFiles=$(
-    cat <(cargo package --allow-dirty -l -p "mcutt") |
+    # e2e is not published, but the workspace needs all its members
+    for crate in e2e mcutt-core mcutt-packets mcutt-sync mcutt; do
+        listPackage "$crate"
+    done |
         sort -i |
         uniq
 )
@@ -41,7 +44,7 @@ if [[ -z $toCopy ]]; then
     exit
 fi
 
-cp -v Cargo.toml Cargo.lock "$workingDir"
+cp -v Cargo.toml Cargo.lock README.md "$workingDir"
 
 echo "$toCopy" | while read -r file; do
     parent=$(dirname "$file")
