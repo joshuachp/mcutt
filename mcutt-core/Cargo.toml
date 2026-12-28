@@ -1,0 +1,24 @@
+[package]
+name = "mcutt-core"
+version = "0.1.0-init1"
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Generic types and traits shared by the mcutt MQTT crates"
+
+[features]
+default = ["std"]
+# Enable the types that need an allocator
+alloc = []
+# Enable the std system features
+std = ["alloc"]
+# Helpers for the tests of the other crates, not part of the public API
+__test-utils = []
+
+[dev-dependencies]
+insta = { workspace = true }
+pretty_assertions = { workspace = true }

@@ -25,7 +25,9 @@ listPackage() {
 }
 
 pkgsFiles=$(
-    cat <(cargo package --allow-dirty -l -p "mcutt") |
+    for crate in mcutt-core mcutt-packets mcutt; do
+        listPackage "$crate"
+    done |
         sort -i |
         uniq
 )
@@ -41,7 +43,7 @@ if [[ -z $toCopy ]]; then
     exit
 fi
 
-cp -v Cargo.toml Cargo.lock "$workingDir"
+cp -v Cargo.toml Cargo.lock README.md "$workingDir"
 
 echo "$toCopy" | while read -r file; do
     parent=$(dirname "$file")

@@ -55,6 +55,7 @@ gethtml_wrapper() {
 
 }
 
+# Name of the report, it includes all the crates of the workspace
 crate="mcutt"
 
 # Clean up old coverage artifacts
@@ -71,7 +72,7 @@ fi
 
 # Currently branch coverage can be broken on nightly
 cargo llvm-cov \
-    --all-features -p "$crate" \
+    --all-features --workspace \
     --lcov \
     --output-path "$out_path"
 

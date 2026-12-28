@@ -1,6 +1,9 @@
-[package]
-name = "mcutt"
-version = "0.1.0-init1"
+[workspace]
+members = ["mcutt", "mcutt-core", "mcutt-packets"]
+# Default of the edition 2024, but it must be explicit in a virtual workspace
+resolver = "3"
+
+[workspace.package]
 categories = [
   "asynchronous",
   "embedded",
@@ -9,38 +12,25 @@ categories = [
 edition = "2024"
 keywords = ["mqtt", "iot", "networking"]
 license = "MIT OR Apache-2.0"
+readme = "README.md"
 repository = "https://github.com/joshuachp/mcutt"
 rust-version = "1.88"
-description = "mcutt is a simple and transport agnostic MQTT v3.1 client library"
 
-[features]
-default = ["sync"]
-# Enable the std and deps alloc features
-alloc = ["dep:tracing", "memchr/alloc", "zerocopy/alloc"]
-# Enable the std system features
-std = ["alloc", "tracing/std", "memchr/std", "zerocopy/std"]
-# Enables the std sync client using the std lib sockets
-sync = ["std", "dep:mio", "dep:nix"]
-
-[dependencies]
+[workspace.dependencies]
 bitflags = "2.10.0"
-memchr = { version = "2.7.6", default-features = false }
-mio = { version = "1.1.1", optional = true, features = ["os-poll", "net", "os-ext"] }
-nix = { version = "0.32.0", features = ["time"], optional = true }
-tracing = { version = "0.1.41", default-features = false, optional = true, features = ["attributes"] }
-zerocopy = { version = "0.8.27", features = ["derive"] }
-zerocopy-derive = "0.8.27"
-
-[dev-dependencies]
 color-eyre = "0.6.5"
 criterion = "0.8.2"
 eyre = "0.6.12"
 insta = "1.46.1"
+mcutt-core = { version = "0.1.0-init1", path = "mcutt-core", default-features = false }
+mcutt-packets = { version = "0.1.0-init1", path = "mcutt-packets", default-features = false }
+memchr = { version = "2.7.6", default-features = false }
+mio = { version = "1.1.1", features = ["os-poll", "net", "os-ext"] }
+nix = { version = "0.32.0", features = ["time"] }
 pretty_assertions = "1.4.1"
 rstest = "0.29.1"
+tracing = { version = "0.1.41", default-features = false, features = ["attributes"] }
 tracing-error = "0.2.1"
 tracing-subscriber = "0.3.20"
-
-[[bench]]
-name = "publish"
-harness = false
+zerocopy = { version = "0.8.27", features = ["derive"] }
+zerocopy-derive = "0.8.27"

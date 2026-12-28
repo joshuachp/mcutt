@@ -22,6 +22,20 @@ git_release_enable = true
 changelog_update = true
 changelog_path = "./CHANGELOG.md"
 
+[[package]]
+name = "mcutt-core"
+git_tag_name = "mcutt-core-v{{ version }}"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "./mcutt-core/CHANGELOG.md"
+
+[[package]]
+name = "mcutt-packets"
+git_tag_name = "mcutt-packets-v{{ version }}"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "./mcutt-packets/CHANGELOG.md"
+
 [changelog]
 trim = false
 protect_breaking_commits = true

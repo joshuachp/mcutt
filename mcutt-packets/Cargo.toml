@@ -1,0 +1,33 @@
+[package]
+name = "mcutt-packets"
+version = "0.1.0-init1"
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Encoding and decoding of the MQTT packets for the mcutt client library"
+
+[features]
+default = ["std", "mqtt_3_1_1"]
+# Enable the deps alloc features
+alloc = ["mcutt-core/alloc", "memchr?/alloc", "zerocopy?/alloc"]
+# Enable the std system features
+std = ["alloc", "mcutt-core/std", "memchr?/std", "zerocopy?/std"]
+# Packets of the MQTT version 3.1.1
+mqtt_3_1_1 = ["dep:bitflags", "dep:memchr", "dep:zerocopy", "dep:zerocopy-derive"]
+
+[dependencies]
+bitflags = { workspace = true, optional = true }
+mcutt-core = { workspace = true }
+memchr = { workspace = true, optional = true }
+zerocopy = { workspace = true, optional = true }
+zerocopy-derive = { workspace = true, optional = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+mcutt-core = { workspace = true, features = ["__test-utils"] }
+pretty_assertions = { workspace = true }
+rstest = { workspace = true }

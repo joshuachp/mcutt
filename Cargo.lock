@@ -474,12 +474,11 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "mcutt"
 version = "0.1.0-init1"
 dependencies = [
- "bitflags",
  "color-eyre",
  "criterion",
  "eyre",
- "insta",
- "memchr",
+ "mcutt-core",
+ "mcutt-packets",
  "mio",
  "nix",
  "pretty_assertions",
@@ -487,6 +486,26 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "mcutt-core"
+version = "0.1.0-init1"
+dependencies = [
+ "insta",
+ "pretty_assertions",
+]
+
+[[package]]
+name = "mcutt-packets"
+version = "0.1.0-init1"
+dependencies = [
+ "bitflags",
+ "insta",
+ "mcutt-core",
+ "memchr",
+ "pretty_assertions",
+ "rstest",
  "zerocopy",
  "zerocopy-derive",
 ]
