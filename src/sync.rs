@@ -406,8 +406,9 @@ where
 {
     #[instrument(skip_all)]
     fn flush(&self) -> Result<(), Error> {
-        Write::flush(&mut &self.inner)
-            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while flusing the writer"))
+        Write::flush(&mut &self.inner).map_err(|error| {
+            Error::new(ErrorKind::StdIo(error.kind()), "while flushing the writer")
+        })
     }
 
     /// Sends a PING packet if no other packet was sent since the last tick.

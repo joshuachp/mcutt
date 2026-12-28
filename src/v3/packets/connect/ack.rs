@@ -42,7 +42,7 @@ impl ConnAck {
     pub fn error_for_code(self) -> Result<Self, Error> {
         match self.return_code {
             ReturnCode::Accepted => Ok(self),
-            ReturnCode::ProtocolVersion => Err(Error::new(ErrorKind::Invalid, "protocl version")),
+            ReturnCode::ProtocolVersion => Err(Error::new(ErrorKind::Invalid, "protocol version")),
             ReturnCode::IdentifierRejected => Err(Error::new(ErrorKind::Invalid, "client id")),
             ReturnCode::ServerUnavailable => {
                 Err(Error::new(ErrorKind::Invalid, "server not available"))

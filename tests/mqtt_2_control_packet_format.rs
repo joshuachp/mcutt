@@ -163,7 +163,8 @@ fn mqtt_2_2_2_1_pubcomp_reserved_flags() {
 #[case::pubcomp(ack_raw(0x72, 1))]
 #[case::suback(suback_raw(0x92, 1, &[0x00]))]
 #[case::unsuback(ack_raw(0xB4, 1))]
-#[case::pingresp(vec![0xD1, 0x00])]fn mqtt_2_2_2_2_invalid_flags_close_connection(#[case] bytes: Vec<u8>) {
+#[case::pingresp(vec![0xD1, 0x00])]
+fn mqtt_2_2_2_2_invalid_flags_close_connection(#[case] bytes: Vec<u8>) {
     assert_rejected_and_closed(bytes);
 }
 

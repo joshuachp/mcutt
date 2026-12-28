@@ -1,0 +1,40 @@
+name: e2e-test
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+# Spend CI time only on latest ref
+concurrency:
+  group: e2e-test-${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CI: "true"
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+  NEXTEST_PROFILE: "ci"
+  MAIN_CRATE: "mcutt"
+  EXPORT_FOR_CI: "true"
+
+jobs:
+  e2e-test:
+    name: e2e-test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - uses: $/.github/actions/install-deps
+      - run: ./scripts/ci/e2e-test.sh
