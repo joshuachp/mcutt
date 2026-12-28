@@ -13,6 +13,7 @@ description = "Sync MQTT client of the mcutt library, using the standard library
 [dependencies]
 mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
+mcutt-session = { workspace = true }
 mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 
@@ -30,6 +31,7 @@ windows-sys = { workspace = true, features = [
 color-eyre = { workspace = true }
 criterion = { workspace = true }
 eyre = { workspace = true }
+mcutt-test = { path = "../mcutt-test" }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
 tracing-error = { workspace = true }

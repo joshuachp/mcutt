@@ -7,3 +7,5 @@ pub use mcutt_core;
 pub use mcutt_packets;
 #[cfg(feature = "sync")]
 pub use mcutt_sync;
+#[cfg(feature = "tokio")]
+pub use mcutt_tokio;

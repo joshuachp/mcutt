@@ -135,6 +135,56 @@ impl Encode<PublishAck> for PublishAck {
     }
 }
 
+/// Packet the Client sends automatically in the QoS 2 flow.
+///
+/// The other acknowledgements are sent by the application, see [`PublishAck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Response {
+    /// PUBREC for a duplicate PUBLISH.
+    PubRec(NonZero<u16>),
+    /// PUBREL for a received PUBREC.
+    PubRel(NonZero<u16>),
+    /// PUBCOMP for a received PUBREL.
+    PubComp(NonZero<u16>),
+}
+
+impl Response {
+    /// Returns the packet identifier of the response.
+    #[must_use]
+    pub fn pkid(&self) -> NonZero<u16> {
+        match self {
+            Response::PubRec(pkid) | Response::PubRel(pkid) | Response::PubComp(pkid) => *pkid,
+        }
+    }
+}
+
+impl Input<Response> for Response {
+    type Validated = ();
+
+    fn validate_value(_value: &Response) -> Result<Self::Validated, Error> {
+        Ok(())
+    }
+}
+
+impl Encode<Response> for Response {
+    fn encode_len(value: &Response) -> Result<usize, Error> {
+        PacketId::encode_len(&value.pkid())
+    }
+
+    #[cfg(feature = "std")]
+    fn write_sync<W>(writer: &mut W, value: &Response) -> Result<usize, Error>
+    where
+        W: std::io::Write,
+    {
+        match value {
+            Response::PubRec(pkid) => rec::PubRec::write_sync(writer, pkid),
+            Response::PubRel(pkid) => rel::PubRel::write_sync(writer, pkid),
+            Response::PubComp(pkid) => comp::PubComp::write_sync(writer, pkid),
+        }
+    }
+}
+
 impl<'a> Display for Publish<'a> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{} topic({})", ControlPacketType::Publish, self.topic,)?;
@@ -215,12 +265,9 @@ impl<'a> Encode<PublishBuilder<'a>> for Publish<'a> {
             written += PacketId::write_sync(writer, pkid)?;
         }
 
-        writer.write_all(value.payload).map_err(|error| {
-            Error::new(
-                ErrorKind::StdIo(error.kind()),
-                "while writing PUBLISH payload",
-            )
-        })?;
+        writer
+            .write_all(value.payload)
+            .map_err(|error| Error::from_io(&error, "while writing PUBLISH payload"))?;
 
         Ok(written + value.payload.len())
     }
@@ -303,6 +350,24 @@ mod tests {
         insta_snapshots!({
             insta::assert_snapshot!(Hexdump(buf));
         });
+    }
+
+    #[test]
+    fn response_encodes_the_packet() {
+        let pkid = NonZero::new(10).unwrap();
+
+        for (response, header) in [
+            (Response::PubRec(pkid), 0x50),
+            (Response::PubRel(pkid), 0x62),
+            (Response::PubComp(pkid), 0x70),
+        ] {
+            let mut buf = Vec::new();
+
+            let len = Response::write_sync(&mut buf, &response).unwrap();
+
+            assert_eq!(buf, [header, 2, 0, 10]);
+            assert_eq!(len, buf.len());
+        }
     }
 
     #[test]

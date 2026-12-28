@@ -68,7 +68,7 @@ impl Encode<NonZero<u16>> for PacketId {
 
         writer
             .write_all(U16::from(value.get()).as_bytes())
-            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "writing packet ID"))?;
+            .map_err(|error| Error::from_io(&error, "writing packet ID"))?;
 
         Ok(size_of::<Self>())
     }

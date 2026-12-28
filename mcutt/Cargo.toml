@@ -18,8 +18,11 @@ alloc = ["mcutt-core/alloc", "mcutt-packets/alloc"]
 std = ["alloc", "mcutt-core/std", "mcutt-packets/std"]
 # Enables the std sync client using the std lib sockets
 sync = ["std", "dep:mcutt-sync"]
+# Enables the async client using the tokio sockets
+tokio = ["std", "dep:mcutt-tokio"]
 
 [dependencies]
 mcutt-core = { workspace = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 mcutt-sync = { workspace = true, optional = true }
+mcutt-tokio = { workspace = true, optional = true }

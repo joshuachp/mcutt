@@ -95,12 +95,9 @@ impl<'a> Encode<SubAckBuilder<'a>> for SubAck {
         written += PacketId::write_sync(writer, &value.pkid)?;
 
         let bytes = value.return_codes.as_bytes();
-        writer.write_all(bytes).map_err(|error| {
-            Error::new(
-                ErrorKind::StdIo(error.kind()),
-                "while writing SUBACK return codes",
-            )
-        })?;
+        writer
+            .write_all(bytes)
+            .map_err(|error| Error::from_io(&error, "while writing SUBACK return codes"))?;
 
         written += bytes.len();
 

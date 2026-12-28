@@ -213,7 +213,7 @@ where
 
     writer
         .write_all(&buf)
-        .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "writing remaining length"))?;
+        .map_err(|error| Error::from_io(&error, "writing remaining length"))?;
 
     Ok(N)
 }

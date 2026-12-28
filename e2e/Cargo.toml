@@ -10,8 +10,11 @@ description = "End-to-end tests of the mcutt clients against a real MQTT broker"
 
 [dependencies]
 eyre = { workspace = true }
+mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
 mcutt-sync = { workspace = true }
+mcutt-tokio = { workspace = true }
 mio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

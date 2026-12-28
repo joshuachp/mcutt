@@ -4,7 +4,8 @@
 
 use std::time::{Duration, Instant};
 
-use e2e::{Event, Message, TestClient, timed, unique_topic};
+use e2e::sync::{TestClient, timed};
+use e2e::{Event, Message, unique_topic};
 use eyre::{bail, eyre};
 use mcutt_sync::Sender;
 use mcutt_sync::mcutt_packets::v3::Qos;
@@ -31,7 +32,7 @@ fn connects_with_a_clean_session() -> eyre::Result<()> {
 fn connects_with_an_empty_client_id() -> eyre::Result<()> {
     timed(|| {
         let topic = unique_topic("empty-client-id");
-        let mut client = TestClient::builder("").empty_client_id().connect()?;
+        let mut client = TestClient::connect_with(&TestClient::builder("").empty_client_id())?;
 
         client.subscribe(&[(&topic, RequestedQos::AtMostOnce)])?;
         client.publish(&topic, b"payload", Qos::AtMostOnce)?;
@@ -53,14 +54,14 @@ fn persistent_session_keeps_subscriptions_and_messages() -> eyre::Result<()> {
         let options = TestClient::builder("session");
         let persistent = options.clone().persistent_session();
 
-        let mut client = persistent.connect()?;
+        let mut client = TestClient::connect_with(&persistent)?;
         assert!(!client.session_present());
         client.subscribe(&[(&topic, RequestedQos::AtLeastOnce)])?;
         client.disconnect()?;
 
         TestClient::connect("session-publisher")?.publish(&topic, b"offline", Qos::AtLeastOnce)?;
 
-        let mut client = persistent.connect()?;
+        let mut client = TestClient::connect_with(&persistent)?;
         assert!(client.session_present());
         assert_eq!(
             client.recv_message()?,
@@ -69,7 +70,7 @@ fn persistent_session_keeps_subscriptions_and_messages() -> eyre::Result<()> {
         client.disconnect()?;
 
         // A clean session removes the stored one from the broker
-        let client = options.connect()?;
+        let client = TestClient::connect_with(&options)?;
         assert!(!client.session_present());
         client.disconnect()
     })
@@ -274,10 +275,12 @@ fn will_is_sent_when_the_connection_is_lost() -> eyre::Result<()> {
         let mut observer = TestClient::connect("observer")?;
         observer.subscribe(&[(&topic, RequestedQos::AtLeastOnce)])?;
 
-        TestClient::builder("will")
-            .will(&topic, b"lost", Qos::AtLeastOnce)
-            .connect()?
-            .abort();
+        TestClient::connect_with(&TestClient::builder("will").will(
+            &topic,
+            b"lost",
+            Qos::AtLeastOnce,
+        ))?
+        .abort();
 
         assert_eq!(
             observer.recv_message()?,
@@ -297,10 +300,10 @@ fn will_is_discarded_after_a_disconnect() -> eyre::Result<()> {
         observer.subscribe(&[(&topic, RequestedQos::AtLeastOnce)])?;
 
         let options = TestClient::builder("no-will").will(&topic, b"lost", Qos::AtLeastOnce);
-        options.connect()?.disconnect()?;
+        TestClient::connect_with(&options)?.disconnect()?;
 
         // With the same client id, the broker has to be done with the previous connection
-        let mut client = options.connect()?;
+        let mut client = TestClient::connect_with(&options)?;
         client.publish(&topic, b"alive", Qos::AtLeastOnce)?;
         assert_eq!(observer.recv_message()?.payload, b"alive");
 
@@ -317,7 +320,8 @@ fn keep_alive_keeps_an_idle_client_connected() -> eyre::Result<()> {
         let idle = Duration::from_secs(3);
         let topic = unique_topic("keep-alive");
 
-        let mut client = TestClient::builder("keep-alive").keep_alive(1).connect()?;
+        let mut client =
+            TestClient::connect_with(&TestClient::builder("keep-alive").keep_alive(1))?;
         client.subscribe(&[(&topic, RequestedQos::AtLeastOnce)])?;
 
         let start = Instant::now();

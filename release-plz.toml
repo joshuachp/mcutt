@@ -37,11 +37,25 @@ changelog_update = true
 changelog_path = "./mcutt-packets/CHANGELOG.md"
 
 [[package]]
+name = "mcutt-session"
+git_tag_name = "mcutt-session-v{{ version }}"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "./mcutt-session/CHANGELOG.md"
+
+[[package]]
 name = "mcutt-sync"
 git_tag_name = "mcutt-sync-v{{ version }}"
 git_tag_enable = true
 changelog_update = true
 changelog_path = "./mcutt-sync/CHANGELOG.md"
+
+[[package]]
+name = "mcutt-tokio"
+git_tag_name = "mcutt-tokio-v{{ version }}"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "./mcutt-tokio/CHANGELOG.md"
 
 [changelog]
 trim = false

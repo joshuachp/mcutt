@@ -1,0 +1,28 @@
+[package]
+name = "mcutt-tokio"
+version = "0.1.0-init1"
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Async MQTT client of the mcutt library, using the tokio sockets"
+
+[dependencies]
+mcutt-core = { workspace = true, features = ["std"] }
+mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
+mcutt-session = { workspace = true }
+socket2 = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+tracing = { workspace = true, features = ["std", "attributes"] }
+
+[dev-dependencies]
+color-eyre = { workspace = true }
+mcutt-test = { path = "../mcutt-test" }
+pretty_assertions = { workspace = true }
+rstest = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing-error = { workspace = true }
+tracing-subscriber = { workspace = true }

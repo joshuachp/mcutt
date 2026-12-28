@@ -1,5 +1,14 @@
 [workspace]
-members = ["e2e", "mcutt", "mcutt-core", "mcutt-packets", "mcutt-sync"]
+members = [
+  "e2e",
+  "mcutt",
+  "mcutt-core",
+  "mcutt-packets",
+  "mcutt-session",
+  "mcutt-sync",
+  "mcutt-test",
+  "mcutt-tokio",
+]
 # Default of the edition 2024, but it must be explicit in a virtual workspace
 resolver = "3"
 
@@ -24,12 +33,16 @@ eyre = "0.6.12"
 insta = "1.46.1"
 mcutt-core = { version = "0.1.0-init1", path = "mcutt-core", default-features = false }
 mcutt-packets = { version = "0.1.0-init1", path = "mcutt-packets", default-features = false }
+mcutt-session = { version = "0.1.0-init1", path = "mcutt-session" }
 mcutt-sync = { version = "0.1.0-init1", path = "mcutt-sync" }
+mcutt-tokio = { version = "0.1.0-init1", path = "mcutt-tokio" }
 memchr = { version = "2.7.6", default-features = false }
 mio = "1.1.1"
 nix = "0.32.0"
 pretty_assertions = "1.4.1"
 rstest = "0.29.1"
+socket2 = "0.6.1"
+tokio = "1.48.0"
 tracing = { version = "0.1.41", default-features = false }
 tracing-error = "0.2.1"
 tracing-subscriber = "0.3.20"

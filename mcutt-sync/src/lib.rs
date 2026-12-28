@@ -13,11 +13,6 @@ use std::time::Duration;
 use tracing::{debug, info, instrument, trace, warn};
 
 use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind};
-use mcutt_core::slab::{Entry, Slab};
-use mcutt_packets::v3::Qos;
-use mcutt_packets::v3::common::fixed::remaining_length::RemainingLengthSlice;
-use mcutt_packets::v3::common::fixed::{ControlPacketType, FixedHeaderSlice};
-use mcutt_packets::v3::common::packet_id::PacketId;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::connect::{Connect, KeepAlive};
@@ -25,13 +20,13 @@ use mcutt_packets::v3::disconnect::Disconnect;
 use mcutt_packets::v3::packet::Packet;
 use mcutt_packets::v3::ping::PingReq;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_packets::v3::publish::comp::PubComp;
-use mcutt_packets::v3::publish::rel::PubRel;
-use mcutt_packets::v3::publish::{Publish, PublishAck};
+use mcutt_packets::v3::publish::{Publish, PublishAck, Response};
 use mcutt_packets::v3::subscribe::Subscribe;
 use mcutt_packets::v3::subscribe::builder::SubscribeBuilder;
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
+use mcutt_session::frame::FrameBuffer;
+use mcutt_session::{Inflight, Session, State, closed_error, ping_interval};
 
 use self::sys::Timer;
 
@@ -108,28 +103,6 @@ impl ShutdownStream for mio::net::TcpStream {
     }
 }
 
-/// State of the MQTT connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum State {
-    /// The CONNECT was not sent yet.
-    Init = 0,
-    /// The Server accepted the CONNECT.
-    Connected = 1,
-    /// The Network Connection is closed.
-    Closed = 2,
-}
-
-impl State {
-    fn from_u8(value: u8) -> Self {
-        match value {
-            0 => State::Init,
-            1 => State::Connected,
-            _ => State::Closed,
-        }
-    }
-}
-
 /// The MQTT connection, for both reading  and writing.
 #[derive(Debug)]
 pub struct Connection<S> {
@@ -165,7 +138,7 @@ impl Connection<mio::net::TcpStream> {
     /// Creates a new connection from a socket.
     pub fn create(addr: impl ToSocketAddrs, timeout: Duration) -> Result<Self, Error> {
         let (writer, reader) = Self::connect_socket(addr, timeout)
-            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while opening socket"))
+            .map_err(|error| Error::from_io(&error, "while opening socket"))
             .and_then(|opt| opt.ok_or(Error::new(ErrorKind::Invalid, "socket addrs")))?;
 
         let writer = Arc::new(WriterHalf::new(writer));
@@ -279,32 +252,34 @@ where
     }
 }
 
-/// Acknowledgement a sent packet is waiting for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Inflight {
-    /// PUBLISH with QoS 1.
-    PubAck,
-    /// PUBLISH with QoS 2.
-    PubRec,
-    /// PUBREL sent for a PUBLISH with QoS 2.
-    PubComp,
-    /// SUBSCRIBE.
-    SubAck,
-    /// UNSUBSCRIBE.
-    UnsubAck,
-}
+/// [`State`] shared between the halves.
+#[derive(Debug)]
+struct AtomicState(AtomicU8);
 
-/// Packet identifiers in use for the sent packets, the identifier is the index + 1.
-type InflightSlab = Slab<Vec<Entry<Inflight>>>;
+impl AtomicState {
+    const fn new(state: State) -> Self {
+        Self(AtomicU8::new(Self::encode(state)))
+    }
 
-/// Returns the packet identifier for an index of the [`InflightSlab`].
-fn pkid_from_index(idx: u16) -> NonZero<u16> {
-    NonZero::<u16>::MIN.saturating_add(idx)
-}
+    const fn encode(state: State) -> u8 {
+        match state {
+            State::Init => 0,
+            State::Connected => 1,
+            State::Closed => 2,
+        }
+    }
 
-/// Returns the index of the [`InflightSlab`] for a packet identifier.
-fn index_from_pkid(pkid: NonZero<u16>) -> u16 {
-    pkid.get() - 1
+    fn load(&self) -> State {
+        match self.0.load(Ordering::Acquire) {
+            0 => State::Init,
+            1 => State::Connected,
+            _ => State::Closed,
+        }
+    }
+
+    fn store(&self, state: State) {
+        self.0.store(Self::encode(state), Ordering::Release);
+    }
 }
 
 /// Writer half of an MQTT connection
@@ -312,11 +287,8 @@ fn index_from_pkid(pkid: NonZero<u16>) -> u16 {
 pub struct WriterHalf<W> {
     /// A packet was sent since the last keep alive tick.
     sent_flag: AtomicBool,
-    state: AtomicU8,
-    /// Sent packets waiting for an acknowledgement.
-    inflight: Mutex<InflightSlab>,
-    /// Acknowledgement for the last PUBLISH received, to be sent by the application.
-    pending_ack: Mutex<Option<PublishAck>>,
+    state: AtomicState,
+    session: Mutex<Session>,
     inner: W,
 }
 
@@ -331,30 +303,23 @@ impl<W> WriterHalf<W> {
     fn new(inner: W) -> Self {
         Self {
             sent_flag: AtomicBool::new(false),
-            state: AtomicU8::new(State::Init as u8),
-            // Packet identifiers from 1 to 65535
-            inflight: Mutex::new(Slab::new(u16::MAX)),
-            pending_ack: Mutex::new(None),
+            state: AtomicState::new(State::Init),
+            session: Mutex::new(Session::new()),
             inner,
         }
     }
 
     fn state(&self) -> State {
-        State::from_u8(self.state.load(Ordering::Acquire))
+        self.state.load()
     }
 
     fn set_state(&self, state: State) {
-        self.state.store(state as u8, Ordering::Release);
+        self.state.store(state);
     }
 
     /// Checks that the CONNECT was accepted and the connection is still open.
     fn ensure_connected(&self) -> Result<(), Error> {
-        match self.state() {
-            State::Connected => Ok(()),
-            // The first packet MUST be a CONNECT [MQTT-3.1.0-1]
-            State::Init => Err(Error::new(ErrorKind::Invalid, "CONNECT not sent")),
-            State::Closed => Err(Error::new(ErrorKind::Invalid, "connection closed")),
-        }
+        self.state().ensure_connected()
     }
 
     /// Closes the Network Connection.
@@ -411,9 +376,8 @@ where
 {
     #[instrument(skip_all)]
     fn flush(&self) -> Result<(), Error> {
-        Write::flush(&mut &self.inner).map_err(|error| {
-            Error::new(ErrorKind::StdIo(error.kind()), "while flushing the writer")
-        })
+        Write::flush(&mut &self.inner)
+            .map_err(|error| Error::from_io(&error, "while flushing the writer"))
     }
 
     /// Sends a PING packet if no other packet was sent since the last tick.
@@ -484,57 +448,17 @@ where
     {
         self.ensure_connected()?;
 
-        lock(&self.inflight)?
-            .try_insert(|idx| {
-                let pkid = pkid_from_index(idx);
-
-                write(pkid).map(|()| (inflight, pkid))
-            })?
-            .ok_or(Error::new(
-                ErrorKind::OutOfRange,
-                "no free packet identifier",
-            ))
+        lock(&self.session)?.send(inflight, write)
     }
 
-    /// Releases the packet identifier of an acknowledged packet.
-    ///
-    /// The packet identifier can be reused after this [MQTT-2.3.1-3].
-    fn release(&self, pkid: NonZero<u16>, expected: Inflight) -> Result<(), Error> {
-        let mut inflight = lock(&self.inflight)?;
-        let idx = index_from_pkid(pkid);
-
-        if inflight.get(idx) == Some(&expected) {
-            inflight.remove(idx);
-        } else {
-            warn!(
-                pkid,
-                ?expected,
-                "acknowledgement for a packet not in flight"
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Sends the PUBREL for a received PUBREC [MQTT-4.3.3-1].
-    ///
-    /// The packet identifier stays in use until the PUBCOMP.
-    fn handle_pubrec(&self, pkid: NonZero<u16>) -> Result<(), Error>
+    /// Sends the response to a received packet.
+    fn respond(&self, response: Response) -> Result<(), Error>
     where
         W: ShutdownStream,
     {
-        let mut inflight = lock(&self.inflight)?;
+        self.write_packet::<Response, _>(&response)?;
 
-        match inflight.get_mut(index_from_pkid(pkid)) {
-            Some(entry) if *entry == Inflight::PubRec => {
-                self.write_packet::<PubRel, _>(&pkid)?;
-
-                *entry = Inflight::PubComp;
-
-                debug!(pkid, "PUBREL packet sent");
-            }
-            entry => warn!(pkid, ?entry, "PUBREC for a packet not waiting for it"),
-        }
+        debug!(?response, "response sent");
 
         Ok(())
     }
@@ -548,16 +472,12 @@ where
     /// Sends a PUBLISH packet
     #[instrument(skip_all, fields(payload_bytes = publish.payload_len()))]
     fn publish(&self, publish: PublishBuilder) -> Result<Option<NonZero<u16>>, Error> {
-        let inflight = match publish.qos_level() {
-            Qos::AtMostOnce => {
-                self.send::<Publish, _>(&publish)?;
+        let Some(inflight) = Inflight::for_publish(publish.qos_level()) else {
+            self.send::<Publish, _>(&publish)?;
 
-                debug!("PUBLISH packet sent");
+            debug!("PUBLISH packet sent");
 
-                return Ok(None);
-            }
-            Qos::AtLeastOnce => Inflight::PubAck,
-            Qos::ExactlyOnce => Inflight::PubRec,
+            return Ok(None);
         };
 
         let pkid = self.send_inflight(inflight, |pkid| {
@@ -600,18 +520,7 @@ where
     /// Acknowledges the last PUBLISH received.
     #[instrument(skip(self))]
     fn ack(&self, ack: PublishAck) -> Result<(), Error> {
-        let mut pending = lock(&self.pending_ack)?;
-
-        if *pending != Some(ack) {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "acknowledgement doesn't match the PUBLISH received",
-            ));
-        }
-
-        self.send::<PublishAck, _>(&ack)?;
-
-        *pending = None;
+        lock(&self.session)?.ack(ack, || self.send::<PublishAck, _>(&ack))?;
 
         debug!(%ack, "PUBLISH acknowledged");
 
@@ -632,54 +541,14 @@ where
     }
 }
 
-/// Set of packet identifiers.
-#[derive(Debug)]
-struct PkidSet {
-    bits: Box<[u64; 1024]>,
-}
-
-impl PkidSet {
-    fn new() -> Self {
-        Self {
-            bits: Box::new([0; 1024]),
-        }
-    }
-
-    fn position(pkid: NonZero<u16>) -> (usize, u64) {
-        let pkid = usize::from(pkid.get());
-
-        (pkid / 64, 1 << (pkid % 64))
-    }
-
-    fn contains(&self, pkid: NonZero<u16>) -> bool {
-        let (idx, bit) = Self::position(pkid);
-
-        self.bits[idx] & bit != 0
-    }
-
-    fn insert(&mut self, pkid: NonZero<u16>) {
-        let (idx, bit) = Self::position(pkid);
-
-        self.bits[idx] |= bit;
-    }
-
-    /// Removes the packet identifier.
-    fn remove(&mut self, pkid: NonZero<u16>) {
-        let (idx, bit) = Self::position(pkid);
-
-        self.bits[idx] &= !bit;
-    }
-}
-
 /// Reader half of an MQTT connection.
 #[derive(Debug)]
 pub struct ReaderHalf<R> {
     poll: mio::Poll,
     events: mio::Events,
     timer: Timer,
-    inner: Reader<R>,
-    /// PUBLISH with QoS 2 received and not released by a PUBREL.
-    incoming_qos2: PkidSet,
+    buf: FrameBuffer,
+    inner: R,
     writer: Arc<WriterHalf<R>>,
 }
 
@@ -688,16 +557,15 @@ impl<R> ReaderHalf<R> {
     const TIMER: mio::Token = mio::Token(1);
 
     fn create(reader: R, writer: Arc<WriterHalf<R>>) -> Result<ReaderHalf<R>, Error> {
-        let inner = Reader::with_capacity(reader, 8 * 1024).expect("size is greater than 8K");
-        let poll = mio::Poll::new()
-            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while creating poll"))?;
+        let poll =
+            mio::Poll::new().map_err(|error| Error::from_io(&error, "while creating poll"))?;
         // Disarmed, it's armed with the keep alive after the CONNECT
         let timer = Timer::new(poll.registry(), Self::TIMER)
-            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while creating timer"))?;
+            .map_err(|error| Error::from_io(&error, "while creating timer"))?;
 
         Ok(ReaderHalf {
-            inner,
-            incoming_qos2: PkidSet::new(),
+            buf: FrameBuffer::default(),
+            inner: reader,
             timer,
             poll,
             events: mio::Events::with_capacity(128),
@@ -705,21 +573,12 @@ impl<R> ReaderHalf<R> {
         })
     }
 
-    /// Arms the keep alive timer.
-    ///
-    /// The timer ticks every half of the keep alive. A PINGREQ is sent on a tick if no other
-    /// packet was sent since the previous one, so the interval between packets never exceeds the
-    /// keep alive.
+    /// Arms the keep alive timer, see [`ping_interval`].
     #[instrument(skip(self))]
     fn set_keep_alive(&mut self, keep_alive: KeepAlive) -> Result<(), Error> {
-        let interval = keep_alive.is_enabled().then(|| keep_alive.read() / 2);
-
-        self.timer.set(interval).map_err(|error| {
-            Error::new(
-                ErrorKind::StdIo(error.kind()),
-                "while setting interval time",
-            )
-        })
+        self.timer
+            .set(ping_interval(keep_alive))
+            .map_err(|error| Error::from_io(&error, "while setting interval time"))
     }
 
     #[instrument(skip_all)]
@@ -729,10 +588,38 @@ impl<R> ReaderHalf<R> {
     {
         self.poll
             .registry()
-            .register(&mut self.inner.inner, Self::READER, mio::Interest::READABLE)
-            .map_err(|error| {
-                Error::new(ErrorKind::StdIo(error.kind()), "while registering socket")
-            })?;
+            .register(&mut self.inner, Self::READER, mio::Interest::READABLE)
+            .map_err(|error| Error::from_io(&error, "while registering socket"))?;
+
+        Ok(())
+    }
+
+    /// Reads until the current packet is complete.
+    ///
+    /// Keeps track of the bytes read, the rest of the packet could still have to arrive.
+    #[instrument(skip(self))]
+    fn read(&mut self) -> Result<(), Error>
+    where
+        R: Read,
+    {
+        while let Some(space) = self.buf.unfilled()? {
+            let read = match self.inner.read(space) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(Error::from_io(&error, "while reading"));
+                }
+            };
+
+            if read == 0 {
+                return Err(Error::new(
+                    ErrorKind::StdIo(std::io::ErrorKind::UnexpectedEof),
+                    "while reading",
+                ));
+            }
+
+            self.buf.advance(read);
+        }
 
         Ok(())
     }
@@ -749,9 +636,10 @@ impl<R> ReaderHalf<R> {
     {
         loop {
             // Checked before the socket, so the ping is sent even if there is always data to read
-            let expired = self.timer.expired().map_err(|error| {
-                Error::new(ErrorKind::StdIo(error.kind()), "while reading timer")
-            })?;
+            let expired = self
+                .timer
+                .expired()
+                .map_err(|error| Error::from_io(&error, "while reading timer"))?;
 
             if expired {
                 debug!("timer checking for ping");
@@ -759,18 +647,18 @@ impl<R> ReaderHalf<R> {
                 self.writer.handle_ping()?;
             }
 
-            match self.inner.read() {
-                Ok(_) => break,
+            match self.read() {
+                Ok(()) => break,
                 Err(err) if would_block(&err) => {}
                 Err(err) => return Err(err),
             }
 
             self.poll
                 .poll(&mut self.events, Some(Duration::from_millis(100)))
-                .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while polling"))?;
+                .map_err(|error| Error::from_io(&error, "while polling"))?;
         }
 
-        Ok(self.inner.buff())
+        Ok(self.buf.frame())
     }
 }
 
@@ -784,83 +672,26 @@ where
     /// The packet is left in the read buffer.
     fn read_next(&mut self) -> Result<(), Error> {
         loop {
-            self.inner.consume();
+            self.buf.consume();
 
             self.poll_event()?;
 
-            let Some(pkid) = self.duplicate_qos2()? else {
+            let duplicate = lock(&self.writer.session)?.duplicate(self.buf.frame())?;
+
+            let Some(response) = duplicate else {
                 return Ok(());
             };
 
-            // Until the PUBREL, the same PUBLISH MUST be acknowledged but not delivered again
-            // [MQTT-4.3.3-2]
-            self.writer
-                .write_packet::<PublishAck, _>(&PublishAck::PubRec(pkid))?;
-
-            debug!(pkid, "duplicate PUBLISH acknowledged and not delivered");
+            self.writer.respond(response)?;
         }
     }
 
-    /// Returns the packet identifier if the read packet is a PUBLISH with QoS 2 not released yet.
-    fn duplicate_qos2(&self) -> Result<Option<NonZero<u16>>, Error> {
-        let buf = self.inner.buff();
-        let (fixed, _) = FixedHeaderSlice::parse(buf)?;
+    /// Updates the state for the packet, and sends the response.
+    fn handle(writer: &WriterHalf<R>, pkt: &Packet<'_>) -> Result<(), Error> {
+        let mut session = lock(&writer.session)?;
 
-        if fixed.packet_type() != ControlPacketType::Publish
-            || fixed.flags().publish_qos() != Qos::ExactlyOnce
-        {
-            return Ok(None);
-        }
-
-        let pkid = Publish::consume(buf)?
-            .pkid()
-            .map(PacketId::read)
-            .ok_or(Error::new(ErrorKind::Invalid, "PUBLISH QoS 2 without pkid"))?;
-
-        Ok(self.incoming_qos2.contains(pkid).then_some(pkid))
-    }
-
-    fn handle(
-        writer: &WriterHalf<R>,
-        incoming_qos2: &mut PkidSet,
-        pkt: &Packet<'_>,
-    ) -> Result<(), Error> {
-        match pkt {
-            Packet::Publish(publish) => {
-                let Some(ack) = publish.ack() else {
-                    return Ok(());
-                };
-
-                // Released by the PUBREL
-                if ack.qos() == Qos::ExactlyOnce {
-                    incoming_qos2.insert(ack.pkid());
-                }
-
-                *lock(&writer.pending_ack)? = Some(ack);
-            }
-            Packet::PubAck(puback) => writer.release(puback.pkid().read(), Inflight::PubAck)?,
-            Packet::PubRec(pubrec) => writer.handle_pubrec(pubrec.pkid().read())?,
-            Packet::PubComp(pubcomp) => writer.release(pubcomp.pkid().read(), Inflight::PubComp)?,
-            Packet::SubAck(suback) => writer.release(suback.pkid().read(), Inflight::SubAck)?,
-            Packet::UnsubAck(unsuback) => {
-                writer.release(unsuback.pkid().read(), Inflight::UnsubAck)?;
-            }
-            Packet::PubRel(pubrel) => {
-                let pkid = pubrel.pkid().read();
-
-                // The PUBLISH is released, a new one with the same identifier is a new message
-                incoming_qos2.remove(pkid);
-
-                // Respond to the PUBREL with a PUBCOMP [MQTT-4.3.3-2]
-                writer.write_packet::<PubComp, _>(&pkid)?;
-
-                debug!(pkid, "PUBCOMP packet sent");
-            }
-            // Only the first packet from the Server is a CONNACK [MQTT-3.2.0-1]
-            Packet::ConnAck(_) => {
-                return Err(Error::new(ErrorKind::Invalid, "CONNACK already received"));
-            }
-            Packet::PingResp(_) => {}
+        if let Some(response) = session.handle(pkt)? {
+            writer.respond(response)?;
         }
 
         Ok(())
@@ -876,24 +707,18 @@ where
     #[instrument(skip(self))]
     fn recv(&mut self) -> Result<Packet<'_>, Error> {
         if self.writer.state() == State::Closed {
-            return Err(Error::new(ErrorKind::Invalid, "connection closed"));
+            return Err(closed_error());
         }
 
-        if lock(&self.writer.pending_ack)?.is_some() {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "the PUBLISH received must be acknowledged first",
-            ));
-        }
+        lock(&self.writer.session)?.ensure_acked()?;
 
         // Malformed packets, protocol violations and transient errors MUST close the Network
         // Connection [MQTT-4.8.0-1] [MQTT-4.8.0-2]
         let res = self.read_next();
         self.writer.close_on_err(res)?;
 
-        let res = Packet::consume(self.inner.buff()).and_then(|pkt| {
-            Self::handle(&self.writer, &mut self.incoming_qos2, &pkt).map(|()| pkt)
-        });
+        let res = Packet::consume(self.buf.frame())
+            .and_then(|pkt| Self::handle(&self.writer, &pkt).map(|()| pkt));
         let pkt = self.writer.close_on_err(res)?;
 
         info!(%pkt, "packet received");
@@ -904,164 +729,4 @@ where
 
 fn would_block(err: &Error) -> bool {
     err.kind() == ErrorKind::StdIo(std::io::ErrorKind::WouldBlock)
-}
-
-#[derive(Debug)]
-struct Reader<R> {
-    buf: Box<[u8]>,
-    pos: usize,
-    frame: Option<usize>,
-    filled: usize,
-    inner: R,
-}
-
-impl<R> Reader<R> {
-    const MIN: usize = 1 + RemainingLengthSlice::MAX_BYTES;
-
-    pub fn with_capacity(reader: R, capacity: usize) -> Option<Self> {
-        if capacity < Self::MIN {
-            return None;
-        }
-
-        Some(Self {
-            // TODO: Box::new_uninit_slice
-            buf: vec![0; capacity].into_boxed_slice(),
-            pos: 0,
-            frame: None,
-            filled: 0,
-            inner: reader,
-        })
-    }
-
-    /// Reorders the internal buffer
-    ///
-    /// Should be amortized since we have at max 5 bytes left after a read.
-    #[instrument(skip(self))]
-    fn backshift(&mut self) {
-        self.buf.copy_within(self.pos..self.filled, 0);
-        self.filled -= self.pos;
-        self.pos = 0;
-    }
-
-    #[instrument(skip(self))]
-    pub fn read(&mut self) -> Result<&[u8], Error>
-    where
-        R: Read,
-    {
-        let frame = match self.frame {
-            None => self.next_frame()?,
-            Some(frame) => frame,
-        };
-
-        trace!(frame);
-
-        self.read_frame(frame)
-    }
-
-    fn next_frame(&mut self) -> Result<usize, Error>
-    where
-        R: Read,
-    {
-        debug_assert!((self.filled - self.pos) < Self::MIN);
-        // We assume the buffer is fairly small since we read at most less than Self::MIN bytes
-        self.backshift();
-
-        loop {
-            let buf = self.buff();
-
-            if let Some(frame) = FixedHeaderSlice::next_frame(buf)? {
-                self.frame = Some(frame);
-
-                return Ok(frame);
-            }
-
-            self.fill_head()?;
-        }
-    }
-
-    /// Fills the buffer for the next fixed header.
-    #[instrument(skip(self))]
-    fn fill_head(&mut self) -> Result<(), Error>
-    where
-        R: Read,
-    {
-        let avail = self.filled - self.pos;
-        let to_read = Self::MIN - avail;
-        let end = self.filled + to_read;
-
-        let buf = self
-            .buf
-            .get_mut(self.filled..end)
-            .ok_or(Error::new(ErrorKind::NotEnoughSpace, "for header"))?;
-
-        let read = self
-            .inner
-            .read(buf)
-            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while reading"))?;
-
-        if read == 0 {
-            return Err(Error::new(
-                ErrorKind::StdIo(std::io::ErrorKind::UnexpectedEof),
-                "while reading",
-            ));
-        }
-
-        self.filled += read;
-
-        Ok(())
-    }
-
-    #[instrument(skip(self))]
-    fn read_frame(&mut self, bytes: usize) -> Result<&[u8], Error>
-    where
-        R: Read,
-    {
-        if bytes > self.buf.len() {
-            return Err(Error::new(ErrorKind::OutOfRange, "payload is too big"));
-        }
-
-        // Keep track of the bytes read, the rest of the packet could still have to arrive
-        while self.filled < bytes {
-            let read = match self.inner.read(&mut self.buf[self.filled..bytes]) {
-                Ok(read) => read,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    return Err(Error::new(ErrorKind::StdIo(error.kind()), "while reading"));
-                }
-            };
-
-            if read == 0 {
-                return Err(Error::new(
-                    ErrorKind::StdIo(std::io::ErrorKind::UnexpectedEof),
-                    "while reading",
-                ));
-            }
-
-            self.filled += read;
-        }
-
-        let buf = self.buff();
-
-        Ok(buf)
-    }
-
-    #[instrument(skip(self))]
-    fn consume(&mut self) {
-        if let Some(frame) = self.frame.take() {
-            self.pos = std::cmp::min(self.pos + frame, self.filled);
-        }
-    }
-
-    /// Returns the bytes read of the current frame.
-    ///
-    /// The bytes after the frame are the start of the next one. Before the length of the frame is
-    /// known, it returns all the bytes read.
-    #[instrument(skip(self))]
-    fn buff(&self) -> &[u8] {
-        let end = self
-            .frame
-            .map_or(self.filled, |frame| self.filled.min(self.pos + frame));
-
-        &self.buf[self.pos..end]
-    }
 }

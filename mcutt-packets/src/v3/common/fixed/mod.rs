@@ -206,12 +206,7 @@ impl Encode<FixedHeaderBuilder> for FixedHeaderSlice {
 
         writer
             .write_all(core::slice::from_ref(&type_and_flags))
-            .map_err(|error| {
-                Error::new(
-                    ErrorKind::StdIo(error.kind()),
-                    "writing fixed header type and flags",
-                )
-            })?;
+            .map_err(|error| Error::from_io(&error, "writing fixed header type and flags"))?;
         RemainingLengthSlice::write_sync(writer, &value.remaining_length)?;
 
         Ok(to_write)
@@ -232,7 +227,7 @@ impl<const N: usize> Encode<FixedHeaderBuilder> for FixedHeaderArray<N> {
 
         writer
             .write_all(this.as_bytes())
-            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "writing fixed header"))?;
+            .map_err(|error| Error::from_io(&error, "writing fixed header"))?;
 
         Ok(size_of::<Self>())
     }

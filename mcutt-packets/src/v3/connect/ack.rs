@@ -108,9 +108,9 @@ impl Encode<Self> for ConnAck {
     {
         Self::validate_value(value)?;
 
-        writer.write_all(value.as_bytes()).map_err(|error| {
-            Error::new(ErrorKind::StdIo(error.kind()), "writing CONNACK packet")
-        })?;
+        writer
+            .write_all(value.as_bytes())
+            .map_err(|error| Error::from_io(&error, "writing CONNACK packet"))?;
 
         Ok(size_of::<Self>())
     }
