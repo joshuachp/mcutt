@@ -26,19 +26,26 @@ struct State {
     next_ticket: u64,
     /// Tickets of the threads waiting, in order.
     waiting: VecDeque<u64>,
+    /// The application closed the connection.
     closed: bool,
+    /// The connection was lost, no slot can be freed until the client reconnects.
+    down: bool,
     reader_dropped: bool,
 }
 
 impl State {
     /// Checks that a slot can still be freed.
     fn ensure_open(&self) -> Result<(), Error> {
-        if self.closed {
+        if self.closed || (self.down && self.reader_dropped) {
             return Err(closed_error());
         }
 
         if self.reader_dropped {
             return Err(Error::new(ErrorKind::Invalid, "the reader was dropped"));
+        }
+
+        if self.down {
+            return Err(Error::new(ErrorKind::MaxInflight, "the connection is lost"));
         }
 
         Ok(())
@@ -87,12 +94,29 @@ impl Semaphore {
 
     /// Frees a slot.
     pub(crate) fn release(&self) {
-        self.update(|state| state.used = state.used.saturating_sub(1));
+        self.release_many(1);
+    }
+
+    /// Frees many slots.
+    pub(crate) fn release_many(&self, slots: usize) {
+        self.update(|state| state.used = state.used.saturating_sub(slots));
     }
 
     /// Sets how many slots are taken, even if they are more than the maximum.
     pub(crate) fn set_used(&self, used: usize) {
         self.update(|state| state.used = used);
+    }
+
+    /// Sets if the connection was lost, it stops the threads waiting.
+    ///
+    /// The free slots can still be taken.
+    pub(crate) fn set_down(&self, down: bool) {
+        self.update(|state| state.down = down);
+    }
+
+    /// Returns `true` if the reader was dropped, so the client can't reconnect.
+    pub(crate) fn is_reader_dropped(&self) -> bool {
+        self.lock().reader_dropped
     }
 
     /// Stops the threads waiting, since the connection was closed.
@@ -318,7 +342,7 @@ mod tests {
 
     #[test]
     fn stops_waiting() {
-        for reader in [false, true] {
+        for (reader, kind) in [(false, ErrorKind::Closed), (true, ErrorKind::Invalid)] {
             let semaphore = Arc::new(semaphore(1));
             let guard = ReaderGuard(Arc::clone(&semaphore));
             semaphore.try_acquire().unwrap().forget();
@@ -334,7 +358,7 @@ mod tests {
                 }
 
                 let err = waiting.join().unwrap().unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::Invalid);
+                assert_eq!(err.kind(), kind);
             });
 
             // A free slot can still be used
@@ -342,5 +366,40 @@ mod tests {
             semaphore.acquire(None).unwrap().forget();
             assert!(semaphore.acquire(None).is_err());
         }
+    }
+
+    #[test]
+    fn does_not_wait_while_down() {
+        let semaphore = Arc::new(semaphore(1));
+        let guard = ReaderGuard(Arc::clone(&semaphore));
+        semaphore.try_acquire().unwrap().forget();
+
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| semaphore.acquire(None).map(Permit::forget));
+            wait_queue(&semaphore, 1);
+            semaphore.set_down(true);
+
+            let err = waiting.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MaxInflight);
+        });
+
+        // Free slots can be used
+        semaphore.release();
+        semaphore.acquire(None).unwrap().forget();
+
+        // It waits again
+        semaphore.set_down(false);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| semaphore.acquire(None).map(Permit::forget));
+            wait_queue(&semaphore, 1);
+            semaphore.release_many(1);
+            waiting.join().unwrap().unwrap();
+        });
+
+        semaphore.set_down(true);
+        drop(guard);
+        assert!(semaphore.is_reader_dropped());
+        let err = semaphore.acquire(None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
     }
 }

@@ -10,11 +10,9 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use core::num::NonZero;
-use core::time::Duration;
 
 use mcutt_core::bytes::{Error, ErrorKind};
 use mcutt_packets::v3::Qos;
-use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::packet::Packet;
@@ -23,13 +21,17 @@ use mcutt_packets::v3::publish::{PublishAck, Response};
 use mcutt_store::{Entry, EntryState, Store, StoredPublish};
 use tracing::warn;
 
+mod backoff;
 pub mod frame;
 mod incoming;
+mod liveness;
 mod options;
 
 use self::frame::SkippedPublish;
 use self::incoming::PendingAck;
 
+pub use self::backoff::Backoff;
+pub use self::liveness::Liveness;
 pub use self::options::Options;
 
 /// State of the MQTT connection.
@@ -37,9 +39,13 @@ pub use self::options::Options;
 pub enum State {
     /// The CONNECT was not sent yet.
     Init,
+    /// Waiting for the Server to accept the CONNECT.
+    Connecting,
     /// The Server accepted the CONNECT.
     Connected,
-    /// The Network Connection is closed.
+    /// The Network Connection was lost, or the Server refused it. The Client can reconnect.
+    Lost,
+    /// The Network Connection was closed by the application, it's final.
     Closed,
 }
 
@@ -54,24 +60,38 @@ impl State {
             State::Connected => Ok(()),
             // The first packet MUST be a CONNECT [MQTT-3.1.0-1]
             State::Init => Err(Error::new(ErrorKind::Invalid, "CONNECT not sent")),
-            State::Closed => Err(closed_error()),
+            State::Connecting | State::Lost | State::Closed => Err(closed_error()),
         }
+    }
+
+    /// Checks that the Client can reconnect.
+    ///
+    /// # Errors
+    ///
+    /// With [`ErrorKind::Closed`] if the application closed the connection. Otherwise if the
+    /// connection is still open, or the CONNECT was never sent.
+    pub fn ensure_lost(self) -> Result<(), Error> {
+        match self {
+            State::Lost => Ok(()),
+            State::Closed => Err(closed_error()),
+            State::Init => Err(Error::new(ErrorKind::Invalid, "CONNECT not sent")),
+            State::Connecting | State::Connected => {
+                Err(Error::new(ErrorKind::Invalid, "still connected"))
+            }
+        }
+    }
+
+    /// Returns `true` if the Network Connection is open.
+    #[must_use]
+    pub fn is_open(self) -> bool {
+        matches!(self, State::Connecting | State::Connected)
     }
 }
 
 /// Error for an operation on a closed connection.
 #[must_use]
 pub fn closed_error() -> Error {
-    Error::new(ErrorKind::Invalid, "connection closed")
-}
-
-/// Returns how often to check if a PINGREQ must be sent, or [`None`] if the keep alive is disabled.
-///
-/// It's half of the keep alive. A PINGREQ is sent on a tick if no other packet was sent since the
-/// previous one, so the interval between packets never exceeds the keep alive [MQTT-3.1.2-23].
-#[must_use]
-pub fn ping_interval(keep_alive: KeepAlive) -> Option<Duration> {
-    keep_alive.is_enabled().then(|| keep_alive.read() / 2)
+    Error::new(ErrorKind::Closed, "connection")
 }
 
 /// What to do with a received packet.
@@ -114,11 +134,11 @@ impl Handled {
     }
 }
 
-/// Packet of the previous connection to send again.
+/// Packet stored to send on a new connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Resend<'a> {
-    /// PUBLISH with the DUP flag.
+    /// PUBLISH, with the DUP flag if it was already sent.
     Publish(PublishBuilder<'a>),
     /// PUBREL for a PUBLISH with QoS 2.
     PubRel(Response),
@@ -129,7 +149,7 @@ pub enum Resend<'a> {
 pub struct Session<T> {
     pending_ack: PendingAck,
     store: T,
-    /// Packets of the previous connection that still have to be sent again.
+    /// Packets stored that still have to be sent on this connection.
     resend: VecDeque<NonZero<u16>>,
     /// Identifier of the last acknowledgement delivered, that is still in use.
     ///
@@ -186,16 +206,41 @@ where
         }
     }
 
+    /// Forgets the state of the previous connection, before sending a new CONNECT.
+    ///
+    /// The Server sends again a PUBLISH that was not acknowledged. The packet of the last
+    /// acknowledgement delivered is removed, so it's not sent again.
+    ///
+    /// # Errors
+    ///
+    /// If the store failed.
+    pub fn reset(&mut self) -> Result<(), Error> {
+        self.pending_ack.clear();
+        self.resend.clear();
+
+        self.release_acked()
+    }
+
+    /// Returns how many PUBLISH are in flight, including the ones queued.
+    ///
+    /// # Errors
+    ///
+    /// If the store failed.
+    pub fn in_flight(&self) -> Result<usize, Error> {
+        self.store.unacked().map(|unacked| unacked.len())
+    }
+
     /// Updates the state after the Server accepted the CONNECT.
     ///
     /// The previous Session is resumed only without a clean session, and if it was not a clean
     /// session itself [MQTT-3.1.2-6]. The packets not acknowledged must then be sent again with
     /// [`Session::resend`], before any other one [MQTT-4.4.0-1].
     ///
-    /// It returns how many they are, since all of them are in flight.
+    /// It returns how many were discarded, they are not in flight anymore.
     ///
     /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. The identifiers reserved by the
-    /// application are always kept.
+    /// application are always kept, and so are the PUBLISH [queued](Session::queue): they were never
+    /// sent, so they are not part of the previous Session.
     ///
     /// # Errors
     ///
@@ -222,9 +267,14 @@ where
             self.store.set_session(None)?;
         }
 
+        let mut discarded = 0;
         self.store.retain(|state| match state {
-            EntryState::Reserved => true,
-            EntryState::PubAck | EntryState::PubRec | EntryState::PubComp => resume,
+            EntryState::Reserved | EntryState::Queued => true,
+            EntryState::PubAck | EntryState::PubRec | EntryState::PubComp => {
+                discarded += usize::from(!resume);
+
+                resume
+            }
             EntryState::SubAck | EntryState::UnsubAck => false,
         })?;
 
@@ -241,22 +291,25 @@ where
         // the PUBLISH sent after them, so they are all in the order of the PUBREC [MQTT-4.6.0-4]
         self.resend.clear();
         let mut publish = VecDeque::new();
+        // Always after the ones already sent, even if some of them were moved last when sent
+        let mut queued = VecDeque::new();
         for pkid in self.store.unacked()? {
-            if self.store.state(pkid)? == Some(EntryState::PubComp) {
-                self.resend.push_back(pkid);
-            } else {
-                publish.push_back(pkid);
+            match self.store.state(pkid)? {
+                Some(EntryState::PubComp) => self.resend.push_back(pkid),
+                Some(EntryState::Queued) => queued.push_back(pkid),
+                _ => publish.push_back(pkid),
             }
         }
         self.resend.append(&mut publish);
+        self.resend.append(&mut queued);
 
-        Ok(self.resend.len())
+        Ok(discarded)
     }
 
-    /// Sends again the next packet of the previous connection, returning `false` if there are none.
+    /// Sends the next packet stored, returning `false` if there are none.
     ///
     /// The packets have the original identifier [MQTT-4.4.0-1], and the PUBLISH packets are in the
-    /// original order [MQTT-4.6.0-1].
+    /// original order [MQTT-4.6.0-1]. The ones [queued](Session::queue) are the last.
     ///
     /// # Errors
     ///
@@ -266,10 +319,17 @@ where
         F: FnOnce(Resend<'_>) -> Result<(), Error>,
     {
         while let Some(pkid) = self.resend.pop_front() {
+            let queued = self.store.state(pkid)? == Some(EntryState::Queued);
+
+            if queued {
+                // Before writing it, so it's never sent again without the DUP flag
+                self.store.mark_sent(pkid)?;
+            }
+
             let entry = self.store.get(pkid)?;
 
             let packet = match entry.as_deref() {
-                Some(Entry::Publish(publish)) => Resend::Publish(publish.builder(pkid)),
+                Some(Entry::Publish(publish)) => Resend::Publish(publish.builder(pkid, !queued)),
                 Some(Entry::PubRel) => Resend::PubRel(Response::PubRel(pkid)),
                 // Acknowledged in the meantime
                 _ => continue,
@@ -343,8 +403,10 @@ where
     /// # Errors
     ///
     /// If the packet identifier can't be used, or the store or the `write` closure failed. The
-    /// identifier is still reserved if the packet is invalid. With an I/O error the packet could
-    /// have been sent, so it's still waiting for the acknowledgement.
+    /// identifier is still reserved.
+    ///
+    /// An I/O error of the closure is ignored for QoS 1 and 2. The packet could have been sent, so
+    /// it's still waiting for the acknowledgement and it's sent again on the next connection.
     ///
     /// It's also an error if it needs a slot and `has_slot` is `false`. The state could have changed
     /// after [`Session::needs_slot`], if the same identifier is used more than once.
@@ -362,7 +424,13 @@ where
         let (true, Some(pkid), Some(stored)) =
             (needs_slot, publish.pkid(), StoredPublish::new(publish))
         else {
-            return write().map(|()| false);
+            let res = write();
+
+            return match res {
+                // Already stored
+                Err(err) if err.is_io() && publish.pkid().is_some() => Ok(false),
+                res => res.map(|()| false),
+            };
         };
 
         if !has_slot {
@@ -375,13 +443,45 @@ where
         // Before writing it, so it's never sent without being stored
         self.store.set(pkid, Entry::Publish(stored))?;
 
-        let res = write();
+        match write() {
+            Err(err) if !err.is_io() => {
+                self.store.set(pkid, Entry::Reserved)?;
 
-        if res.as_ref().is_err_and(|err| !err.is_io()) {
-            self.store.set(pkid, Entry::Reserved)?;
+                Err(err)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Stores a PUBLISH with QoS 1 or 2 while there is no connection, to send it on the next one.
+    ///
+    /// The caller must check that the packet is valid. It does nothing for a PUBLISH not
+    /// acknowledged that is sent again with the DUP flag, since it's already stored.
+    ///
+    /// Returns whether the slot was taken, see [`Session::needs_slot`].
+    ///
+    /// # Errors
+    ///
+    /// Like [`Session::publish`], or if it has QoS 0.
+    pub fn queue(&mut self, publish: &PublishBuilder<'_>, has_slot: bool) -> Result<bool, Error> {
+        let (Some(pkid), Some(stored)) = (publish.pkid(), StoredPublish::new(publish)) else {
+            return Err(closed_error());
+        };
+
+        if !self.needs_slot(publish)? {
+            return Ok(false);
         }
 
-        res.map(|()| true)
+        if !has_slot {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "packet identifier used by another PUBLISH",
+            ));
+        }
+
+        self.store.set(pkid, Entry::Queued(stored))?;
+
+        Ok(true)
     }
 
     /// Sends a SUBSCRIBE with a new packet identifier, in use until the SUBACK.
@@ -979,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn connected_returns_the_packets_in_flight() {
+    fn connected_returns_the_packets_discarded() {
         let connect = persistent("id");
         let mut session = session();
         assert_eq!(session.connected(&connect, &connack(false)).unwrap(), 0);
@@ -994,11 +1094,115 @@ mod tests {
         let _ = receive(&mut session, PUBREC, ids[1]);
 
         let mut session = Session::new(session.into_store());
-        assert_eq!(session.connected(&connect, &connack(true)).unwrap(), 3);
+        assert_eq!(session.in_flight().unwrap(), 3);
+        assert_eq!(session.connected(&connect, &connack(true)).unwrap(), 0);
+        assert_eq!(session.in_flight().unwrap(), 3);
 
+        session.queue(&qos1(ids[3], false), true).unwrap();
         let clean = connect.clean_session();
-        let mut session = Session::new(session.into_store());
-        assert_eq!(session.connected(&clean, &connack(false)).unwrap(), 0);
+        assert_eq!(session.connected(&clean, &connack(false)).unwrap(), 3);
+        // The one queued
+        assert_eq!(session.in_flight().unwrap(), 1);
+    }
+
+    #[test]
+    fn queued_packets_are_sent_last_without_dup() {
+        let connect = persistent("id");
+        let mut session = session();
+        session.connected(&connect, &connack(false)).unwrap();
+
+        let ids: [_; 3] = std::array::from_fn(|_| session.reserve().unwrap());
+        session.publish(&qos2(ids[2]), true, || Ok(())).unwrap();
+        assert!(session.queue(&qos1(ids[1], false), true).unwrap());
+        assert!(session.queue(&qos2(ids[0]), true).unwrap());
+
+        let sent = |session: &mut Session<MemoryStore>, count| {
+            session.reset().unwrap();
+            session.connected(&connect, &connack(true)).unwrap();
+
+            let mut sent = Vec::new();
+            while sent.len() < count
+                && session
+                    .resend(|packet| {
+                        let Resend::Publish(publish) = packet else {
+                            panic!("unexpected {packet:?}");
+                        };
+                        sent.push((publish.pkid().unwrap(), publish.publish_qos().dup()));
+
+                        Ok(())
+                    })
+                    .unwrap()
+            {}
+
+            sent
+        };
+
+        // Lost before the last one is sent
+        assert_eq!(sent(&mut session, 2), [(ids[2], true), (ids[1], false)]);
+        assert_eq!(
+            sent(&mut session, 9),
+            [(ids[2], true), (ids[1], true), (ids[0], false)]
+        );
+        assert_eq!(
+            sent(&mut session, 9),
+            [(ids[2], true), (ids[1], true), (ids[0], true)]
+        );
+    }
+
+    #[test]
+    fn queue_needs_a_reserved_pkid_and_a_slot() {
+        let mut session = session();
+        let id = session.reserve().unwrap();
+
+        let qos0 = PublishBuilder::new("a/b", b"payload");
+        let err = session.queue(&qos0, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Closed);
+        assert!(session.queue(&qos1(pkid(9), false), true).is_err());
+        assert!(session.queue(&qos1(id, false), false).is_err());
+
+        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
+        // Already stored
+        assert!(!session.queue(&qos1(id, true), false).unwrap());
+        assert!(session.queue(&qos1(id, false), true).is_err());
+    }
+
+    #[test]
+    fn publish_is_stored_with_an_io_error() {
+        let mut session = session();
+        let id = session.reserve().unwrap();
+        let fail = || {
+            let kind = ErrorKind::StdIo(std::io::ErrorKind::BrokenPipe);
+
+            Err(Error::new(kind, "test"))
+        };
+
+        let qos0 = PublishBuilder::new("a/b", b"payload");
+        assert!(session.publish(&qos0, false, fail).is_err());
+
+        assert!(session.publish(&qos1(id, false), true, fail).unwrap());
+        assert!(!session.publish(&qos1(id, true), false, fail).unwrap());
+        assert_eq!(session.store.state(id).unwrap(), Some(EntryState::PubAck));
+    }
+
+    #[test]
+    fn reset_forgets_the_previous_connection() {
+        let connect = persistent("id");
+        let mut session = session();
+        session.connected(&connect, &connack(false)).unwrap();
+
+        let id = session.reserve().unwrap();
+        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
+        assert_eq!(receive(&mut session, PUBACK, id), Handled::FREED);
+        let publish = Packet::consume(&[0x32, 5, 0, 1, b'a', 0, 9]).unwrap();
+        assert_eq!(session.handle(&publish).unwrap(), Handled::DELIVER);
+
+        session.reset().unwrap();
+
+        // The PUBLISH doesn't have to be acknowledged, and the one acknowledged is not sent again
+        session.start_recv().unwrap();
+        session.connected(&connect, &connack(true)).unwrap();
+        assert_eq!(resent(&mut session), []);
+        assert_eq!(session.store.state(id).unwrap(), None);
     }
 
     #[test]

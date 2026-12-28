@@ -22,8 +22,11 @@ use mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_tokio::Options;
 
+mod proxy;
 pub mod sync;
 pub mod tokio;
+
+pub use self::proxy::Proxy;
 
 const DEFAULT_BROKER: &str = "127.0.0.1:1883";
 /// Timeout to open the connection.
@@ -108,6 +111,8 @@ struct Will {
 /// Options to connect a test client.
 #[derive(Debug, Clone)]
 pub struct TestClientBuilder {
+    /// Address to connect to, instead of the one of the broker.
+    addr: Option<String>,
     limits: Options,
     client_id: String,
     clean_session: bool,
@@ -120,12 +125,25 @@ impl TestClientBuilder {
     #[must_use]
     pub fn new(name: &str) -> Self {
         Self {
+            addr: None,
             limits: Options::new(),
             client_id: unique(name),
             clean_session: true,
             keep_alive: DEFAULT_KEEP_ALIVE,
             will: None,
         }
+    }
+
+    /// Connects through a proxy.
+    #[must_use]
+    pub fn proxy(mut self, proxy: &Proxy) -> Self {
+        self.addr = Some(proxy.addr());
+        self
+    }
+
+    /// Returns the address to connect to.
+    fn addr(&self) -> String {
+        self.addr.clone().unwrap_or_else(broker_addr)
     }
 
     /// Keeps the session after the client disconnects.

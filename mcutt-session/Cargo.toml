@@ -17,4 +17,5 @@ mcutt-store = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+mcutt-packets = { workspace = true, features = ["std"] }
 pretty_assertions = { workspace = true }

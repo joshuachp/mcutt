@@ -243,7 +243,13 @@ fn writer_stops_waiting_when_closed() {
             let waiting = tokio::spawn(async move {
                 let publish = PublishBuilder::new("a/b", b"payload").qos(qos1(pkid));
                 let err = writer.publish(publish).await.unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::Invalid);
+                let kind = if drop_reader {
+                    ErrorKind::Invalid
+                } else {
+                    // The connection was lost
+                    ErrorKind::MaxInflight
+                };
+                assert_eq!(err.kind(), kind);
 
                 writer
             });
@@ -258,9 +264,12 @@ fn writer_stops_waiting_when_closed() {
                 let recv = tokio::spawn(async move {
                     let mut reader = reader;
                     assert!(reader.recv().await.is_err());
+
+                    reader
                 });
                 _peer.shutdown();
-                recv.await.unwrap();
+                // Not dropped, since it could reconnect
+                let _reader = recv.await.unwrap();
 
                 waiting.await.unwrap()
             };

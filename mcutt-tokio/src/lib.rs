@@ -4,7 +4,8 @@
 //! receive from different ones.
 //!
 //! No task is spawned by the client: the packets are read, and the PINGREQ for the keep alive are
-//! sent, only while [`Receiver::recv`] is polled.
+//! sent, only while [`Receiver::recv`] is polled. This is also needed to detect that the Server
+//! doesn't answer anymore.
 //!
 //! The runtime must have both the I/O and time drivers enabled.
 
@@ -20,13 +21,11 @@ use std::time::Duration;
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
-use tracing::{debug, info, instrument, trace};
+use tracing::{debug, info, instrument, trace, warn};
 
 use mcutt_core::bytes::{Decode, Error, ErrorKind};
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
-use mcutt_packets::v3::connect::{Connect, KeepAlive};
-use mcutt_packets::v3::disconnect::Disconnect;
 use mcutt_packets::v3::packet::Packet;
 use mcutt_packets::v3::publish::PublishAck;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
@@ -35,14 +34,14 @@ use mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_session::frame::{Frame, FrameBuffer};
-use mcutt_session::{State, closed_error, ping_interval};
+use mcutt_session::{Liveness, Session, State, closed_error};
 use mcutt_store::{MemoryStore, Store};
 
-use self::shared::{CloseGuard, Output, Shared};
+use self::shared::{LoseGuard, Output, Shared};
 
 pub use mcutt_core;
 pub use mcutt_packets;
-pub use mcutt_session::Options;
+pub use mcutt_session::{Backoff, Options};
 pub use mcutt_store;
 
 mod shared;
@@ -70,8 +69,18 @@ const MAX_RESPONSES: usize = 64 * 1024;
 /// application must be done with the acknowledgement before it.
 ///
 /// The packets not acknowledged are kept in the [`Store`]. Without a clean session, they are sent
-/// again automatically on the next connection created with the same store, see
-/// [`Connection::create_with_store`].
+/// again automatically by [`ReaderHalf::reconnect`], or on the next connection created with the same
+/// store, see [`Connection::create_with_store`].
+///
+/// # Lost connection
+///
+/// The connection is lost when [`Receiver::recv`] returns an I/O error or a protocol violation, or
+/// if a packet can't be written. It's also lost if the Server stops answering for a whole
+/// [keep alive](ConnectBuilder::keepalive), but only while calling [`Receiver::recv`]. Until the
+/// client [reconnects](ReaderHalf::reconnect):
+///
+/// - A PUBLISH with QoS 1 or 2 is stored, and it's sent after the reconnection.
+/// - The other packets can't be sent, it's an error with [`ErrorKind::Closed`].
 ///
 /// # Acknowledgements
 ///
@@ -101,14 +110,19 @@ pub trait Sender {
     /// Sends a PUBLISH packet.
     ///
     /// The packet identifier of a PUBLISH with QoS 1 or 2 must be reserved with
-    /// [`Sender::reserve_pkid`]. It's still reserved if the packet is invalid. With an I/O error the
-    /// packet could have been sent, so it's kept in the [`Store`].
+    /// [`Sender::reserve_pkid`]. On success the packet is in the [`Store`] until it's acknowledged,
+    /// but it could still have to be sent if the connection is lost. On error it was not accepted,
+    /// and the identifier is still reserved.
     ///
     /// If there are already [`Options::max_inflight`] PUBLISH with QoS 1 or 2 not acknowledged, the
     /// [`WriterHalf`] waits for the next PUBACK or PUBCOMP, in the order of the calls. If
     /// many can be sent at the same time, the order is guaranteed only for the ones of the same task. They are
     /// received by [`Receiver::recv`], so it must be called from another task, or polled concurrently. It's an error if the
     /// [`ReaderHalf`] is dropped, or if the connection is closed.
+    ///
+    /// The packets stored while the connection is lost are in flight too. No acknowledgement can be
+    /// received in the meantime, so it doesn't wait and returns an error with
+    /// [`ErrorKind::MaxInflight`].
     ///
     /// The [`Connection`] can't receive while it's sending, so it doesn't wait and returns an error
     /// with [`ErrorKind::MaxInflight`]. Nothing is sent and the identifier is still reserved: call
@@ -156,7 +170,10 @@ pub trait Sender {
     /// Sends a DISCONNECT packet.
     ///
     /// The Network Connection is closed after the packet is sent, or if the future is dropped
-    /// while sending it.
+    /// while sending it. The client can't reconnect after it.
+    ///
+    /// If the connection is lost nothing is sent, but a [`ReaderHalf::reconnect`] in progress or
+    /// called later fails with [`ErrorKind::Closed`].
     fn disconnect(&self) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
@@ -169,7 +186,11 @@ pub trait Receiver {
     /// and not returned [MQTT-4.3.3-2]. Neither is an acknowledgement that doesn't match a packet
     /// sent.
     ///
-    /// On any other error the Network Connection is closed.
+    /// On any other error the Network Connection is closed. Use [`ReaderHalf::reconnect`] or
+    /// [`Connection::reconnect`] to open a new one.
+    ///
+    /// If nothing is received for a whole [keep alive](ConnectBuilder::keepalive) after a PINGREQ,
+    /// the connection is dead and the error is a [`TimedOut`](std::io::ErrorKind::TimedOut) one.
     ///
     /// It must be polled for the Client to send the PINGREQ packets for the keep alive.
     ///
@@ -178,6 +199,33 @@ pub trait Receiver {
     /// This method is cancel safe. If the future is dropped before it completes, no packet is lost
     /// and the next call continues to read from the same point.
     fn recv(&mut self) -> impl Future<Output = Result<Packet<'_>, Error>> + Send;
+}
+
+/// Opens the socket, trying the addresses in order.
+async fn connect_socket(addr: impl ToSocketAddrs, timeout: Duration) -> Result<TcpStream, Error> {
+    let addrs = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|error| Error::from_io(&error, "while resolving the address"))?;
+
+    let mut last_error = Error::new(ErrorKind::Invalid, "socket addrs");
+
+    for addr in addrs {
+        let res = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(res) => res,
+            Err(elapsed) => Err(elapsed.into()),
+        };
+
+        match res.and_then(|stream| stream.set_nodelay(true).map(|()| stream)) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                debug!(%addr, %error, "couldn't connect to the address");
+
+                last_error = Error::from_io(&error, "while opening socket");
+            }
+        }
+    }
+
+    Err(last_error)
 }
 
 /// The MQTT connection, for both reading and writing.
@@ -212,7 +260,8 @@ where
     /// The PUBLISH and PUBREL packets not acknowledged are sent again after [`Connection::connect`],
     /// with the same identifiers and before any other packet [MQTT-4.4.0-1]. Their acknowledgements
     /// are returned by [`Receiver::recv`]. Use [`Store::unacked`] and [`Store::get`] before this
-    /// call to know which ones they are, for example after the application restarts.
+    /// call to know which ones they are, for example after the application restarts. To replace a
+    /// connection that was lost, [`Connection::reconnect`] is enough.
     ///
     /// The packets are discarded when connecting with a clean session, or if the previous
     /// connection had one [MQTT-3.1.2-6]. The client id must be the same of the previous connection.
@@ -242,50 +291,36 @@ where
         let buf = FrameBuffer::with_capacity(options.get_max_receive_size())
             .ok_or(Error::new(ErrorKind::Invalid, "max receive size"))?;
 
-        let addrs = tokio::net::lookup_host(addr)
-            .await
-            .map_err(|error| Error::from_io(&error, "while resolving the address"))?;
+        let stream = connect_socket(addr, timeout).await?;
 
-        let mut last_error = Error::new(ErrorKind::Invalid, "socket addrs");
-
-        for addr in addrs {
-            let res = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-                Ok(res) => res,
-                Err(elapsed) => Err(elapsed.into()),
-            };
-
-            match res.and_then(|stream| stream.set_nodelay(true).map(|()| stream)) {
-                Ok(stream) => return Ok(Self::new(stream, buf, store, options)),
-                Err(error) => {
-                    debug!(%addr, %error, "couldn't connect to the address");
-
-                    last_error = Error::from_io(&error, "while opening socket");
-                }
-            }
-        }
-
-        Err(last_error)
+        Self::new(stream, buf, store, options)
     }
 
-    fn new(stream: TcpStream, buf: FrameBuffer, store: T, options: Options) -> Self {
-        let (alive, rx) = watch::channel(());
-        let shared = Arc::new(Shared::new(stream, store, options, rx));
+    fn new(stream: TcpStream, buf: FrameBuffer, store: T, options: Options) -> Result<Self, Error> {
+        let session = Session::new(store);
+        let inflight = session.in_flight()?;
 
-        Self {
+        let stream = Arc::new(stream);
+        let (alive, rx) = watch::channel(());
+        let shared = Arc::new(Shared::new(Arc::clone(&stream), session, options, rx));
+
+        Ok(Self {
             reader: ReaderHalf {
+                stream,
                 buf,
                 keep_alive: None,
-                over_limit: 0,
+                over_limit: inflight - shared.inflight.forget_permits(inflight),
                 _alive: alive,
                 shared: Arc::clone(&shared),
             },
             writer: WriterHalf { shared },
-        }
+        })
     }
 
-    /// Sends a [`Connect`] packet and waits for the Server's [`ConnAck`].
+    /// Sends a [`Connect`](mcutt_packets::v3::connect::Connect) packet and waits for the Server's [`ConnAck`].
     ///
-    /// The connection is closed if the CONNACK is invalid or the Server refused the connection.
+    /// The connection is closed if the CONNACK is invalid or the Server refused the connection. Call
+    /// [`Connection::reconnect`] to try again.
     ///
     /// The packets sent again from the [`Store`] are written by the next calls to
     /// [`Receiver::recv`], or before the next packet sent.
@@ -302,45 +337,22 @@ where
             return Err(Error::new(ErrorKind::Invalid, "CONNECT already sent"));
         }
 
-        trace!("sending CONNECT packet");
+        shared.check_connect(&connect)?;
+        let epoch = shared.start_connect(State::Init, None, &connect)?;
 
-        {
-            let mut output = shared.output()?;
+        self.reader.handshake(&connect, epoch).await
+    }
 
-            output.session.check_session(&connect)?;
-            shared.options.check_send_size::<Connect, _>(&connect)?;
-            output.queue.push::<Connect, _>(&connect)?;
-        }
-
-        // Closes the connection for every return, except when it's accepted
-        let guard = CloseGuard::new(shared);
-
-        shared.drain().await?;
-
-        trace!("waiting for CONNACK packet");
-
-        self.reader.read_frame().await?;
-
-        let connack = *ConnAck::consume(self.reader.buf.packet()?)?;
-
-        trace!("CONNACK received");
-
-        if !connack.return_code().is_accepted() {
-            // The Server will close the connection [MQTT-3.2.2-5]
-            return Ok(connack);
-        }
-
-        // Send the PINGREQ in time for the keep alive [MQTT-3.1.2-23]
-        self.reader.set_keep_alive(connect.get_keepalive());
-
-        // Starts to send again the packets of the previous connection, without waiting for all of them
-        let inflight = shared.push(|output| output.session.connected(&connect, &connack))?;
-        self.reader.over_limit = inflight - shared.inflight.forget_permits(inflight);
-
-        guard.disarm();
-        shared.set_connected();
-
-        Ok(connack)
+    /// Opens a new Network Connection after the previous one was lost.
+    ///
+    /// See [`ReaderHalf::reconnect`].
+    pub async fn reconnect(
+        &mut self,
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        connect: ConnectBuilder<'_>,
+    ) -> Result<ConnAck, Error> {
+        self.reader.reconnect(addr, timeout, connect).await
     }
 
     /// Splits the connection to send and receive from different tasks.
@@ -535,29 +547,21 @@ where
     /// Sends the DISCONNECT and closes the Network Connection [MQTT-3.14.4-1].
     #[instrument(skip_all)]
     async fn disconnect(&self) -> Result<(), Error> {
-        let _sending = self.shared.start_send().await?;
-
-        self.shared.commit(|output| {
-            output.queue.push::<Disconnect, _>(&())?;
-            // No other packet can be sent after a DISCONNECT [MQTT-3.14.4-2]
-            output.queue.finish();
-
-            Ok(())
-        })?;
-
-        let _guard = CloseGuard::new(&self.shared);
-
-        self.shared.drain().await
+        self.shared.disconnect().await
     }
 }
 
 /// Reader half of an MQTT connection.
 #[derive(Debug)]
 pub struct ReaderHalf<T = MemoryStore> {
+    /// The current socket, replaced only by the reader.
+    stream: Arc<TcpStream>,
     buf: FrameBuffer,
-    /// Timer for the PINGREQ, see [`ping_interval`].
+    /// Ticks when a PINGREQ could be needed, see [`Liveness::interval`].
+    ///
+    /// It's [`None`] before the CONNACK, or if the keep alive is disabled.
     keep_alive: Option<Interval>,
-    /// PUBLISH in flight over [`Options::max_inflight`], they were sent again after connecting.
+    /// PUBLISH in flight over [`Options::max_inflight`], they were in the store when it was created.
     over_limit: usize,
     /// Dropped with the reader, to stop the PUBLISH waiting for an acknowledgement.
     _alive: watch::Sender<()>,
@@ -567,6 +571,7 @@ pub struct ReaderHalf<T = MemoryStore> {
 /// Reason the reader was woken up.
 enum Event {
     Tick,
+    Deadline,
     Writable(std::io::Result<()>),
     Readable(std::io::Result<()>),
 }
@@ -583,15 +588,20 @@ where
         Arc::into_inner(self.shared).map(Shared::into_store)
     }
 
-    /// Starts the keep alive timer.
-    fn set_keep_alive(&mut self, keep_alive: KeepAlive) {
-        self.keep_alive = ping_interval(keep_alive).map(|period| {
-            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
-            // Only one PINGREQ is needed if the application didn't call `recv` for a while
-            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    /// Checks if the Server answered after the deadline, otherwise the connection is dead.
+    fn handle_deadline(&mut self) -> Result<(), Error> {
+        // The answer could be in the socket, if the application didn't call `recv` for a while
+        self.try_read()?;
 
-            interval
-        });
+        // Only the reader starts to wait again, so it's the same deadline if it's still there
+        if self.shared.output()?.deadline().is_some() {
+            return Err(Error::new(
+                ErrorKind::StdIo(std::io::ErrorKind::TimedOut),
+                "the server didn't answer the PINGREQ",
+            ));
+        }
+
+        Ok(())
     }
 
     /// Reads until the packet in the buffer is complete.
@@ -601,33 +611,42 @@ where
     /// waits only for the socket to be writable, since the Server could be waiting for the Client to
     /// read.
     async fn read_frame(&mut self) -> Result<(), Error> {
+        // Only the reader starts a new connection
+        let epoch = self.shared.status().epoch;
+
         // The next packet could already be in the buffer, and the loop would never check the timer
         if ticked(&mut self.keep_alive).await {
-            self.shared.push(|output| output.ping())?;
+            self.shared.push(Output::tick)?;
         }
 
         while self.buf.unfilled()?.is_some() {
-            let (unwritten, responses) = {
+            let (unwritten, responses, deadline) = {
                 let output = self.shared.output()?;
 
-                (output.queue.unwritten(), output.queue.responses())
+                (
+                    output.queue.unwritten(),
+                    output.queue.responses(),
+                    output.deadline(),
+                )
             };
 
             // The timer is checked before the socket, so the ping is sent even if there is always
-            // data to read
+            // data to read. The deadline is after it, since any data is an answer.
             let event = tokio::select! {
                 biased;
 
-                () = self.shared.closed() => return Err(closed_error()),
+                () = self.shared.closed(epoch) => return Err(closed_error()),
                 () = tick(&mut self.keep_alive) => Event::Tick,
-                res = self.shared.stream().writable(), if unwritten > 0 => Event::Writable(res),
-                res = self.shared.stream().readable(), if responses < MAX_RESPONSES => {
+                res = self.stream.writable(), if unwritten > 0 => Event::Writable(res),
+                res = self.stream.readable(), if responses < MAX_RESPONSES => {
                     Event::Readable(res)
                 }
+                () = wait_until(deadline) => Event::Deadline,
             };
 
             match event {
-                Event::Tick => self.shared.push(|output| output.ping())?,
+                Event::Tick => self.shared.push(Output::tick)?,
+                Event::Deadline => self.handle_deadline()?,
                 Event::Writable(res) => {
                     res.map_err(|error| Error::from_io(&error, "while waiting to write"))?;
 
@@ -646,22 +665,88 @@ where
 
     /// Reads the bytes available for the current packet, without waiting.
     fn try_read(&mut self) -> Result<(), Error> {
+        let mut received = false;
+
         while let Some(space) = self.buf.unfilled()? {
-            match self.shared.stream().try_read(space) {
+            match self.stream.try_read(space) {
                 Ok(0) => {
                     return Err(Error::new(
                         ErrorKind::StdIo(std::io::ErrorKind::UnexpectedEof),
                         "while reading",
                     ));
                 }
-                Ok(read) => self.buf.advance(read),
+                Ok(read) => {
+                    self.buf.advance(read);
+                    received = true;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(Error::from_io(&error, "while reading")),
             }
         }
 
+        if received {
+            self.shared.output()?.progress();
+        }
+
         Ok(())
+    }
+
+    /// Sends the CONNECT and waits for the CONNACK, then starts to send the packets stored.
+    ///
+    /// The connection is lost if it fails, or if the future is dropped.
+    async fn handshake(
+        &mut self,
+        connect: &ConnectBuilder<'_>,
+        epoch: u64,
+    ) -> Result<ConnAck, Error> {
+        let shared = Arc::clone(&self.shared);
+        // Closes the connection for every return, except when it's accepted
+        let guard = LoseGuard::new(&shared, epoch);
+
+        trace!("sending CONNECT packet");
+
+        shared.drain(epoch).await?;
+
+        trace!("waiting for CONNACK packet");
+
+        self.read_frame().await?;
+
+        let connack = *ConnAck::consume(self.buf.packet()?)?;
+
+        trace!("CONNACK received");
+
+        if !connack.return_code().is_accepted() {
+            // The Server will close the connection [MQTT-3.2.2-5]
+            return Ok(connack);
+        }
+
+        // Send the PINGREQ in time for the keep alive [MQTT-3.1.2-23]
+        let liveness = Liveness::new(connect.get_keepalive());
+        self.keep_alive = liveness.as_ref().map(|liveness| {
+            let period = liveness.interval();
+            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+            // Only one PINGREQ is needed if the application didn't call `recv` for a while
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+            interval
+        });
+
+        // Starts to send the packets stored, without waiting for all of them
+        let discarded = shared.finish_connect(epoch, connect, &connack, liveness)?;
+        self.free_slots(discarded);
+
+        guard.disarm();
+
+        Ok(connack)
+    }
+
+    /// Frees the slots of the PUBLISH that are not in flight anymore.
+    fn free_slots(&mut self, slots: usize) {
+        let over_limit = self.over_limit.min(slots);
+        self.over_limit -= over_limit;
+
+        self.shared.inflight.add_permits(slots - over_limit);
     }
 
     /// Reads the next packet to deliver, handling the ones that are not.
@@ -690,23 +775,26 @@ where
 
             let packet = Packet::consume(bytes)?;
 
-            let handled = self.shared.push(|output| {
+            let handled = {
+                let mut output = self.shared.output()?;
                 let handled = output.session.handle(&packet)?;
 
-                output.respond(handled.response).map(|()| handled)
-            })?;
+                output.respond(handled.response).map(|()| handled)?
+            };
+
+            // The session is already updated, so the packet must be delivered even if the connection
+            // is lost. The next call returns the error.
+            let written = self.shared.try_write();
 
             if handled.freed {
-                if self.over_limit > 0 {
-                    self.over_limit -= 1;
-                } else {
-                    self.shared.inflight.add_permits(1);
-                }
+                self.free_slots(1);
             }
 
             if handled.deliver {
                 return Ok(());
             }
+
+            written?;
         }
     }
 }
@@ -733,6 +821,81 @@ async fn tick(interval: &mut Option<Interval>) {
     }
 }
 
+/// Waits until the deadline, forever if there is none.
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+impl<T> ReaderHalf<T>
+where
+    T: Store + Send,
+{
+    /// Opens a new Network Connection after the previous one was lost.
+    ///
+    /// Call it when [`Receiver::recv`] fails. The [`WriterHalf`]s are still valid, and can be used
+    /// in the meantime as described in [`Sender`]. It tries only once and it can be called again
+    /// if it fails, use [`Backoff`] for the delay between the attempts.
+    ///
+    /// Without a clean session, the PUBLISH and PUBREL packets not acknowledged are sent again as
+    /// for [`Connection::create_with_store`]. With one they are discarded [MQTT-3.1.2-6]. The
+    /// PUBLISH packets stored while the connection was lost are always sent, after the other ones.
+    ///
+    /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. If the
+    /// [`ConnAck::session_present`] is `false` the Server lost the subscriptions, so the application
+    /// must subscribe again.
+    ///
+    /// The timeout is for each one of the addresses, and then for the CONNACK.
+    ///
+    /// # Errors
+    ///
+    /// With [`ErrorKind::Closed`] if the connection was closed by [`Sender::disconnect`], it can't be
+    /// opened again. It's also an error if it's still open, or if [`Connection::connect`] was never
+    /// called.
+    ///
+    /// Like for [`Connection::connect`], it's not an error if the Server refused the connection.
+    ///
+    /// # Cancel safety
+    ///
+    /// If the future is dropped before it completes the connection is still lost, and this method
+    /// can be called again.
+    #[instrument(skip_all)]
+    pub async fn reconnect(
+        &mut self,
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        connect: ConnectBuilder<'_>,
+    ) -> Result<ConnAck, Error> {
+        self.shared.state().ensure_lost()?;
+        self.shared.check_connect(&connect)?;
+
+        let stream = tokio::select! {
+            biased;
+
+            () = self.shared.disconnected() => return Err(closed_error()),
+            res = connect_socket(addr, timeout) => Arc::new(res?),
+        };
+
+        let epoch = self
+            .shared
+            .start_connect(State::Lost, Some(Arc::clone(&stream)), &connect)?;
+
+        self.stream = stream;
+        self.buf.reset();
+        self.keep_alive = None;
+
+        match tokio::time::timeout(timeout, self.handshake(&connect, epoch)).await {
+            Ok(res) => res,
+            Err(elapsed) => Err(Error::from_io(
+                &elapsed.into(),
+                "while waiting for the CONNACK",
+            )),
+        }
+    }
+}
+
 impl<T> Receiver for ReaderHalf<T>
 where
     T: Store + Send,
@@ -745,8 +908,13 @@ where
 
         // Malformed packets, protocol violations and transient errors MUST close the Network
         // Connection [MQTT-4.8.0-1] [MQTT-4.8.0-2]
-        let res = self.read_next().await;
-        self.shared.close_on_err(res)?;
+        if let Err(err) = self.read_next().await {
+            warn!(%err, "closing the connection on error");
+
+            self.shared.lose(self.shared.status().epoch);
+
+            return Err(err);
+        }
 
         let pkt = Packet::consume(self.buf.packet()?)?;
 

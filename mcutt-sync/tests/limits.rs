@@ -239,7 +239,13 @@ fn writer_stops_waiting_when_closed() {
             let waiting = std::thread::spawn(move || {
                 let publish = PublishBuilder::new("a/b", b"payload").qos(qos1(pkid));
                 let err = writer.publish(publish).unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::Invalid);
+                let kind = if drop_reader {
+                    ErrorKind::Invalid
+                } else {
+                    // The connection was lost
+                    ErrorKind::MaxInflight
+                };
+                assert_eq!(err.kind(), kind);
 
                 writer
             });

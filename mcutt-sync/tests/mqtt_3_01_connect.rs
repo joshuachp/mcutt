@@ -378,6 +378,8 @@ fn mqtt_3_1_2_23_pingreq_repeated_within_keep_alive() {
                 elapsed <= Duration::from_millis(1250),
                 "PINGREQ {i} sent after {elapsed:?}, keep alive is 1s"
             );
+            // Otherwise the connection is dead
+            peer.send(&pingresp());
         }
 
         peer.shutdown();

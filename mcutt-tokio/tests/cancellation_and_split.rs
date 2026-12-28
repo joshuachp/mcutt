@@ -66,17 +66,7 @@ fn cancelled_recv_loses_nothing() {
         }
         bytes.extend(publish_qos2("a/b", 9, false, b"qos2"));
 
-        let sender = std::thread::spawn({
-            let mut peer = peer;
-            move || {
-                for chunk in bytes.chunks(7) {
-                    peer.send(chunk);
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-
-                peer
-            }
-        });
+        let sender = peer.send_slowly(bytes, 7, Duration::from_millis(2));
 
         let mut payloads = Vec::new();
         let mut cancelled = 0;

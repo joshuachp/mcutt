@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use e2e::tokio::{TestClient, timed};
-use e2e::{Event, Message, unique_topic};
+use e2e::{Event, Message, Proxy, unique_topic};
 use eyre::{bail, eyre};
 use mcutt_tokio::mcutt_packets::v3::Qos;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
@@ -625,6 +625,162 @@ async fn too_big_message_is_not_sent_again() -> eyre::Result<()> {
             client.recv_message().await?,
             Message::new(topic.as_str(), "second", Qos::AtLeastOnce)
         );
+
+        client.disconnect().await?;
+        publisher.disconnect().await?;
+
+        // Removes the session from the broker
+        TestClient::connect_with(&options).await?.disconnect().await
+    })
+    .await
+}
+
+/// The client and the broker continue from the same state, with nothing lost or duplicated.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn reconnects_with_the_session() -> eyre::Result<()> {
+    const BATCH: u8 = 10;
+
+    timed(async {
+        let to_client = unique_topic("reconnect-in");
+        let from_client = unique_topic("reconnect-out");
+        let proxy = Proxy::start()?;
+        let options = TestClient::builder("reconnect");
+        let persistent = options.clone().persistent_session().proxy(&proxy);
+
+        let mut other = TestClient::connect("reconnect-other").await?;
+        other
+            .subscribe(&[(&from_client, RequestedQos::ExactlyOnce)])
+            .await?;
+        let mut client = TestClient::connect_with(&persistent).await?;
+        client
+            .subscribe(&[(&to_client, RequestedQos::ExactlyOnce)])
+            .await?;
+
+        for round in 0..5 {
+            let mut last = None;
+            for i in 0..2 * BATCH {
+                if i == BATCH {
+                    // While the broker is acknowledging the first ones
+                    proxy.cut();
+                    while client.recv_event().await.is_ok() {}
+                    other
+                        .publish(&to_client, &[round], Qos::ExactlyOnce)
+                        .await?;
+                }
+
+                let pkid = client.connection().reserve_pkid()?;
+                let payload = [round, i];
+                let publish = PublishBuilder::new(&from_client, &payload)
+                    .qos(PublishQos::ExactlyOnce { pkid, dup: false });
+                client.connection().publish(publish).await?;
+                last = Some(pkid);
+            }
+
+            client.reconnect(&persistent).await?;
+            assert!(client.session_present());
+
+            // The packets are sent in order, so the last one queued is acknowledged last
+            let mut received = false;
+            let mut acked = false;
+            while !received || !acked {
+                match client.recv_event().await? {
+                    Event::Message(message) => {
+                        assert!(!received, "received twice");
+                        assert_eq!(message, Message::new(&to_client, [round], Qos::ExactlyOnce));
+                        received = true;
+                    }
+                    Event::PubComp(pkid) => acked |= Some(pkid) == last,
+                    Event::PubRec(_) | Event::PubRel(_) | Event::PingResp => {}
+                    event => bail!("unexpected {event:?}"),
+                }
+            }
+
+            for i in 0..2 * BATCH {
+                assert_eq!(
+                    other.recv_message().await?,
+                    Message::new(&from_client, [round, i], Qos::ExactlyOnce)
+                );
+            }
+        }
+
+        client.disconnect().await?;
+        other.disconnect().await?;
+
+        // Removes the session from the broker
+        TestClient::connect_with(&options).await?.disconnect().await
+    })
+    .await
+}
+
+/// The broker loses the subscriptions with a clean session, the application subscribes again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn reconnects_with_a_clean_session() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("reconnect-clean");
+        let proxy = Proxy::start()?;
+        let options = TestClient::builder("reconnect-clean").proxy(&proxy);
+        let filter = [(topic.as_str(), RequestedQos::AtLeastOnce)];
+
+        let mut publisher = TestClient::connect("reconnect-publisher").await?;
+        let mut client = TestClient::connect_with(&options).await?;
+        client.subscribe(&filter).await?;
+
+        proxy.cut();
+        assert!(client.recv_event().await.is_err());
+        client.reconnect(&options).await?;
+        assert!(!client.session_present());
+
+        publisher.publish(&topic, b"lost", Qos::AtLeastOnce).await?;
+        client.subscribe(&filter).await?;
+        publisher
+            .publish(&topic, b"received", Qos::AtLeastOnce)
+            .await?;
+        assert_eq!(
+            client.recv_message().await?,
+            Message::new(topic.as_str(), "received", Qos::AtLeastOnce)
+        );
+
+        client.disconnect().await?;
+        publisher.disconnect().await
+    })
+    .await
+}
+
+/// The network is lost without closing the connection, only the missing PINGRESP detects it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn reconnects_after_losing_the_network() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("frozen");
+        let proxy = Proxy::start()?;
+        let options = TestClient::builder("frozen").keep_alive(1);
+        let persistent = options.clone().persistent_session().proxy(&proxy);
+
+        let mut publisher = TestClient::connect("frozen-publisher").await?;
+        let mut client = TestClient::connect_with(&persistent).await?;
+        client
+            .subscribe(&[(&topic, RequestedQos::ExactlyOnce)])
+            .await?;
+
+        for round in 0..2 {
+            proxy.freeze();
+            publisher
+                .publish(&topic, &[round], Qos::ExactlyOnce)
+                .await?;
+
+            let start = Instant::now();
+            assert!(client.recv_event().await.is_err());
+            assert!(start.elapsed() < Duration::from_secs(4));
+
+            client.reconnect(&persistent).await?;
+            assert!(client.session_present());
+            assert_eq!(
+                client.recv_message().await?,
+                Message::new(topic.as_str(), [round], Qos::ExactlyOnce)
+            );
+        }
 
         client.disconnect().await?;
         publisher.disconnect().await?;
