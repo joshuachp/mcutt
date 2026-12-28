@@ -1,5 +1,5 @@
 [workspace]
-members = ["mcutt", "mcutt-core", "mcutt-packets", "mcutt-sync"]
+members = ["e2e", "mcutt", "mcutt-core", "mcutt-packets", "mcutt-sync"]
 # Default of the edition 2024, but it must be explicit in a virtual workspace
 resolver = "3"
 

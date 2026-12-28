@@ -18,7 +18,7 @@ coverage:
 ignore:
   - "mcutt-sync/tests"
   - "mcutt-core/src/test_utils.rs"
-  - "e2e-test"
+  - "e2e"
   - "mcutt-sync/benches"
 
 # Make comments less noisy
