@@ -8,3 +8,5 @@ pub use mcutt_packets;
 
 #[cfg(feature = "sync")]
 pub mod sync;
+#[cfg(feature = "sync")]
+mod sys;

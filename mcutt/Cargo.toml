@@ -17,14 +17,23 @@ alloc = ["mcutt-core/alloc", "mcutt-packets/alloc"]
 # Enable the std system features
 std = ["alloc", "mcutt-core/std", "mcutt-packets/std", "tracing?/std"]
 # Enables the std sync client using the std lib sockets
-sync = ["std", "dep:mio", "dep:nix", "dep:tracing"]
+sync = ["std", "dep:mio", "dep:nix", "dep:tracing", "dep:windows-sys"]
 
 [dependencies]
 mcutt-core = { workspace = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
-mio = { workspace = true, optional = true }
-nix = { workspace = true, optional = true }
-tracing = { workspace = true, optional = true }
+mio = { workspace = true, optional = true, features = ["os-poll", "net", "os-ext"] }
+tracing = { workspace = true, optional = true, features = ["attributes"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, optional = true, features = ["event", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 color-eyre = { workspace = true }

@@ -4,14 +4,10 @@ use std::borrow::Borrow;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::num::NonZero;
-use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use nix::errno::Errno;
-use nix::sys::time::TimeSpec;
-use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
 use tracing::{debug, info, instrument, trace, warn};
 
 use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind};
@@ -34,6 +30,8 @@ use mcutt_packets::v3::subscribe::Subscribe;
 use mcutt_packets::v3::subscribe::builder::SubscribeBuilder;
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
+
+use crate::sys::Timer;
 
 /// Sends packet to the broker.
 ///
@@ -671,7 +669,7 @@ impl PkidSet {
 pub struct ReaderHalf<R> {
     poll: mio::Poll,
     events: mio::Events,
-    timer: TimerFd,
+    timer: Timer,
     inner: Reader<R>,
     /// PUBLISH with QoS 2 received and not released by a PUBREL.
     incoming_qos2: PkidSet,
@@ -684,9 +682,11 @@ impl<R> ReaderHalf<R> {
 
     fn create(reader: R, writer: Arc<WriterHalf<R>>) -> Result<ReaderHalf<R>, Error> {
         let inner = Reader::with_capacity(reader, 8 * 1024).expect("size is greater than 8K");
-        let timer = Self::create_timer()?;
         let poll = mio::Poll::new()
-            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while creating polll"))?;
+            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while creating poll"))?;
+        // Disarmed, it's armed with the keep alive after the CONNECT
+        let timer = Timer::new(poll.registry(), Self::TIMER)
+            .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while creating timer"))?;
 
         Ok(ReaderHalf {
             inner,
@@ -698,16 +698,6 @@ impl<R> ReaderHalf<R> {
         })
     }
 
-    /// Creates a disarmed timer, it's armed with the keep alive after the CONNECT.
-    #[instrument(skip_all)]
-    fn create_timer() -> Result<TimerFd, Error> {
-        TimerFd::new(
-            ClockId::CLOCK_MONOTONIC,
-            TimerFlags::TFD_NONBLOCK | TimerFlags::TFD_CLOEXEC,
-        )
-        .map_err(|errno| Error::new(errno_kind(errno), "while creating timer_fd"))
-    }
-
     /// Arms the keep alive timer.
     ///
     /// The timer ticks every half of the keep alive. A PINGREQ is sent on a tick if no other
@@ -715,18 +705,14 @@ impl<R> ReaderHalf<R> {
     /// keep alive.
     #[instrument(skip(self))]
     fn set_keep_alive(&mut self, keep_alive: KeepAlive) -> Result<(), Error> {
-        let res = if keep_alive.is_enabled() {
-            let interval = TimeSpec::from(keep_alive.read() / 2);
+        let interval = keep_alive.is_enabled().then(|| keep_alive.read() / 2);
 
-            self.timer
-                .set(Expiration::Interval(interval), TimerSetTimeFlags::empty())
-        } else {
-            self.timer.unset()
-        };
-
-        res.map_err(|errno| Error::new(errno_kind(errno), "while setting interval time"))?;
-
-        Ok(())
+        self.timer.set(interval).map_err(|error| {
+            Error::new(
+                ErrorKind::StdIo(error.kind()),
+                "while setting interval time",
+            )
+        })
     }
 
     #[instrument(skip_all)]
@@ -741,55 +727,40 @@ impl<R> ReaderHalf<R> {
                 Error::new(ErrorKind::StdIo(error.kind()), "while registering socket")
             })?;
 
-        self.poll
-            .registry()
-            .register(
-                &mut mio::unix::SourceFd(&self.timer.as_fd().as_raw_fd()),
-                Self::TIMER,
-                mio::Interest::READABLE,
-            )
-            .map_err(|error| {
-                Error::new(ErrorKind::StdIo(error.kind()), "while registering timer")
-            })?;
-
         Ok(())
     }
 
+    /// Waits for the next packet, sending the PINGREQ when the timer ticks.
+    ///
+    /// The events are only used to wake up. A new one is guaranteed only after the source returned
+    /// [`WouldBlock`](std::io::ErrorKind::WouldBlock), so both the timer and the socket are always
+    /// read before polling.
     fn poll_event(&mut self) -> Result<&[u8], Error>
     where
         R: Read,
         for<'a> &'a R: Write,
     {
-        'blk: loop {
+        loop {
+            // Checked before the socket, so the ping is sent even if there is always data to read
+            let expired = self.timer.expired().map_err(|error| {
+                Error::new(ErrorKind::StdIo(error.kind()), "while reading timer")
+            })?;
+
+            if expired {
+                debug!("timer checking for ping");
+
+                self.writer.handle_ping()?;
+            }
+
+            match self.inner.read() {
+                Ok(_) => break,
+                Err(err) if would_block(&err) => {}
+                Err(err) => return Err(err),
+            }
+
             self.poll
                 .poll(&mut self.events, Some(Duration::from_millis(100)))
                 .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while polling"))?;
-
-            for event in self.events.iter() {
-                match event.token() {
-                    Self::READER => match self.inner.read() {
-                        Ok(_buf) => break 'blk,
-                        Err(err) if would_block(&err) => {}
-                        Err(err) => return Err(err),
-                    },
-                    Self::TIMER => {
-                        trace!("reading timer");
-                        match self.timer.wait() {
-                            Ok(()) => {}
-                            // Spurious wake up
-                            Err(Errno::EAGAIN) => continue,
-                            Err(errno) => {
-                                return Err(Error::new(errno_kind(errno), "reading timer"));
-                            }
-                        }
-
-                        debug!("timer checking for ping");
-
-                        self.writer.handle_ping()?;
-                    }
-                    _ => unreachable!(),
-                }
-            }
         }
 
         Ok(self.inner.buff())
@@ -924,11 +895,6 @@ where
     }
 }
 
-/// Converts a system error into the [`ErrorKind`].
-fn errno_kind(errno: Errno) -> ErrorKind {
-    ErrorKind::StdIo(std::io::Error::from(errno).kind())
-}
-
 fn would_block(err: &Error) -> bool {
     err.kind() == ErrorKind::StdIo(std::io::ErrorKind::WouldBlock)
 }
@@ -1047,14 +1013,24 @@ impl<R> Reader<R> {
             return Err(Error::new(ErrorKind::OutOfRange, "payload is too big"));
         }
 
-        if self.filled < bytes {
-            let buf = &mut self.buf[self.filled..bytes];
+        // Keep track of the bytes read, the rest of the packet could still have to arrive
+        while self.filled < bytes {
+            let read = match self.inner.read(&mut self.buf[self.filled..bytes]) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(Error::new(ErrorKind::StdIo(error.kind()), "while reading"));
+                }
+            };
 
-            self.inner
-                .read_exact(buf)
-                .map_err(|error| Error::new(ErrorKind::StdIo(error.kind()), "while reading"))?;
+            if read == 0 {
+                return Err(Error::new(
+                    ErrorKind::StdIo(std::io::ErrorKind::UnexpectedEof),
+                    "while reading",
+                ));
+            }
 
-            self.filled = bytes;
+            self.filled += read;
         }
 
         let buf = self.buff();
@@ -1069,8 +1045,16 @@ impl<R> Reader<R> {
         }
     }
 
+    /// Returns the bytes read of the current frame.
+    ///
+    /// The bytes after the frame are the start of the next one. Before the length of the frame is
+    /// known, it returns all the bytes read.
     #[instrument(skip(self))]
     fn buff(&self) -> &[u8] {
-        &self.buf[self.pos..self.filled]
+        let end = self
+            .frame
+            .map_or(self.filled, |frame| self.filled.min(self.pos + frame));
+
+        &self.buf[self.pos..end]
     }
 }

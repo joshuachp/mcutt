@@ -25,12 +25,13 @@ insta = "1.46.1"
 mcutt-core = { version = "0.1.0-init1", path = "mcutt-core", default-features = false }
 mcutt-packets = { version = "0.1.0-init1", path = "mcutt-packets", default-features = false }
 memchr = { version = "2.7.6", default-features = false }
-mio = { version = "1.1.1", features = ["os-poll", "net", "os-ext"] }
-nix = { version = "0.32.0", features = ["time"] }
+mio = "1.1.1"
+nix = "0.32.0"
 pretty_assertions = "1.4.1"
 rstest = "0.29.1"
-tracing = { version = "0.1.41", default-features = false, features = ["attributes"] }
+tracing = { version = "0.1.41", default-features = false }
 tracing-error = "0.2.1"
 tracing-subscriber = "0.3.20"
-zerocopy = { version = "0.8.27", features = ["derive"] }
+windows-sys = "0.61.0"
+zerocopy = "0.8.27"
 zerocopy-derive = "0.8.27"

@@ -23,7 +23,7 @@ mqtt_3_1_1 = ["dep:bitflags", "dep:memchr", "dep:zerocopy", "dep:zerocopy-derive
 bitflags = { workspace = true, optional = true }
 mcutt-core = { workspace = true }
 memchr = { workspace = true, optional = true }
-zerocopy = { workspace = true, optional = true }
+zerocopy = { workspace = true, optional = true, features = ["derive"] }
 zerocopy-derive = { workspace = true, optional = true }
 
 [dev-dependencies]

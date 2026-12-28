@@ -280,6 +280,17 @@ impl MockPeer {
         });
     }
 
+    /// Keeps sending the bytes from another thread, until the connection is closed.
+    pub fn send_repeatedly(&self, bytes: Vec<u8>, interval: Duration) {
+        let mut stream = self.stream.try_clone().expect("clone peer stream");
+
+        std::thread::spawn(move || {
+            while stream.write_all(&bytes).is_ok() {
+                std::thread::sleep(interval);
+            }
+        });
+    }
+
     /// Closes the server side of the connection.
     pub fn shutdown(&self) {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);

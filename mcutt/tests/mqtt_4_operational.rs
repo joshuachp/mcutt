@@ -652,3 +652,55 @@ fn mqtt_4_8_0_1_protocol_violation_closes_connection(#[case] bytes: Vec<u8>) {
 fn mqtt_4_8_0_2_transient_error_closes_connection() {
     assert_rejected_and_closed(publish_qos0("a/b", &vec![0x42; 16 * 1024]));
 }
+
+/// Packets that arrive in the same TCP segment MUST all be received, in order.
+#[test]
+fn receives_packets_sent_in_a_single_write() {
+    timed(|| {
+        let (_broker, mut client, mut peer) = default_client();
+
+        let mut bytes = Vec::new();
+        // Shorter than the bytes read for the fixed header of the next packet
+        bytes.extend(pingresp());
+        bytes.extend(pingresp());
+        bytes.extend(publish_qos0("a/b", b"first"));
+        bytes.extend(pingresp());
+        bytes.extend(publish_qos0("a/b", b"second"));
+        bytes.extend(publish_qos0(SENTINEL, b""));
+        peer.send(&bytes);
+
+        let payloads: Vec<_> = recv_until_sentinel(&mut client)
+            .into_iter()
+            .filter_map(|received| match received {
+                Received::Publish { payload, .. } => Some(payload),
+                Received::Other(_) => None,
+            })
+            .collect();
+
+        assert_eq!(payloads, [b"first".to_vec(), b"second".to_vec()]);
+    });
+}
+
+/// A packet MUST be received even if its bytes arrive in many TCP segments.
+#[test]
+fn receives_packet_split_across_writes() {
+    timed(|| {
+        let (_broker, mut client, peer) = default_client();
+
+        let payload: Vec<u8> = (0..=255).collect();
+        let bytes = publish_qos0("a/b", &payload);
+
+        // In the fixed header, in the topic, and in the payload
+        let mut start = 0;
+        for (i, end) in [1, 2, 6, 100, bytes.len()].into_iter().enumerate() {
+            let delay = DELAY * u32::try_from(i + 1).unwrap();
+            peer.send_delayed(bytes[start..end].to_vec(), delay);
+            start = end;
+        }
+
+        assert_eq!(
+            recv_publish(&mut client),
+            ("a/b".to_string(), payload, None)
+        );
+    });
+}

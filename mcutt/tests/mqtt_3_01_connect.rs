@@ -382,6 +382,27 @@ fn mqtt_3_1_2_23_pingreq_repeated_within_keep_alive() {
     });
 }
 
+/// [MQTT-3.1.2-23] The Client MUST send the PINGREQ even if it's always receiving packets.
+#[test]
+fn mqtt_3_1_2_23_pingreq_while_receiving() {
+    timed(|| {
+        let (_broker, mut client, mut peer, _) = connected(with_keepalive(1));
+
+        std::thread::spawn(move || while client.recv().is_ok() {});
+
+        peer.send_repeatedly(
+            publish_qos0("a/b", b"payload").repeat(16),
+            Duration::from_millis(1),
+        );
+        let pkt = peer.next_packet_raw(Duration::from_millis(1250));
+
+        peer.shutdown();
+
+        let pkt = pkt.expect("no PINGREQ within the 1s keep alive");
+        assert_eq!(pkt.header, 0xC0);
+    });
+}
+
 /// [MQTT-3.1.3-1] The payload fields MUST appear in the order Client Identifier, Will Topic,
 /// Will Message, User Name, Password.
 #[test]
