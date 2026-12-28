@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use e2e::sync::{TestClient, timed};
 use e2e::{Event, Message, unique_topic};
 use eyre::{bail, eyre};
-use mcutt_sync::Sender;
 use mcutt_sync::mcutt_packets::v3::Qos;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_sync::mcutt_packets::v3::subscribe::ack::SubAckCode;
 use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt_sync::{Options, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -397,7 +397,9 @@ fn receives_a_packet_as_big_as_the_buffer() -> eyre::Result<()> {
 
     timed(|| {
         let topic = unique_topic("big");
-        let mut client = TestClient::connect("big")?;
+        let mut client = TestClient::connect_with(
+            &TestClient::builder("big").limits(Options::new().max_receive_size(BUFFER)),
+        )?;
         client.subscribe(&[(&topic, RequestedQos::AtMostOnce)])?;
 
         let payload: Vec<u8> = (0..=u8::MAX)
@@ -495,6 +497,53 @@ fn unacked_packets_are_sent_again() -> eyre::Result<()> {
 
         client.disconnect()?;
         subscriber.disconnect()?;
+
+        // Removes the session from the broker
+        TestClient::connect_with(&options)?.disconnect()
+    })
+}
+
+/// The broker must not send again a message that is too big for the client.
+#[test]
+#[ignore = "requires the MQTT broker"]
+fn too_big_message_is_not_sent_again() -> eyre::Result<()> {
+    timed(|| {
+        let topic = unique_topic("too-big");
+        let options = TestClient::builder("too-big");
+        let limited = options
+            .clone()
+            .persistent_session()
+            .limits(Options::new().max_receive_size(1000));
+
+        let mut client = TestClient::connect_with(&limited)?;
+        client.subscribe(&[(&topic, RequestedQos::ExactlyOnce)])?;
+
+        let mut publisher = TestClient::connect("too-big-publisher")?;
+        for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
+            publisher.publish(&topic, &[0x42; 10_000], qos)?;
+        }
+        publisher.publish(&topic, b"first", Qos::ExactlyOnce)?;
+
+        assert_eq!(
+            client.recv_message()?,
+            Message::new(topic.as_str(), "first", Qos::ExactlyOnce)
+        );
+        // Waits for the last PUBREL
+        while !matches!(client.recv_event()?, Event::PubRel(_)) {}
+        client.disconnect()?;
+
+        // Without the limit, so the big ones would be received
+        let unlimited = options.clone().persistent_session();
+        let mut client = TestClient::connect_with(&unlimited)?;
+        assert!(client.session_present());
+        publisher.publish(&topic, b"second", Qos::AtLeastOnce)?;
+        assert_eq!(
+            client.recv_message()?,
+            Message::new(topic.as_str(), "second", Qos::AtLeastOnce)
+        );
+
+        client.disconnect()?;
+        publisher.disconnect()?;
 
         // Removes the session from the broker
         TestClient::connect_with(&options)?.disconnect()

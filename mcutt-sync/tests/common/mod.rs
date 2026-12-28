@@ -11,7 +11,7 @@ use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_sync::mcutt_packets::v3::publish::PublishAck;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_sync::mcutt_store::MemoryStore;
-use mcutt_sync::{Connection, Receiver};
+use mcutt_sync::{Connection, Options, Receiver};
 
 pub use mcutt_test::*;
 
@@ -104,8 +104,18 @@ pub fn connect_with_store(
     connect: ConnectBuilder<'_>,
     session_present: bool,
 ) -> (MockBroker, Client, MockPeer) {
+    connect_with_options(store, connect, session_present, Options::new())
+}
+
+/// Connects a new client with the store of a previous one and the limits.
+pub fn connect_with_options(
+    store: MemoryStore,
+    connect: ConnectBuilder<'_>,
+    session_present: bool,
+    options: Options,
+) -> (MockBroker, Client, MockPeer) {
     let broker = MockBroker::new();
-    let mut client = Connection::create_with_store(broker.addr(), CONN_TIMEOUT, store)
+    let mut client = Connection::create_with_options(broker.addr(), CONN_TIMEOUT, store, options)
         .expect("client connection");
     let mut peer = broker.accept();
 
@@ -114,6 +124,15 @@ pub fn connect_with_store(
     peer.expect_packet("CONNECT");
 
     (broker, client, peer)
+}
+
+/// Connects a client with the limits, a new store and a clean session.
+pub fn client_with(options: Options) -> (MockBroker, Client, MockPeer) {
+    let connect = ConnectBuilder::create(CLIENT_ID)
+        .expect("valid client id")
+        .clean_session();
+
+    connect_with_options(MemoryStore::new(), connect, false, options)
 }
 
 /// The broker sends the bytes: the client MUST reject them and close the Network Connection.

@@ -18,15 +18,19 @@ use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::packet::Packet;
-use mcutt_packets::v3::publish::builder::PublishBuilder;
+use mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_packets::v3::publish::{PublishAck, Response};
 use mcutt_store::{Entry, EntryState, Store, StoredPublish};
 use tracing::warn;
 
 pub mod frame;
 mod incoming;
+mod options;
 
+use self::frame::SkippedPublish;
 use self::incoming::PendingAck;
+
+pub use self::options::Options;
 
 /// State of the MQTT connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +82,8 @@ pub struct Handled {
     pub deliver: bool,
     /// Response to send to the Server.
     pub response: Option<Response>,
+    /// Whether a PUBLISH sent is not in flight anymore, see [`Session::needs_slot`].
+    pub freed: bool,
 }
 
 impl Handled {
@@ -85,11 +91,18 @@ impl Handled {
     const DELIVER: Self = Self {
         deliver: true,
         response: None,
+        freed: false,
+    };
+    /// The packet is returned to the application, and a PUBLISH is not in flight anymore.
+    const FREED: Self = Self {
+        freed: true,
+        ..Self::DELIVER
     };
     /// The packet is ignored.
     const SKIP: Self = Self {
         deliver: false,
         response: None,
+        freed: false,
     };
 
     /// Sets the response to send.
@@ -179,6 +192,8 @@ where
     /// session itself [MQTT-3.1.2-6]. The packets not acknowledged must then be sent again with
     /// [`Session::resend`], before any other one [MQTT-4.4.0-1].
     ///
+    /// It returns how many they are, since all of them are in flight.
+    ///
     /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. The identifiers reserved by the
     /// application are always kept.
     ///
@@ -190,7 +205,7 @@ where
         &mut self,
         connect: &ConnectBuilder<'_>,
         connack: &ConnAck,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         // MUST be 0 for a clean session [MQTT-3.2.2-1]
         if connect.is_clean_session() && connack.session_present() {
             return Err(Error::new(
@@ -235,7 +250,7 @@ where
         }
         self.resend.append(&mut publish);
 
-        Ok(())
+        Ok(self.resend.len())
     }
 
     /// Sends again the next packet of the previous connection, returning `false` if there are none.
@@ -291,44 +306,74 @@ where
         self.store.remove(pkid)
     }
 
+    /// Returns `true` if the PUBLISH will be a new one in flight.
+    ///
+    /// It's `false` for QoS 0, and for a PUBLISH not acknowledged that is sent again with the DUP
+    /// flag. The caller limits how many are in flight: a slot is taken by [`Session::publish`], and
+    /// it's free after [`Handled::freed`].
+    ///
+    /// # Errors
+    ///
+    /// If the packet identifier can't be used, or the store failed.
+    pub fn needs_slot(&self, publish: &PublishBuilder<'_>) -> Result<bool, Error> {
+        let (pkid, dup, sent) = match publish.publish_qos() {
+            PublishQos::AtMostOnce => return Ok(false),
+            PublishQos::AtLeastOnce { pkid, dup } => (pkid, dup, EntryState::PubAck),
+            PublishQos::ExactlyOnce { pkid, dup } => (pkid, dup, EntryState::PubRec),
+        };
+
+        match self.store.state(pkid)? {
+            // Also with the DUP flag, since it was never sent
+            Some(EntryState::Reserved) => Ok(true),
+            Some(state) if dup && state == sent && self.acked != Some(pkid) => Ok(false),
+            _ => Err(Error::new(
+                ErrorKind::Invalid,
+                "packet identifier is not reserved for the PUBLISH",
+            )),
+        }
+    }
+
     /// Sends a PUBLISH, storing it until the acknowledgement for QoS 1 and 2.
     ///
     /// The packet identifier must be reserved with [`Session::reserve`]. A PUBLISH already sent and
     /// not acknowledged can be sent again with the DUP flag, the packet stored is not changed.
+    ///
+    /// Returns whether the slot was taken, see [`Session::needs_slot`].
     ///
     /// # Errors
     ///
     /// If the packet identifier can't be used, or the store or the `write` closure failed. The
     /// identifier is still reserved if the packet is invalid. With an I/O error the packet could
     /// have been sent, so it's still waiting for the acknowledgement.
-    pub fn publish<F>(&mut self, publish: &PublishBuilder<'_>, write: F) -> Result<(), Error>
+    ///
+    /// It's also an error if it needs a slot and `has_slot` is `false`. The state could have changed
+    /// after [`Session::needs_slot`], if the same identifier is used more than once.
+    pub fn publish<F>(
+        &mut self,
+        publish: &PublishBuilder<'_>,
+        has_slot: bool,
+        write: F,
+    ) -> Result<bool, Error>
     where
         F: FnOnce() -> Result<(), Error>,
     {
-        let (Some(pkid), Some(stored)) = (publish.pkid(), StoredPublish::new(publish)) else {
-            return write();
+        let needs_slot = self.needs_slot(publish)?;
+
+        let (true, Some(pkid), Some(stored)) =
+            (needs_slot, publish.pkid(), StoredPublish::new(publish))
+        else {
+            return write().map(|()| false);
         };
 
-        let entry = Entry::Publish(stored);
-        let state = self.store.state(pkid)?;
-
-        if state != Some(EntryState::Reserved) {
-            let resend = publish.publish_qos().dup()
-                && state == Some(entry.state())
-                && self.acked != Some(pkid);
-
-            if !resend {
-                return Err(Error::new(
-                    ErrorKind::Invalid,
-                    "packet identifier is not reserved for the PUBLISH",
-                ));
-            }
-
-            return write();
+        if !has_slot {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "packet identifier used by another PUBLISH",
+            ));
         }
 
         // Before writing it, so it's never sent without being stored
-        self.store.set(pkid, entry)?;
+        self.store.set(pkid, Entry::Publish(stored))?;
 
         let res = write();
 
@@ -336,7 +381,7 @@ where
             self.store.set(pkid, Entry::Reserved)?;
         }
 
-        res
+        res.map(|()| true)
     }
 
     /// Sends a SUBSCRIBE with a new packet identifier, in use until the SUBACK.
@@ -489,6 +534,37 @@ where
         }
     }
 
+    /// Updates the state for a PUBLISH that was too big to be received, returning the response.
+    ///
+    /// It's acknowledged, or the Server would send it again on every connection.
+    ///
+    /// # Errors
+    ///
+    /// If the store failed, the Network Connection must be closed.
+    pub fn skip(&mut self, publish: &SkippedPublish) -> Result<Option<Response>, Error> {
+        let SkippedPublish { size, ack } = *publish;
+
+        match ack {
+            Some(ack) => {
+                warn!(size, %ack, "skipping a PUBLISH that is too big, the message is lost")
+            }
+            None => warn!(
+                size,
+                "skipping a PUBLISH that is too big, the message is lost"
+            ),
+        }
+
+        match ack {
+            None => Ok(None),
+            Some(PublishAck::PubAck(pkid)) => Ok(Some(Response::PubAck(pkid))),
+            Some(PublishAck::PubRec(pkid)) => {
+                self.store.insert_received(pkid)?;
+
+                Ok(Some(Response::PubRec(pkid)))
+            }
+        }
+    }
+
     /// Handles the last acknowledgement of a packet.
     fn acked(&mut self, pkid: NonZero<u16>, expected: EntryState) -> Result<Handled, Error> {
         let state = self.store.state(pkid)?;
@@ -506,7 +582,10 @@ where
 
         self.acked = Some(pkid);
 
-        Ok(Handled::DELIVER)
+        match expected {
+            EntryState::PubAck | EntryState::PubComp => Ok(Handled::FREED),
+            _ => Ok(Handled::DELIVER),
+        }
     }
 
     /// Handles a PUBREC, the packet identifier stays in use until the PUBCOMP.
@@ -537,7 +616,6 @@ where
 #[cfg(test)]
 mod tests {
     use mcutt_core::bytes::Decode;
-    use mcutt_packets::v3::publish::builder::PublishQos;
     use mcutt_store::MemoryStore;
     use pretty_assertions::assert_eq;
 
@@ -578,19 +656,19 @@ mod tests {
         let mut session = session();
 
         let write = || panic!("must not be written");
-        assert!(session.publish(&qos1(pkid(1), false), write).is_err());
-        assert!(session.publish(&qos1(pkid(1), true), write).is_err());
+        assert!(session.publish(&qos1(pkid(1), false), true, write).is_err());
+        assert!(session.publish(&qos1(pkid(1), true), true, write).is_err());
 
         let id = session.reserve().unwrap();
-        session.publish(&qos1(id, false), || Ok(())).unwrap();
+        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
 
         // Already sent
-        assert!(session.publish(&qos1(id, false), write).is_err());
-        assert!(session.publish(&qos2(id), write).is_err());
+        assert!(session.publish(&qos1(id, false), true, write).is_err());
+        assert!(session.publish(&qos2(id), true, write).is_err());
         assert!(session.release(id).is_err());
 
         // Sent again
-        session.publish(&qos1(id, true), || Ok(())).unwrap();
+        session.publish(&qos1(id, true), true, || Ok(())).unwrap();
     }
 
     #[test]
@@ -610,10 +688,12 @@ mod tests {
         let id = session.reserve().unwrap();
 
         let invalid = || Err(Error::new(ErrorKind::Invalid, "test"));
-        session.publish(&qos1(id, false), invalid).unwrap_err();
+        session
+            .publish(&qos1(id, false), true, invalid)
+            .unwrap_err();
         assert_eq!(session.store.state(id).unwrap(), Some(EntryState::Reserved));
 
-        session.publish(&qos1(id, false), || Ok(())).unwrap();
+        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
     }
 
     #[test]
@@ -635,14 +715,14 @@ mod tests {
         // Only reserved
         assert_eq!(receive(&mut session, PUBACK, id), Handled::SKIP);
 
-        session.publish(&qos1(id, false), || Ok(())).unwrap();
+        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
 
         for header in [PUBREC, PUBCOMP, UNSUBACK] {
             assert_eq!(receive(&mut session, header, id), Handled::SKIP);
         }
         assert_eq!(receive(&mut session, PUBACK, pkid(9)), Handled::SKIP);
 
-        assert_eq!(receive(&mut session, PUBACK, id), Handled::DELIVER);
+        assert_eq!(receive(&mut session, PUBACK, id), Handled::FREED);
         assert_eq!(receive(&mut session, PUBACK, id), Handled::SKIP);
     }
 
@@ -651,12 +731,12 @@ mod tests {
         let mut session = session();
         let id = session.reserve().unwrap();
 
-        session.publish(&qos1(id, false), || Ok(())).unwrap();
-        assert_eq!(receive(&mut session, PUBACK, id), Handled::DELIVER);
+        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
+        assert_eq!(receive(&mut session, PUBACK, id), Handled::FREED);
 
         // The application is still handling the PUBACK
         assert_ne!(session.reserve().unwrap(), id);
-        assert!(session.publish(&qos1(id, true), || Ok(())).is_err());
+        assert!(session.publish(&qos1(id, true), true, || Ok(())).is_err());
 
         session.start_recv().unwrap();
         assert_eq!(session.reserve().unwrap(), id);
@@ -666,7 +746,7 @@ mod tests {
     fn repeated_pubrec_is_answered_but_not_delivered() {
         let mut session = session();
         let id = session.reserve().unwrap();
-        session.publish(&qos2(id), || Ok(())).unwrap();
+        session.publish(&qos2(id), true, || Ok(())).unwrap();
 
         let response = Response::PubRel(id);
         assert_eq!(
@@ -677,7 +757,7 @@ mod tests {
             receive(&mut session, PUBREC, id),
             Handled::SKIP.respond(response)
         );
-        assert_eq!(receive(&mut session, PUBCOMP, id), Handled::DELIVER);
+        assert_eq!(receive(&mut session, PUBCOMP, id), Handled::FREED);
         assert_eq!(receive(&mut session, PUBREC, id), Handled::SKIP);
     }
 
@@ -687,9 +767,13 @@ mod tests {
         let acked = session.reserve().unwrap();
         let unacked = session.reserve().unwrap();
 
-        session.publish(&qos1(acked, false), || Ok(())).unwrap();
-        session.publish(&qos1(unacked, false), || Ok(())).unwrap();
-        assert_eq!(receive(&mut session, PUBACK, acked), Handled::DELIVER);
+        session
+            .publish(&qos1(acked, false), true, || Ok(()))
+            .unwrap();
+        session
+            .publish(&qos1(unacked, false), true, || Ok(()))
+            .unwrap();
+        assert_eq!(receive(&mut session, PUBACK, acked), Handled::FREED);
 
         assert_eq!(session.into_store().unacked().unwrap(), [unacked]);
     }
@@ -733,9 +817,11 @@ mod tests {
 
         let ids: [_; 4] = std::array::from_fn(|_| session.reserve().unwrap());
         // Not in the order of the identifiers
-        session.publish(&qos1(ids[2], false), || Ok(())).unwrap();
-        session.publish(&qos2(ids[1]), || Ok(())).unwrap();
-        session.publish(&qos2(ids[0]), || Ok(())).unwrap();
+        session
+            .publish(&qos1(ids[2], false), true, || Ok(()))
+            .unwrap();
+        session.publish(&qos2(ids[1]), true, || Ok(())).unwrap();
+        session.publish(&qos2(ids[0]), true, || Ok(())).unwrap();
         let subscribe = session.subscribe(|_| Ok(())).unwrap();
         let _ = receive(&mut session, PUBREC, ids[0]);
 
@@ -768,7 +854,9 @@ mod tests {
 
             let reserved = session.reserve().unwrap();
             let sent = session.reserve().unwrap();
-            session.publish(&qos1(sent, false), || Ok(())).unwrap();
+            session
+                .publish(&qos1(sent, false), true, || Ok(()))
+                .unwrap();
             session.store.insert_received(pkid(9)).unwrap();
 
             let mut session = Session::new(session.into_store());
@@ -827,5 +915,111 @@ mod tests {
                 .unwrap();
             assert_eq!(session.handle(&publish).unwrap().deliver, !duplicate);
         }
+    }
+
+    #[test]
+    fn needs_slot() {
+        let mut session = session();
+        let qos0 = PublishBuilder::new("a/b", b"payload");
+        assert!(!session.needs_slot(&qos0).unwrap());
+        assert!(!session.publish(&qos0, false, || Ok(())).unwrap());
+
+        assert!(session.needs_slot(&qos1(pkid(1), false)).is_err());
+
+        let [one, two] = std::array::from_fn(|_| session.reserve().unwrap());
+        // Never sent, even if it has the DUP flag
+        assert!(session.needs_slot(&qos1(one, true)).unwrap());
+        assert!(session.needs_slot(&qos1(one, false)).unwrap());
+        assert!(session.needs_slot(&qos2(two)).unwrap());
+
+        let write = || panic!("must not be written");
+        assert!(session.publish(&qos1(one, false), false, write).is_err());
+        // An invalid packet doesn't take the slot
+        let invalid = || Err(Error::new(ErrorKind::Invalid, "test"));
+        assert!(session.publish(&qos1(one, false), true, invalid).is_err());
+        assert!(session.needs_slot(&qos1(one, false)).unwrap());
+
+        assert!(session.publish(&qos1(one, false), true, || Ok(())).unwrap());
+        assert!(session.publish(&qos2(two), true, || Ok(())).unwrap());
+
+        // In flight, the slot is not used
+        assert!(session.needs_slot(&qos1(one, false)).is_err());
+        assert!(!session.needs_slot(&qos1(one, true)).unwrap());
+        assert!(!session.publish(&qos1(one, true), true, || Ok(())).unwrap());
+
+        // Acknowledged
+        let _ = receive(&mut session, PUBACK, one);
+        assert!(session.needs_slot(&qos1(one, true)).is_err());
+    }
+
+    #[test]
+    fn freed_by_the_last_acknowledgement() {
+        let mut session = session();
+        let [one, two, reserved] = std::array::from_fn(|_| session.reserve().unwrap());
+        session.publish(&qos1(one, false), true, || Ok(())).unwrap();
+        session.publish(&qos2(two), true, || Ok(())).unwrap();
+        let unsubscribe = session.unsubscribe(|_| Ok(())).unwrap();
+
+        for (header, pkid, freed) in [
+            // Ignored
+            (PUBACK, reserved, false),
+            (PUBACK, two, false),
+            (PUBCOMP, two, false),
+            (UNSUBACK, unsubscribe, false),
+            (PUBACK, one, true),
+            (PUBACK, one, false),
+            (PUBREC, two, false),
+            (PUBREC, two, false),
+            (PUBCOMP, two, true),
+            (PUBCOMP, two, false),
+        ] {
+            let handled = receive(&mut session, header, pkid);
+            assert_eq!(handled.freed, freed, "{header:02x} {pkid}");
+        }
+    }
+
+    #[test]
+    fn connected_returns_the_packets_in_flight() {
+        let connect = persistent("id");
+        let mut session = session();
+        assert_eq!(session.connected(&connect, &connack(false)).unwrap(), 0);
+
+        let ids: [_; 4] = std::array::from_fn(|_| session.reserve().unwrap());
+        session
+            .publish(&qos1(ids[0], false), true, || Ok(()))
+            .unwrap();
+        session.publish(&qos2(ids[1]), true, || Ok(())).unwrap();
+        session.publish(&qos2(ids[2]), true, || Ok(())).unwrap();
+        session.subscribe(|_| Ok(())).unwrap();
+        let _ = receive(&mut session, PUBREC, ids[1]);
+
+        let mut session = Session::new(session.into_store());
+        assert_eq!(session.connected(&connect, &connack(true)).unwrap(), 3);
+
+        let clean = connect.clean_session();
+        let mut session = Session::new(session.into_store());
+        assert_eq!(session.connected(&clean, &connack(false)).unwrap(), 0);
+    }
+
+    #[test]
+    fn skipped_publish_is_acknowledged() {
+        let mut session = session();
+        let mut skip = |ack| session.skip(&SkippedPublish { size: 100, ack }).unwrap();
+
+        let id = pkid(9);
+        assert_eq!(skip(None), None);
+        assert_eq!(
+            skip(Some(PublishAck::PubAck(id))),
+            Some(Response::PubAck(id))
+        );
+        assert_eq!(
+            skip(Some(PublishAck::PubRec(id))),
+            Some(Response::PubRec(id))
+        );
+
+        // Not delivered if it's sent again, even if it's now small enough
+        let frame = [0x3C, 5, 0, 1, b'a', 0, 9];
+        let handled = session.handle(&Packet::consume(&frame).unwrap()).unwrap();
+        assert_eq!(handled, Handled::SKIP.respond(Response::PubRec(id)));
     }
 }

@@ -9,7 +9,7 @@ use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_sync::mcutt_store::{Entry, EntryState, MemoryStore, Store, StoredPublish, StoredQos};
-use mcutt_sync::{Connection, Receiver, Sender};
+use mcutt_sync::{Connection, Options, Receiver, Sender};
 use pretty_assertions::assert_eq;
 
 use self::common::*;
@@ -390,7 +390,7 @@ fn many_threads_do_not_interleave() {
     const THREADS: u8 = 4;
 
     timed(|| {
-        let (_broker, client, peer) = default_client();
+        let (_broker, client, peer) = client_with(Options::new().max_send_size(BIG));
 
         let reader = read_later(peer, |peer| {
             for _ in 0..usize::from(THREADS) * BIG_COUNT {
@@ -427,7 +427,13 @@ fn many_threads_do_not_interleave() {
 fn send_times_out_if_the_peer_does_not_read() {
     timed(|| {
         let broker = MockBroker::new();
-        let mut client = Connection::create(broker.addr(), Duration::from_millis(200)).unwrap();
+        let mut client = Connection::create_with_options(
+            broker.addr(),
+            Duration::from_millis(200),
+            MemoryStore::new(),
+            Options::new().max_send_size(2 * BIG * BIG_COUNT),
+        )
+        .unwrap();
         let mut peer = broker.accept();
         peer.send(&connack(false, 0));
         client

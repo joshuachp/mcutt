@@ -54,9 +54,10 @@ impl TestClient {
     ) -> eyre::Result<Self> {
         let addr = broker_addr();
 
-        let mut connection = Connection::create_with_store(addr.as_str(), CONNECT_TIMEOUT, store)
-            .await
-            .wrap_err_with(|| format!("couldn't open a connection to the broker {addr}"))?;
+        let mut connection =
+            Connection::create_with_options(addr.as_str(), CONNECT_TIMEOUT, store, options.limits)
+                .await
+                .wrap_err_with(|| format!("couldn't open a connection to the broker {addr}"))?;
 
         let connack = connection
             .connect(options.packet()?)

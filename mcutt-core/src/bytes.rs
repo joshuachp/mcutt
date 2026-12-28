@@ -11,6 +11,10 @@ pub enum ErrorKind {
     Overflow,
     /// Invalid value.
     Invalid,
+    /// Too many packets are waiting for an acknowledgement.
+    MaxInflight,
+    /// The packet is bigger than the maximum size.
+    PacketTooBig,
     #[cfg(feature = "std")]
     /// Std io error
     StdIo(std::io::ErrorKind),
@@ -23,6 +27,8 @@ impl core::fmt::Display for ErrorKind {
             ErrorKind::NotEnoughSpace => write!(f, "not enough space"),
             ErrorKind::Invalid => write!(f, "value is invalid"),
             ErrorKind::Overflow => write!(f, "overflowed"),
+            ErrorKind::MaxInflight => write!(f, "too many packets in flight"),
+            ErrorKind::PacketTooBig => write!(f, "packet is too big"),
             #[cfg(feature = "std")]
             ErrorKind::StdIo(kind) => write!(f, "{kind}"),
         }

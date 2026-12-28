@@ -12,7 +12,7 @@ use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::PublishAck;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::mcutt_store::MemoryStore;
-use mcutt_tokio::{Connection, Receiver, Sender};
+use mcutt_tokio::{Connection, Options, Receiver, Sender};
 
 pub use mcutt_test::*;
 
@@ -100,8 +100,18 @@ pub async fn connect_with_store(
     connect: ConnectBuilder<'_>,
     session_present: bool,
 ) -> (MockBroker, Client, MockPeer) {
+    connect_with_options(store, connect, session_present, Options::new()).await
+}
+
+/// Connects a new client with the store of a previous one and the limits.
+pub async fn connect_with_options(
+    store: MemoryStore,
+    connect: ConnectBuilder<'_>,
+    session_present: bool,
+    options: Options,
+) -> (MockBroker, Client, MockPeer) {
     let broker = MockBroker::new();
-    let mut client = Connection::create_with_store(broker.addr(), CONN_TIMEOUT, store)
+    let mut client = Connection::create_with_options(broker.addr(), CONN_TIMEOUT, store, options)
         .await
         .expect("client connection");
     let mut peer = broker.accept();
@@ -111,6 +121,15 @@ pub async fn connect_with_store(
     peer.expect_packet("CONNECT");
 
     (broker, client, peer)
+}
+
+/// Connects a client with the limits, a new store and a clean session.
+pub async fn client_with(options: Options) -> (MockBroker, Client, MockPeer) {
+    let connect = ConnectBuilder::create(CLIENT_ID)
+        .expect("valid client id")
+        .clean_session();
+
+    connect_with_options(MemoryStore::new(), connect, false, options).await
 }
 
 /// The broker sends the bytes: the client MUST reject them and close the Network Connection.

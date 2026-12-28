@@ -9,12 +9,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mcutt_core::bytes::{Encode, Error, ErrorKind};
 use mcutt_packets::v3::ping::PingReq;
+use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::publish::{Publish, Response};
-use mcutt_session::{Resend, Session, State, closed_error};
+use mcutt_session::{Options, Resend, Session, State, closed_error};
 use mcutt_store::Store;
 use socket2::SockRef;
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tracing::{debug, info, trace, warn};
 
 /// Capacity of the queue that is kept after all the bytes are written.
@@ -157,10 +158,20 @@ pub(crate) struct Shared<T> {
     /// The responses sent by the reader don't wait for it.
     sending: tokio::sync::Mutex<()>,
     output: Mutex<Output<T>>,
+    pub(crate) options: Options,
+    /// Slots for the PUBLISH in flight, they are added by the reader.
+    pub(crate) inflight: Semaphore,
+    /// Closed when the reader is dropped, no slot can be freed after it.
+    reader: watch::Receiver<()>,
 }
 
 impl<T> Shared<T> {
-    pub(crate) fn new(stream: TcpStream, store: T) -> Self
+    pub(crate) fn new(
+        stream: TcpStream,
+        store: T,
+        options: Options,
+        reader: watch::Receiver<()>,
+    ) -> Self
     where
         T: Store,
     {
@@ -173,6 +184,9 @@ impl<T> Shared<T> {
                 session: Session::new(store),
                 sent: false,
             }),
+            options,
+            inflight: Semaphore::new(options.get_max_inflight().get().into()),
+            reader,
         }
     }
 
@@ -369,6 +383,85 @@ where
         self.drain().await?;
 
         Ok(out)
+    }
+
+    /// Sends a PUBLISH, without waiting if there are too many in flight.
+    pub(crate) async fn publish(&self, publish: &PublishBuilder<'_>) -> Result<(), Error> {
+        let permit = if self.needs_slot(publish)? {
+            let permit = self
+                .inflight
+                .try_acquire()
+                .map_err(|_| Error::new(ErrorKind::MaxInflight, "wait for an acknowledgement"))?;
+
+            Some(permit)
+        } else {
+            None
+        };
+
+        self.publish_with(publish, permit).await
+    }
+
+    /// Sends a PUBLISH, waiting if there are too many in flight.
+    ///
+    /// If it's dropped while waiting nothing is sent.
+    pub(crate) async fn publish_wait(&self, publish: &PublishBuilder<'_>) -> Result<(), Error> {
+        let permit = if self.needs_slot(publish)? {
+            Some(self.acquire().await?)
+        } else {
+            None
+        };
+
+        self.publish_with(publish, permit).await
+    }
+
+    /// Checks that the PUBLISH can be sent, returning whether it needs a slot.
+    fn needs_slot(&self, publish: &PublishBuilder<'_>) -> Result<bool, Error> {
+        self.state().ensure_connected()?;
+        // Before waiting, since it could never be sent
+        self.options.check_send_size::<Publish, _>(publish)?;
+
+        self.output()?.session.needs_slot(publish)
+    }
+
+    /// Waits for a slot. No lock is held, so the acknowledgements can still be sent and handled.
+    async fn acquire(&self) -> Result<SemaphorePermit<'_>, Error> {
+        let mut reader = self.reader.clone();
+
+        tokio::select! {
+            biased;
+
+            // First, so a free slot can be used after the reader is dropped
+            res = self.inflight.acquire() => res.map_err(|_| closed_error()),
+            () = self.closed() => Err(closed_error()),
+            // It's never changed
+            _ = reader.changed() => {
+                Err(Error::new(ErrorKind::Invalid, "the reader was dropped"))
+            }
+        }
+    }
+
+    async fn publish_with(
+        &self,
+        publish: &PublishBuilder<'_>,
+        permit: Option<SemaphorePermit<'_>>,
+    ) -> Result<(), Error> {
+        self.send(move |Output { queue, session, .. }| {
+            let taken = session.publish(publish, permit.is_some(), || {
+                queue.push::<Publish, _>(publish)
+            })?;
+
+            // It will be sent even if the future is dropped after this
+            if let Some(permit) = permit.filter(|_| taken) {
+                permit.forget();
+            }
+
+            Ok(())
+        })
+        .await?;
+
+        debug!(qos = %publish.publish_qos(), "PUBLISH packet sent");
+
+        Ok(())
     }
 }
 

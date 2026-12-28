@@ -3,15 +3,149 @@
 use alloc::boxed::Box;
 use alloc::vec;
 
-use mcutt_core::bytes::{Error, ErrorKind};
-use mcutt_packets::v3::common::fixed::FixedHeaderSlice;
+use core::num::NonZero;
+
+use mcutt_core::bytes::{Decode, Error, ErrorKind};
+use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::common::fixed::remaining_length::RemainingLengthSlice;
+use mcutt_packets::v3::common::fixed::{ControlPacketType, FixedHeaderSlice, TypeFlags};
+use mcutt_packets::v3::publish::PublishAck;
+
+/// Packet returned by [`FrameBuffer::frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame<'a> {
+    /// Bytes of the packet.
+    Packet(&'a [u8]),
+    /// The packet was bigger than the buffer.
+    Skipped(SkippedPublish),
+}
+
+/// PUBLISH that was discarded, since it's bigger than the buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkippedPublish {
+    /// Size of the whole packet.
+    pub size: usize,
+    /// Acknowledgement to send, if it's not QoS 0.
+    pub ack: Option<PublishAck>,
+}
+
+/// PUBLISH being discarded.
+///
+/// Only the bytes needed to acknowledge it are kept. They can arrive in different reads.
+#[derive(Debug)]
+struct Discard {
+    /// Size of the whole packet.
+    size: usize,
+    qos: Qos,
+    /// Length of the packet without the fixed header.
+    len: usize,
+    /// Bytes already discarded, without the fixed header.
+    seen: usize,
+    topic_len: [u8; 2],
+    pkid: [u8; 2],
+}
+
+impl Discard {
+    /// Parses the fixed header of a packet, returning also its length.
+    fn new(buf: &[u8], size: usize) -> Result<(Self, usize), Error> {
+        let (fixed, _) = FixedHeaderSlice::parse(buf)?;
+
+        // The other packets can't be ignored
+        if fixed.packet_type() != ControlPacketType::Publish {
+            return Err(Error::new(ErrorKind::PacketTooBig, "can't be received"));
+        }
+
+        let qos = fixed.flags().publish_qos();
+
+        // The DUP flag MUST be 0 for QoS 0 messages [MQTT-3.3.1-2]
+        if qos == Qos::AtMostOnce && fixed.flags().contains(TypeFlags::PUBLISH_DUP) {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "PUBLISH QoS 0 with DUP flag",
+            ));
+        }
+
+        let len = fixed.remaining_length().read_len();
+
+        let this = Self {
+            size,
+            qos,
+            len,
+            seen: 0,
+            topic_len: [0; 2],
+            pkid: [0; 2],
+        };
+
+        Ok((this, size - len))
+    }
+
+    fn is_complete(&self) -> bool {
+        self.seen == self.len
+    }
+
+    /// Copies the bytes at the offset of the packet, returning `true` when `out` is filled.
+    fn copy(out: &mut [u8; 2], offset: usize, seen: usize, bytes: &[u8]) -> bool {
+        for (i, out) in out.iter_mut().enumerate() {
+            if let Some(byte) = (offset + i).checked_sub(seen).and_then(|i| bytes.get(i)) {
+                *out = *byte;
+            }
+        }
+
+        seen + bytes.len() >= offset + 2
+    }
+
+    /// Discards the bytes of this packet, returning how many.
+    fn feed(&mut self, bytes: &[u8]) -> Result<usize, Error> {
+        let bytes = &bytes[..bytes.len().min(self.len - self.seen)];
+        let seen = self.seen;
+        self.seen += bytes.len();
+
+        if Self::copy(&mut self.topic_len, 0, seen, bytes) {
+            let topic_len = usize::from(u16::from_be_bytes(self.topic_len));
+            let pkid = 2 + topic_len;
+            let has_pkid = self.qos != Qos::AtMostOnce;
+
+            if topic_len == 0 || pkid + if has_pkid { 2 } else { 0 } > self.len {
+                return Err(Error::new(ErrorKind::Invalid, "PUBLISH topic length"));
+            }
+
+            if has_pkid && Self::copy(&mut self.pkid, pkid, seen, bytes) {
+                self.pkid()?;
+            }
+        } else if self.is_complete() {
+            return Err(Error::new(ErrorKind::Invalid, "PUBLISH without a topic"));
+        }
+
+        Ok(bytes.len())
+    }
+
+    fn pkid(&self) -> Result<NonZero<u16>, Error> {
+        NonZero::new(u16::from_be_bytes(self.pkid))
+            .ok_or(Error::new(ErrorKind::Invalid, "packet identifier is zero"))
+    }
+
+    /// Returns the packet, it must be complete.
+    fn skipped(&self) -> SkippedPublish {
+        let ack = self.pkid().ok().and_then(|pkid| match self.qos {
+            Qos::AtMostOnce => None,
+            Qos::AtLeastOnce => Some(PublishAck::PubAck(pkid)),
+            Qos::ExactlyOnce => Some(PublishAck::PubRec(pkid)),
+        });
+
+        SkippedPublish {
+            size: self.size,
+            ack,
+        }
+    }
+}
 
 /// Buffer for the packet being received.
 ///
 /// Read into the slice returned by [`FrameBuffer::unfilled`] and call [`FrameBuffer::advance`],
 /// until it returns [`None`]. The packet is then in [`FrameBuffer::frame`], until it's released
 /// with [`FrameBuffer::consume`].
+///
+/// A PUBLISH bigger than the buffer is discarded while it's received, using the same space.
 #[derive(Debug)]
 pub struct FrameBuffer {
     buf: Box<[u8]>,
@@ -21,14 +155,13 @@ pub struct FrameBuffer {
     frame: Option<usize>,
     /// End of the bytes read.
     filled: usize,
+    /// The current packet is bigger than the buffer.
+    discard: Option<Discard>,
 }
 
 impl FrameBuffer {
     /// Bytes to read for the longest fixed header.
     const MIN: usize = 1 + RemainingLengthSlice::MAX_BYTES;
-
-    /// Capacity of the [`Default`] buffer.
-    pub const DEFAULT_CAPACITY: usize = 8 * 1024;
 
     /// Creates a buffer, the capacity is the size of the biggest packet that can be received.
     ///
@@ -45,6 +178,7 @@ impl FrameBuffer {
             pos: 0,
             frame: None,
             filled: 0,
+            discard: None,
         })
     }
 
@@ -55,16 +189,35 @@ impl FrameBuffer {
     ///
     /// # Errors
     ///
-    /// If the fixed header is malformed or the packet is bigger than the buffer.
+    /// If the fixed header is malformed, or the packet is bigger than the buffer and it's not a valid
+    /// PUBLISH.
     pub fn unfilled(&mut self) -> Result<Option<&mut [u8]>, Error> {
-        if self.frame.is_none() {
-            self.frame = FixedHeaderSlice::next_frame(self.frame())?;
+        if self.frame.is_none() && self.discard.is_none() {
+            self.frame = FixedHeaderSlice::next_frame(self.bytes())?;
+
+            if let Some(size) = self.frame.take_if(|size| *size > self.buf.len()) {
+                let (discard, header) = Discard::new(self.bytes(), size)?;
+
+                self.discard = Some(discard);
+                self.pos += header;
+            }
+        }
+
+        if let Some(discard) = &mut self.discard {
+            self.pos += discard.feed(&self.buf[self.pos..self.filled])?;
+
+            if discard.is_complete() {
+                return Ok(None);
+            }
+
+            // All the bytes read were discarded
+            self.pos = 0;
+            self.filled = 0;
+
+            return Ok(Some(&mut self.buf));
         }
 
         let needed = match self.frame {
-            Some(frame) if frame > self.buf.len() => {
-                return Err(Error::new(ErrorKind::OutOfRange, "payload is too big"));
-            }
             Some(frame) => frame,
             None => Self::MIN,
         };
@@ -91,12 +244,32 @@ impl FrameBuffer {
         self.filled = self.filled.saturating_add(read).min(self.buf.len());
     }
 
+    /// Returns the current packet, after [`FrameBuffer::unfilled`] returned [`None`].
+    #[must_use]
+    pub fn frame(&self) -> Frame<'_> {
+        match &self.discard {
+            Some(discard) => Frame::Skipped(discard.skipped()),
+            None => Frame::Packet(self.bytes()),
+        }
+    }
+
+    /// Returns the bytes of the current packet.
+    ///
+    /// # Errors
+    ///
+    /// If it was bigger than the buffer.
+    pub fn packet(&self) -> Result<&[u8], Error> {
+        match self.frame() {
+            Frame::Packet(bytes) => Ok(bytes),
+            Frame::Skipped(_) => Err(Error::new(ErrorKind::PacketTooBig, "can't be received")),
+        }
+    }
+
     /// Returns the bytes read of the current packet.
     ///
     /// The bytes after it are the start of the next one. Before the length of the packet is known,
     /// it returns all the bytes read.
-    #[must_use]
-    pub fn frame(&self) -> &[u8] {
+    fn bytes(&self) -> &[u8] {
         let end = self
             .frame
             .map_or(self.filled, |frame| self.filled.min(self.pos + frame));
@@ -108,6 +281,9 @@ impl FrameBuffer {
     ///
     /// It does nothing if the packet is not complete.
     pub fn consume(&mut self) {
+        // Its bytes were already released
+        self.discard.take_if(|discard| discard.is_complete());
+
         if let Some(frame) = self.frame
             && self.filled >= self.pos + frame
         {
@@ -121,13 +297,6 @@ impl FrameBuffer {
         self.buf.copy_within(self.pos..self.filled, 0);
         self.filled -= self.pos;
         self.pos = 0;
-    }
-}
-
-impl Default for FrameBuffer {
-    fn default() -> Self {
-        Self::with_capacity(Self::DEFAULT_CAPACITY)
-            .expect("the default capacity is greater than the fixed header")
     }
 }
 
@@ -158,7 +327,7 @@ mod tests {
                 buffer.advance(read);
             }
 
-            frames.push(buffer.frame().to_vec());
+            frames.push(buffer.packet().unwrap().to_vec());
             buffer.consume();
         }
     }
@@ -193,9 +362,12 @@ mod tests {
         assert_eq!(read_all(&mut buffer, &packet, 4), [packet]);
 
         let mut buffer = FrameBuffer::with_capacity(9).unwrap();
-        buffer.unfilled().unwrap().unwrap()[..2].copy_from_slice(&[0x30, 8]);
+        buffer.unfilled().unwrap().unwrap()[..2].copy_from_slice(&[0x90, 8]);
         buffer.advance(2);
-        assert_eq!(buffer.unfilled().unwrap_err().kind(), ErrorKind::OutOfRange);
+        assert_eq!(
+            buffer.unfilled().unwrap_err().kind(),
+            ErrorKind::PacketTooBig
+        );
     }
 
     #[test]
@@ -210,10 +382,10 @@ mod tests {
         }
 
         assert!(buffer.unfilled().unwrap().is_none());
-        assert_eq!(buffer.frame(), packet);
+        assert_eq!(buffer.packet().unwrap(), packet);
 
         buffer.consume();
-        assert!(buffer.frame().is_empty());
+        assert!(buffer.packet().unwrap().is_empty());
     }
 
     #[test]
@@ -228,7 +400,7 @@ mod tests {
 
         for _ in 0..3 {
             assert!(buffer.unfilled().unwrap().is_none());
-            assert_eq!(buffer.frame(), ack);
+            assert_eq!(buffer.packet().unwrap(), ack);
             buffer.consume();
         }
 
@@ -239,7 +411,10 @@ mod tests {
         buffer.advance(2);
 
         assert!(buffer.unfilled().unwrap().is_none());
-        assert_eq!(buffer.frame(), [0x40, 0x04, 0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(
+            buffer.packet().unwrap(),
+            [0x40, 0x04, 0x01, 0x02, 0x03, 0x04]
+        );
     }
 
     #[test]
@@ -256,5 +431,111 @@ mod tests {
     fn capacity_for_the_fixed_header() {
         assert!(FrameBuffer::with_capacity(4).is_none());
         assert!(FrameBuffer::with_capacity(5).is_some());
+    }
+
+    /// Creates a PUBLISH with a payload of the length.
+    fn publish(header: u8, topic: &str, pkid: Option<u16>, payload: usize) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(u16::try_from(topic.len()).unwrap().to_be_bytes());
+        body.extend(topic.as_bytes());
+        body.extend(pkid.iter().flat_map(|pkid| pkid.to_be_bytes()));
+        body.resize(body.len() + payload, 0x42);
+
+        let len = body.len();
+        let mut packet = vec![
+            header,
+            0x80 | u8::try_from(len % 128).unwrap(),
+            0x80 | u8::try_from(len / 128 % 128).unwrap(),
+            u8::try_from(len / 128 / 128).unwrap(),
+        ];
+        packet.extend(body);
+
+        packet
+    }
+
+    #[test]
+    fn skips_a_big_publish() {
+        let id = NonZero::new(0x0102).unwrap();
+        let long = "a".repeat(300);
+        let next = [0x40, 0x02, 0x00, 0x01];
+
+        for topic in ["a", "topic/name", &long] {
+            for (header, pkid, ack) in [
+                (0x30, None, None),
+                (0x32, Some(id), Some(PublishAck::PubAck(id))),
+                (0x3C, Some(id), Some(PublishAck::PubRec(id))),
+            ] {
+                let packet = publish(header, topic, pkid.map(NonZero::get), 1000);
+                let skipped = SkippedPublish {
+                    size: packet.len(),
+                    ack,
+                };
+                let input = [&next[..], &packet, &packet, &next].concat();
+
+                for (chunk, capacity) in [1, 2, 3, 7, 1024]
+                    .into_iter()
+                    .flat_map(|chunk| [5, 16, 257].map(|capacity| (chunk, capacity)))
+                {
+                    let mut buffer = FrameBuffer::with_capacity(capacity).unwrap();
+                    let mut input = &input[..];
+
+                    for exp in [
+                        Frame::Packet(&next),
+                        Frame::Skipped(skipped),
+                        Frame::Skipped(skipped),
+                        Frame::Packet(&next),
+                    ] {
+                        while let Some(space) = buffer.unfilled().unwrap() {
+                            let read = space.len().min(chunk).min(input.len());
+                            assert_ne!(read, 0);
+                            space[..read].copy_from_slice(&input[..read]);
+                            input = &input[read..];
+                            buffer.advance(read);
+                        }
+
+                        assert_eq!(buffer.frame(), exp);
+                        // It's still complete
+                        assert!(buffer.unfilled().unwrap().is_none());
+                        buffer.consume();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_big_publish() {
+        let mut topic_too_long = publish(0x30, "a", None, 100);
+        topic_too_long[4..6].copy_from_slice(&[0x00, 0xFF]);
+        // The topic fits, but not the packet identifier
+        let mut no_pkid = publish(0x32, "a", None, 100);
+        no_pkid[4..6].copy_from_slice(&[0, 100]);
+
+        for packet in [
+            publish(0x36, "a", Some(1), 100),
+            publish(0x38, "a", None, 100),
+            publish(0x32, "a", Some(0), 100),
+            publish(0x30, "", None, 100),
+            topic_too_long,
+            no_pkid,
+        ] {
+            let mut buffer = FrameBuffer::with_capacity(5).unwrap();
+            let mut input = &packet[..];
+
+            let err = loop {
+                match buffer.unfilled() {
+                    Ok(space) => {
+                        let space = space.expect("must not be complete");
+                        let read = space.len().min(input.len());
+                        assert_ne!(read, 0, "accepted {packet:02x?}");
+                        space[..read].copy_from_slice(&input[..read]);
+                        input = &input[read..];
+                        buffer.advance(read);
+                    }
+                    Err(err) => break err,
+                }
+            };
+            assert_eq!(err.kind(), ErrorKind::Invalid);
+        }
     }
 }

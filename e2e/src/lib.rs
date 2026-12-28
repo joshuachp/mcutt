@@ -20,6 +20,7 @@ use mcutt_packets::v3::publish::builder::PublishQos;
 use mcutt_packets::v3::subscribe::ack::SubAckCode;
 use mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt_tokio::Options;
 
 pub mod sync;
 pub mod tokio;
@@ -107,6 +108,7 @@ struct Will {
 /// Options to connect a test client.
 #[derive(Debug, Clone)]
 pub struct TestClientBuilder {
+    limits: Options,
     client_id: String,
     clean_session: bool,
     keep_alive: u16,
@@ -118,6 +120,7 @@ impl TestClientBuilder {
     #[must_use]
     pub fn new(name: &str) -> Self {
         Self {
+            limits: Options::new(),
             client_id: unique(name),
             clean_session: true,
             keep_alive: DEFAULT_KEEP_ALIVE,
@@ -154,6 +157,13 @@ impl TestClientBuilder {
             payload: payload.to_vec(),
             qos,
         });
+        self
+    }
+
+    /// Sets the limits for the packets.
+    #[must_use]
+    pub fn limits(mut self, limits: Options) -> Self {
+        self.limits = limits;
         self
     }
 

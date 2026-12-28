@@ -135,13 +135,15 @@ impl Encode<PublishAck> for PublishAck {
     }
 }
 
-/// Packet the Client sends automatically in the QoS 2 flow.
+/// Packet the Client sends automatically, to respond to a received one.
 ///
 /// The other acknowledgements are sent by the application, see [`PublishAck`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Response {
-    /// PUBREC for a duplicate PUBLISH.
+    /// PUBACK for a PUBLISH that is not delivered to the application.
+    PubAck(NonZero<u16>),
+    /// PUBREC for a PUBLISH that is not delivered to the application, like a duplicate.
     PubRec(NonZero<u16>),
     /// PUBREL for a received PUBREC.
     PubRel(NonZero<u16>),
@@ -154,7 +156,10 @@ impl Response {
     #[must_use]
     pub fn pkid(&self) -> NonZero<u16> {
         match self {
-            Response::PubRec(pkid) | Response::PubRel(pkid) | Response::PubComp(pkid) => *pkid,
+            Response::PubAck(pkid)
+            | Response::PubRec(pkid)
+            | Response::PubRel(pkid)
+            | Response::PubComp(pkid) => *pkid,
         }
     }
 }
@@ -178,6 +183,7 @@ impl Encode<Response> for Response {
         W: std::io::Write,
     {
         match value {
+            Response::PubAck(pkid) => ack::PubAck::write_sync(writer, pkid),
             Response::PubRec(pkid) => rec::PubRec::write_sync(writer, pkid),
             Response::PubRel(pkid) => rel::PubRel::write_sync(writer, pkid),
             Response::PubComp(pkid) => comp::PubComp::write_sync(writer, pkid),

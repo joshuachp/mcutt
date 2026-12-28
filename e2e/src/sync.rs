@@ -71,7 +71,7 @@ impl TestClient {
         let addr = broker_addr();
 
         let mut connection =
-            Connection::create_with_store(addr.as_str(), CONNECT_TIMEOUT, store)
+            Connection::create_with_options(addr.as_str(), CONNECT_TIMEOUT, store, options.limits)
                 .wrap_err_with(|| format!("couldn't open a connection to the broker {addr}"))?;
 
         let connack = connection.connect(options.packet()?)?.error_for_code()?;

@@ -10,7 +10,7 @@ use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_tokio::mcutt_store::Store;
-use mcutt_tokio::{Receiver, Sender, WriterHalf};
+use mcutt_tokio::{Options, Receiver, Sender, WriterHalf};
 use pretty_assertions::assert_eq;
 use tokio::time::timeout;
 
@@ -20,6 +20,19 @@ use self::common::*;
 const BIG: usize = 64 * 1024 * 1024;
 /// Timeout to read a packet of [`BIG`] bytes.
 const BIG_WAIT: Duration = Duration::from_secs(8);
+
+/// Read buffer of the clients.
+const BUFFER: usize = 8 * 1024;
+
+/// Connects a client that can send a packet of [`BIG`] bytes, and any number of them.
+async fn big_client() -> (MockBroker, Client, MockPeer) {
+    let options = Options::new()
+        .max_send_size(2 * BIG)
+        .max_receive_size(BUFFER)
+        .max_inflight(std::num::NonZero::<u16>::MAX);
+
+    client_with(options).await
+}
 
 /// Publishes a packet that can't be written, and drops the future.
 async fn cancel_big_publish(writer: &WriterHalf) {
@@ -45,7 +58,7 @@ fn assert_big(packet: Option<RawPacket>) {
 #[test]
 fn cancelled_recv_loses_nothing() {
     timed(|| async {
-        let (_broker, mut client, peer) = default_client().await;
+        let (_broker, mut client, peer) = big_client().await;
 
         let mut bytes = Vec::new();
         for i in 0..20u8 {
@@ -103,7 +116,7 @@ fn cancelled_recv_loses_nothing() {
 #[test]
 fn cancelled_publish_is_completed_by_the_next_packet() {
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (_reader, writer) = client.split();
 
         cancel_big_publish(&writer).await;
@@ -127,7 +140,7 @@ fn cancelled_publish_is_completed_by_the_next_packet() {
 #[test]
 fn cancelled_publish_is_completed_by_recv() {
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (mut reader, writer) = client.split();
 
         cancel_big_publish(&writer).await;
@@ -144,7 +157,7 @@ fn cancelled_publish_is_completed_by_recv() {
 #[test]
 fn cancelled_publish_can_be_retried_with_the_same_pkid() {
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (_reader, writer) = client.split();
 
         // The next packet has to wait for it
@@ -173,7 +186,7 @@ fn cancelled_publish_can_be_retried_with_the_same_pkid() {
 #[test]
 fn store_is_returned_by_the_last_half() {
     timed(|| async {
-        let (_broker, client, _peer) = default_client().await;
+        let (_broker, client, _peer) = big_client().await;
 
         let pkid = send_publish(&client, b"payload", qos1).await;
         let (reader, writer) = client.split();
@@ -189,7 +202,7 @@ fn store_is_returned_by_the_last_half() {
 #[test]
 fn recv_is_not_blocked_by_a_publish() {
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (mut reader, writer) = client.split();
 
         let publish = tokio::spawn({
@@ -226,7 +239,7 @@ fn recv_is_not_blocked_by_a_publish() {
 #[test]
 fn recv_waits_when_too_many_responses_are_not_written() {
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (mut reader, writer) = client.split();
 
         // The PUBCOMP packets are stored after it
@@ -235,7 +248,7 @@ fn recv_waits_when_too_many_responses_are_not_written() {
         // 4 bytes for each packet and response
         const LIMIT: usize = 64 * 1024 / 4;
         /// Packets already in the read buffer when the limit is reached.
-        const BUFFERED: usize = 8 * 1024 / 4;
+        const BUFFERED: usize = BUFFER / 4;
         const TOTAL: usize = LIMIT + 2 * BUFFERED;
         peer.send(&pubrel(7).repeat(TOTAL));
 
@@ -269,7 +282,7 @@ fn many_writers_do_not_interleave() {
     const MESSAGES: usize = 100;
 
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (_reader, writer) = client.split();
 
         let tasks: Vec<_> = (0..TASKS)
@@ -317,7 +330,7 @@ fn many_writers_do_not_interleave() {
 #[test]
 fn disconnect_wakes_the_reader() {
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (mut reader, writer) = client.split();
 
         let recv = tokio::spawn(async move { reader.recv().await.is_err() });
@@ -335,7 +348,7 @@ fn disconnect_wakes_the_reader() {
 #[test]
 fn close_wakes_a_blocked_publish() {
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (mut reader, writer) = client.split();
 
         let publish = tokio::spawn(async move {
@@ -356,7 +369,7 @@ fn close_wakes_a_blocked_publish() {
 #[test]
 fn disconnect_dropped_before_sending_can_be_retried() {
     timed(|| async {
-        let (_broker, client, mut peer) = default_client().await;
+        let (_broker, client, mut peer) = big_client().await;
         let (_reader, writer) = client.split();
 
         // Can't be written, so the DISCONNECT waits for it
@@ -398,7 +411,7 @@ fn cancelled_connect_closes_the_connection() {
 fn futures_can_be_spawned() {
     timed(|| async {
         let task = tokio::spawn(async {
-            let (_broker, mut client, mut peer) = default_client().await;
+            let (_broker, mut client, mut peer) = big_client().await;
 
             client
                 .subscribe(&[SubscribeFilter {
