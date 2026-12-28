@@ -54,6 +54,19 @@ impl Error {
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
+
+    /// Returns `true` if it's an I/O error.
+    ///
+    /// A packet is validated before it's written, so with any other error nothing was written.
+    #[must_use]
+    pub fn is_io(&self) -> bool {
+        #[cfg(feature = "std")]
+        let is_io = matches!(self.kind, ErrorKind::StdIo(_));
+        #[cfg(not(feature = "std"))]
+        let is_io = false;
+
+        is_io
+    }
 }
 
 #[cfg(feature = "std")]

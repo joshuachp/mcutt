@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
 
 use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
 use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
+use mcutt_tokio::mcutt_packets::v3::packet::Packet;
+use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::{Connection, Receiver, Sender};
 use tracing::debug;
 use tracing::level_filters::LevelFilter;
@@ -35,18 +37,32 @@ async fn main() -> color_eyre::Result<()> {
     debug!(%connack);
 
     let instant = Instant::now();
+    // Messages waiting for the PUBACK
+    let mut unacked = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         tokio::select! {
             // It must be polled to send the PINGREQ packets
             packet = connection.recv() => {
-                debug!(packet = %packet?);
+                let packet = packet?;
+                debug!(%packet);
+
+                if let Packet::PubAck(puback) = packet {
+                    let seconds = unacked.remove(&puback.pkid().read());
+                    debug!(?seconds, "message sent");
+                }
             }
             _ = interval.tick() => {
-                let value = instant.elapsed().as_secs().to_be_bytes();
+                let seconds = instant.elapsed().as_secs();
+                let value = seconds.to_be_bytes();
 
-                let publish = PublishBuilder::new("interval/seconds", value.as_slice());
+                // The message is associated to the identifier before it's sent
+                let pkid = connection.reserve_pkid()?;
+                unacked.insert(pkid, seconds);
+
+                let publish = PublishBuilder::new("interval/seconds", value.as_slice())
+                    .qos(PublishQos::AtLeastOnce { pkid, dup: false });
 
                 connection.publish(publish).await?;
             }

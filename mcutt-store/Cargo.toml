@@ -1,0 +1,18 @@
+[package]
+name = "mcutt-store"
+version = "0.1.0-init1"
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Storage of the MQTT packets waiting for an acknowledgement, for the mcutt clients"
+
+[dependencies]
+mcutt-core = { workspace = true, features = ["alloc"] }
+mcutt-packets = { workspace = true, features = ["alloc", "mqtt_3_1_1"] }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }

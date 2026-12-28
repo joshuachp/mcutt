@@ -44,6 +44,13 @@ changelog_update = true
 changelog_path = "./mcutt-session/CHANGELOG.md"
 
 [[package]]
+name = "mcutt-store"
+git_tag_name = "mcutt-store-v{{ version }}"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "./mcutt-store/CHANGELOG.md"
+
+[[package]]
 name = "mcutt-sync"
 git_tag_name = "mcutt-sync-v{{ version }}"
 git_tag_enable = true

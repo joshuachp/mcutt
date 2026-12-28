@@ -8,7 +8,7 @@ use mcutt_tokio::mcutt_packets::v3::Qos;
 use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
 use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_tokio::{Receiver, Sender};
 use pretty_assertions::assert_eq;
@@ -97,10 +97,10 @@ fn mqtt_3_1_0_1_subscribe_before_connect_is_rejected() {
         let (client, mut peer) = broker.client().await;
 
         let res = client
-            .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+            .subscribe(&[SubscribeFilter {
                 topic: "a/b",
                 qos: RequestedQos::AtMostOnce,
-            }))
+            }])
             .await;
 
         peer.assert_rejected(res, "SUBSCRIBE before CONNECT must be rejected");
@@ -206,6 +206,18 @@ fn mqtt_3_1_2_14_will_set_twice_is_not_qos3() {
 #[test]
 fn mqtt_3_1_2_15_no_will_retain_zero() {
     let connect = capture_connect(clean);
+
+    assert_eq!(connect.flags & ConnectInfo::WILL_RETAIN, 0);
+}
+
+/// [MQTT-3.1.2-17] Setting the will again MUST NOT keep the Will Retain of the previous one.
+#[test]
+fn mqtt_3_1_2_17_will_set_twice_clears_retain() {
+    let connect = capture_connect(|| {
+        let mut b = with_will();
+        b.will("will/topic", b"will message", Qos::AtMostOnce, false);
+        b
+    });
 
     assert_eq!(connect.flags & ConnectInfo::WILL_RETAIN, 0);
 }

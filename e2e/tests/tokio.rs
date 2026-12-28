@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use e2e::tokio::{TestClient, timed};
 use e2e::{Event, Message, unique_topic};
-use eyre::bail;
+use eyre::{bail, eyre};
 use mcutt_tokio::Sender;
 use mcutt_tokio::mcutt_packets::v3::Qos;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
+use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::mcutt_packets::v3::subscribe::ack::SubAckCode;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use pretty_assertions::assert_eq;
@@ -485,6 +485,95 @@ async fn receives_a_packet_as_big_as_the_buffer() -> eyre::Result<()> {
         );
 
         client.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn unacked_packets_are_sent_again() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("resend");
+        let mut subscriber = TestClient::connect("resend-subscriber").await?;
+        subscriber
+            .subscribe(&[(&topic, RequestedQos::ExactlyOnce)])
+            .await?;
+
+        let options = TestClient::builder("resend");
+        let persistent = options.clone().persistent_session();
+        let mut client = TestClient::connect_with(&persistent).await?;
+
+        // The PUBREL is sent, but the PUBCOMP is not received
+        let released = client.connection().reserve_pkid()?;
+        let qos = PublishQos::ExactlyOnce {
+            pkid: released,
+            dup: false,
+        };
+        client
+            .connection()
+            .publish(PublishBuilder::new(&topic, b"released").qos(qos))
+            .await?;
+        assert_eq!(client.recv_event().await?, Event::PubRec(released));
+
+        let once = client.connection().reserve_pkid()?;
+        let qos = PublishQos::ExactlyOnce {
+            pkid: once,
+            dup: false,
+        };
+        client
+            .connection()
+            .publish(PublishBuilder::new(&topic, b"once").qos(qos))
+            .await?;
+
+        let least = client.connection().reserve_pkid()?;
+        let qos = PublishQos::AtLeastOnce {
+            pkid: least,
+            dup: false,
+        };
+        client
+            .connection()
+            .publish(PublishBuilder::new(&topic, b"least").qos(qos))
+            .await?;
+
+        let mut client = TestClient::connect_with_store(&persistent, client.into_store()).await?;
+        assert!(client.session_present());
+
+        let mut expected = vec![
+            Event::PubComp(released),
+            Event::PubRec(once),
+            Event::PubComp(once),
+            Event::PubAck(least),
+        ];
+        while !expected.is_empty() {
+            let event = client.recv_event().await?;
+            let position = expected.iter().position(|exp| *exp == event);
+            expected.remove(position.ok_or_else(|| eyre!("unexpected {event:?}"))?);
+        }
+
+        // The messages with QoS 2 are received only once
+        client.publish(&topic, b"end", Qos::ExactlyOnce).await?;
+        let mut messages = Vec::new();
+        loop {
+            let message = subscriber.recv_message().await?;
+            if message == Message::new(topic.as_str(), "end", Qos::ExactlyOnce) {
+                break;
+            }
+            messages.push(message);
+        }
+        let count = |payload: &str, qos| {
+            let message = Message::new(topic.as_str(), payload, qos);
+
+            messages.iter().filter(|msg| **msg == message).count()
+        };
+        assert_eq!(count("released", Qos::ExactlyOnce), 1);
+        assert_eq!(count("once", Qos::ExactlyOnce), 1);
+        assert!(count("least", Qos::AtLeastOnce) >= 1);
+
+        client.disconnect().await?;
+        subscriber.disconnect().await?;
+
+        // Removes the session from the broker
+        TestClient::connect_with(&options).await?.disconnect().await
     })
     .await
 }

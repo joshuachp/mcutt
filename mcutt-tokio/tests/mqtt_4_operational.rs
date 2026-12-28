@@ -7,9 +7,8 @@ use std::time::Duration;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::PublishAck;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_tokio::mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_tokio::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -41,11 +40,7 @@ fn mqtt_4_3_2_1_qos1_sender_flags() {
     timed(|| async {
         let (_broker, client, mut peer) = default_client().await;
 
-        let pkid = client
-            .publish(PublishBuilder::new("a/b", b"payload").qos(QOS1))
-            .await
-            .unwrap()
-            .expect("pkid");
+        let pkid = send_publish(&client, b"payload", qos1).await;
 
         let p = peer.expect_packet("PUBLISH").publish();
         assert_eq!((p.qos, p.dup, p.pkid), (1, false, Some(pkid.get())));
@@ -62,13 +57,7 @@ fn mqtt_4_3_2_1_qos1_pkid_in_use_until_puback() {
     timed(|| async {
         let (_broker, mut client, mut peer) = default_client().await;
 
-        let publish = async |payload: &'static [u8]| {
-            client
-                .publish(PublishBuilder::new("a/b", payload).qos(QOS1))
-                .await
-                .unwrap()
-                .expect("pkid")
-        };
+        let publish = async |payload: &'static [u8]| send_publish(&client, payload, qos1).await;
 
         let first = publish(b"1").await;
         peer.expect_packet("PUBLISH");
@@ -84,11 +73,9 @@ fn mqtt_4_3_2_1_qos1_pkid_in_use_until_puback() {
         peer.send(&puback(first.get()));
         assert!(matches!(client.recv().await.unwrap(), Packet::PubAck(_)));
 
-        let third = client
-            .publish(PublishBuilder::new("a/b", b"3").qos(QOS1))
-            .await
-            .unwrap()
-            .expect("pkid");
+        recv_ping(&mut client, &mut peer).await;
+
+        let third = send_publish(&client, b"3", qos1).await;
         assert_eq!(
             third, first,
             "the Packet Identifier is free after the PUBACK"
@@ -137,12 +124,7 @@ fn mqtt_4_3_3_1_qos2_sender() {
     timed(|| async {
         let (_broker, mut client, mut peer) = default_client().await;
 
-        let pkid = client
-            .publish(PublishBuilder::new("a/b", b"payload").qos(QOS2))
-            .await
-            .unwrap()
-            .expect("pkid")
-            .get();
+        let pkid = send_publish(&client, b"payload", qos2).await.get();
 
         let p = peer.expect_packet("PUBLISH").publish();
         assert_eq!((p.qos, p.dup, p.pkid), (2, false, Some(pkid)));
@@ -172,11 +154,7 @@ fn mqtt_4_3_3_1_qos2_pkid_in_use_until_pubcomp() {
         let (_broker, mut client, mut peer) = default_client().await;
 
         let mut publish = async |payload: &'static [u8]| {
-            let pkid = client
-                .publish(PublishBuilder::new("a/b", payload).qos(QOS2))
-                .await
-                .unwrap()
-                .expect("pkid");
+            let pkid = send_publish(&client, payload, qos2).await;
             peer.expect_packet("PUBLISH");
 
             pkid
@@ -194,22 +172,16 @@ fn mqtt_4_3_3_1_qos2_pkid_in_use_until_pubcomp() {
         assert_eq!(peer.expect_packet("PUBREL").pkid(), first.get());
 
         // Still in use until the PUBCOMP
-        let third = client
-            .publish(PublishBuilder::new("a/b", b"3").qos(QOS2))
-            .await
-            .unwrap()
-            .expect("pkid");
+        let third = send_publish(&client, b"3", qos2).await;
         assert!(third != first && third != second, "pkid {third} is in use");
         peer.expect_packet("PUBLISH");
 
         peer.send(&pubcomp(first.get()));
         assert!(matches!(client.recv().await.unwrap(), Packet::PubComp(_)));
 
-        let fourth = client
-            .publish(PublishBuilder::new("a/b", b"4").qos(QOS2))
-            .await
-            .unwrap()
-            .expect("pkid");
+        recv_ping(&mut client, &mut peer).await;
+
+        let fourth = send_publish(&client, b"4", qos2).await;
         assert_eq!(
             fourth, first,
             "the Packet Identifier is free after the PUBCOMP"
@@ -431,11 +403,8 @@ fn mqtt_4_6_0_4_pubrel_order() {
         let (_broker, mut client, mut peer) = default_client().await;
 
         for id in [1, 2] {
-            let pkid = client
-                .publish(PublishBuilder::new("a/b", b"payload").qos(QOS2))
-                .await
-                .unwrap();
-            assert_eq!(pkid, Some(common::pkid(id)));
+            let pkid = send_publish(&client, b"payload", qos2).await;
+            assert_eq!(pkid, common::pkid(id));
             peer.expect_packet("PUBLISH");
         }
 
@@ -473,16 +442,14 @@ fn check_filter(filter: &'static str, valid: bool) {
         let (_broker, client, mut peer) = default_client().await;
 
         let sub = client
-            .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+            .subscribe(&[SubscribeFilter {
                 topic: filter,
                 qos: RequestedQos::AtMostOnce,
-            }))
+            }])
             .await;
         let sub_pkt = peer.next_packet(SHORT);
 
-        let unsub = client
-            .unsubscribe(UnsubscribeBuilder::with_topic(filter))
-            .await;
+        let unsub = client.unsubscribe([filter]).await;
         let unsub_pkt = peer.next_packet(SHORT);
 
         if valid {
@@ -594,19 +561,17 @@ fn mqtt_4_7_3_3_topic_filter_too_long_rejected() {
         let filter = "a".repeat(65_536);
 
         let sub = client
-            .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+            .subscribe(&[SubscribeFilter {
                 topic: &filter,
                 qos: RequestedQos::AtMostOnce,
-            }))
+            }])
             .await;
         assert!(
             sub.is_err(),
             "SUBSCRIBE filter over 65535 bytes must be rejected"
         );
 
-        let unsub = client
-            .unsubscribe(UnsubscribeBuilder::with_topic(&filter))
-            .await;
+        let unsub = client.unsubscribe([filter.as_str()]).await;
         peer.assert_rejected(
             unsub,
             "UNSUBSCRIBE filter over 65535 bytes must be rejected",

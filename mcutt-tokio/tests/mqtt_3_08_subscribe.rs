@@ -3,7 +3,7 @@
 mod common;
 
 use mcutt_tokio::Sender;
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use pretty_assertions::assert_eq;
 
@@ -16,10 +16,10 @@ fn mqtt_3_8_1_1_subscribe_reserved_flags() {
         let (_broker, client, mut peer) = default_client().await;
 
         client
-            .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+            .subscribe(&[SubscribeFilter {
                 topic: "a/b",
                 qos: RequestedQos::AtMostOnce,
-            }))
+            }])
             .await
             .unwrap();
 
@@ -45,10 +45,7 @@ fn mqtt_3_8_3_1_filters_are_utf8_strings() {
             },
         ];
 
-        client
-            .subscribe(SubscribeBuilder::new(&filters))
-            .await
-            .unwrap();
+        client.subscribe(&filters).await.unwrap();
 
         let pkt = peer.expect_packet("SUBSCRIBE");
         let mut c = pkt.cursor();
@@ -68,10 +65,10 @@ fn mqtt_3_8_3_1_filter_null_char_rejected() {
         let (_broker, client, mut peer) = default_client().await;
 
         let res = client
-            .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+            .subscribe(&[SubscribeFilter {
                 topic: "a/\0",
                 qos: RequestedQos::AtMostOnce,
-            }))
+            }])
             .await;
 
         peer.assert_rejected(res, "must be rejected");
@@ -84,7 +81,7 @@ fn mqtt_3_8_3_3_empty_subscribe_rejected() {
     timed(|| async {
         let (_broker, client, mut peer) = default_client().await;
 
-        let res = client.subscribe(SubscribeBuilder::new(&[])).await;
+        let res = client.subscribe(&[]).await;
 
         peer.assert_rejected(res, "SUBSCRIBE without filters is a protocol violation");
     });
@@ -111,10 +108,7 @@ fn mqtt_3_8_3_4_requested_qos_byte() {
             },
         ];
 
-        client
-            .subscribe(SubscribeBuilder::new(&filters))
-            .await
-            .unwrap();
+        client.subscribe(&filters).await.unwrap();
 
         let pkt = peer.expect_packet("SUBSCRIBE");
         let mut c = pkt.cursor();
@@ -141,10 +135,10 @@ fn mqtt_3_9_3_2_received_reserved_return_code_closes_connection(#[case] code: u8
         let (_broker, mut client, mut peer) = default_client().await;
 
         let pkid = client
-            .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+            .subscribe(&[SubscribeFilter {
                 topic: "a/b",
                 qos: RequestedQos::AtMostOnce,
-            }))
+            }])
             .await
             .unwrap();
         peer.expect_packet("SUBSCRIBE");

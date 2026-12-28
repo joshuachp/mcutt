@@ -3,7 +3,6 @@
 mod common;
 
 use mcutt_tokio::Sender;
-use mcutt_tokio::mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use pretty_assertions::assert_eq;
 
 use self::common::*;
@@ -14,10 +13,7 @@ fn mqtt_3_10_1_1_unsubscribe_reserved_flags() {
     timed(|| async {
         let (_broker, client, mut peer) = default_client().await;
 
-        client
-            .unsubscribe(UnsubscribeBuilder::with_topic("a/b"))
-            .await
-            .unwrap();
+        client.unsubscribe(["a/b"]).await.unwrap();
 
         let pkt = peer.expect_packet("UNSUBSCRIBE");
         assert_eq!(pkt.header, 0xA2);
@@ -30,10 +26,7 @@ fn mqtt_3_10_3_1_filters_packed_contiguously() {
     timed(|| async {
         let (_broker, client, mut peer) = default_client().await;
 
-        client
-            .unsubscribe(UnsubscribeBuilder::new(["a/b", "ü/#"]))
-            .await
-            .unwrap();
+        client.unsubscribe(["a/b", "ü/#"]).await.unwrap();
 
         let pkt = peer.expect_packet("UNSUBSCRIBE");
         let mut c = pkt.cursor();
@@ -50,9 +43,7 @@ fn mqtt_3_10_3_1_filter_null_char_rejected() {
     timed(|| async {
         let (_broker, client, mut peer) = default_client().await;
 
-        let res = client
-            .unsubscribe(UnsubscribeBuilder::with_topic("a/\0"))
-            .await;
+        let res = client.unsubscribe(["a/\0"]).await;
 
         peer.assert_rejected(res, "must be rejected");
     });
@@ -65,7 +56,7 @@ fn mqtt_3_10_3_2_empty_unsubscribe_rejected() {
         let (_broker, client, mut peer) = default_client().await;
 
         let filters: Vec<&str> = Vec::new();
-        let res = client.unsubscribe(UnsubscribeBuilder::new(filters)).await;
+        let res = client.unsubscribe(filters).await;
 
         peer.assert_rejected(res, "UNSUBSCRIBE without filters is a protocol violation");
     });

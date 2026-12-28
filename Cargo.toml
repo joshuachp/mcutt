@@ -5,6 +5,7 @@ members = [
   "mcutt-core",
   "mcutt-packets",
   "mcutt-session",
+  "mcutt-store",
   "mcutt-sync",
   "mcutt-test",
   "mcutt-tokio",
@@ -34,6 +35,7 @@ insta = "1.46.1"
 mcutt-core = { version = "0.1.0-init1", path = "mcutt-core", default-features = false }
 mcutt-packets = { version = "0.1.0-init1", path = "mcutt-packets", default-features = false }
 mcutt-session = { version = "0.1.0-init1", path = "mcutt-session" }
+mcutt-store = { version = "0.1.0-init1", path = "mcutt-store" }
 mcutt-sync = { version = "0.1.0-init1", path = "mcutt-sync" }
 mcutt-tokio = { version = "0.1.0-init1", path = "mcutt-tokio" }
 memchr = { version = "2.7.6", default-features = false }

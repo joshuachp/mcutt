@@ -141,6 +141,13 @@ impl<T> Slab<Vec<Entry<T>>> {
             .get_mut(usize::from(idx))
             .and_then(Entry::as_occupied_mut)
     }
+
+    /// Returns an iterator over the occupied elements with their index.
+    pub fn iter(&self) -> impl Iterator<Item = (u16, &T)> {
+        (0..=u16::MAX)
+            .zip(&self.store)
+            .filter_map(|(idx, entry)| entry.as_occupied().map(|value| (idx, value)))
+    }
 }
 
 /// Slab element
@@ -245,6 +252,19 @@ mod tests {
         assert_eq!(insert(&mut slab, "f"), Some(3));
         assert_eq!(slab.get(2), Some(&"d"));
         assert_eq!(slab.get(0), Some(&"e"));
+    }
+
+    #[test]
+    fn iter_skips_free_entries() {
+        let mut slab = VecSlab::new(4);
+
+        for value in ["a", "b", "c"] {
+            insert(&mut slab, value);
+        }
+
+        slab.remove(1);
+
+        assert!(slab.iter().eq([(0, &"a"), (2, &"c")]));
     }
 
     #[test]

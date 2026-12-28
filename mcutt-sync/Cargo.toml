@@ -14,6 +14,7 @@ description = "Sync MQTT client of the mcutt library, using the standard library
 mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
 mcutt-session = { workspace = true }
+mcutt-store = { workspace = true }
 mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 

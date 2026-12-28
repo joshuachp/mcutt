@@ -8,22 +8,25 @@
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use core::num::NonZero;
 use core::time::Duration;
 
 use mcutt_core::bytes::{Error, ErrorKind};
+use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::connect::KeepAlive;
+use mcutt_packets::v3::connect::ack::ConnAck;
+use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::packet::Packet;
+use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::publish::{PublishAck, Response};
+use mcutt_store::{Entry, EntryState, Store, StoredPublish};
+use tracing::warn;
 
 pub mod frame;
 mod incoming;
-mod outgoing;
 
-use self::incoming::{Incoming, PendingAck};
-use self::outgoing::Outgoing;
-
-pub use self::outgoing::Inflight;
+use self::incoming::PendingAck;
 
 /// State of the MQTT connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,34 +70,313 @@ pub fn ping_interval(keep_alive: KeepAlive) -> Option<Duration> {
     keep_alive.is_enabled().then(|| keep_alive.read() / 2)
 }
 
-/// Packets exchanged with the Server and not completely acknowledged.
-#[derive(Debug, Default)]
-pub struct Session {
-    incoming: Incoming,
-    outgoing: Outgoing,
-    pending_ack: PendingAck,
+/// What to do with a received packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct Handled {
+    /// Whether the packet must be returned to the application.
+    pub deliver: bool,
+    /// Response to send to the Server.
+    pub response: Option<Response>,
 }
 
-impl Session {
-    /// Creates the state of a new connection.
+impl Handled {
+    /// The packet is returned to the application.
+    const DELIVER: Self = Self {
+        deliver: true,
+        response: None,
+    };
+    /// The packet is ignored.
+    const SKIP: Self = Self {
+        deliver: false,
+        response: None,
+    };
+
+    /// Sets the response to send.
+    fn respond(self, response: Response) -> Self {
+        Self {
+            response: Some(response),
+            ..self
+        }
+    }
+}
+
+/// Packet of the previous connection to send again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Resend<'a> {
+    /// PUBLISH with the DUP flag.
+    Publish(PublishBuilder<'a>),
+    /// PUBREL for a PUBLISH with QoS 2.
+    PubRel(Response),
+}
+
+/// Packets exchanged with the Server and not completely acknowledged.
+#[derive(Debug)]
+pub struct Session<T> {
+    pending_ack: PendingAck,
+    store: T,
+    /// Packets of the previous connection that still have to be sent again.
+    resend: VecDeque<NonZero<u16>>,
+    /// Identifier of the last acknowledgement delivered, that is still in use.
+    ///
+    /// The application must know which packet was acknowledged before the identifier is reused for
+    /// another one.
+    acked: Option<NonZero<u16>>,
+}
+
+impl<T> Session<T>
+where
+    T: Store,
+{
+    /// Creates the state of a new connection, with the packets sent on the previous ones.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(store: T) -> Self {
+        Self {
+            pending_ack: PendingAck::default(),
+            store,
+            resend: VecDeque::new(),
+            acked: None,
+        }
     }
 
-    /// Sends a packet with a new packet identifier, that is in use until the acknowledgement.
+    /// Returns the store with the packets not acknowledged.
+    #[must_use]
+    pub fn into_store(mut self) -> T {
+        if let Err(err) = self.release_acked() {
+            // It will only be sent again
+            warn!(%err, "couldn't remove an acknowledged packet");
+        }
+
+        self.store
+    }
+
+    /// Checks that the CONNECT can be sent with the packets stored.
     ///
-    /// The identifier is never one already in use [MQTT-2.3.1-2].
+    /// The state belongs to the Session of a client id [MQTT-3.1.3-2]. With another one, the
+    /// application has to discard it by connecting with a clean session.
     ///
     /// # Errors
     ///
-    /// If all the identifiers are in use or the `write` closure failed. The identifier is not used
-    /// in the latter case.
-    pub fn send<F>(&mut self, inflight: Inflight, write: F) -> Result<NonZero<u16>, Error>
+    /// If the packets are of another client id, or the store failed.
+    pub fn check_session(&self, connect: &ConnectBuilder<'_>) -> Result<(), Error> {
+        if connect.is_clean_session() {
+            return Ok(());
+        }
+
+        match self.store.session()? {
+            Some(client_id) if client_id != connect.client_id() => Err(Error::new(
+                ErrorKind::Invalid,
+                "the store has the session of another client id",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Updates the state after the Server accepted the CONNECT.
+    ///
+    /// The previous Session is resumed only without a clean session, and if it was not a clean
+    /// session itself [MQTT-3.1.2-6]. The packets not acknowledged must then be sent again with
+    /// [`Session::resend`], before any other one [MQTT-4.4.0-1].
+    ///
+    /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. The identifiers reserved by the
+    /// application are always kept.
+    ///
+    /// # Errors
+    ///
+    /// If the Server resumed a clean session or the store failed, the Network Connection must be
+    /// closed.
+    pub fn connected(
+        &mut self,
+        connect: &ConnectBuilder<'_>,
+        connack: &ConnAck,
+    ) -> Result<(), Error> {
+        // MUST be 0 for a clean session [MQTT-3.2.2-1]
+        if connect.is_clean_session() && connack.session_present() {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "session present with a clean session",
+            ));
+        }
+
+        let client_id = (!connect.is_clean_session()).then(|| connect.client_id());
+        let resume = client_id.is_some() && self.store.session()?.as_deref() == client_id;
+
+        if !resume {
+            // First, so the packets are never resumed if one of the next operations fails
+            self.store.set_session(None)?;
+        }
+
+        self.store.retain(|state| match state {
+            EntryState::Reserved => true,
+            EntryState::PubAck | EntryState::PubRec | EntryState::PubComp => resume,
+            EntryState::SubAck | EntryState::UnsubAck => false,
+        })?;
+
+        // If the Server lost the Session, a PUBLISH with the same identifier is a new message
+        if !resume || !connack.session_present() {
+            self.store.clear_received()?;
+        }
+
+        if !resume {
+            self.store.set_session(client_id)?;
+        }
+
+        // The PUBREL are sent first. The ones for the PUBREC received on this connection are only for
+        // the PUBLISH sent after them, so they are all in the order of the PUBREC [MQTT-4.6.0-4]
+        self.resend.clear();
+        let mut publish = VecDeque::new();
+        for pkid in self.store.unacked()? {
+            if self.store.state(pkid)? == Some(EntryState::PubComp) {
+                self.resend.push_back(pkid);
+            } else {
+                publish.push_back(pkid);
+            }
+        }
+        self.resend.append(&mut publish);
+
+        Ok(())
+    }
+
+    /// Sends again the next packet of the previous connection, returning `false` if there are none.
+    ///
+    /// The packets have the original identifier [MQTT-4.4.0-1], and the PUBLISH packets are in the
+    /// original order [MQTT-4.6.0-1].
+    ///
+    /// # Errors
+    ///
+    /// If the store or the `write` closure failed, the Network Connection must be closed.
+    pub fn resend<F>(&mut self, write: F) -> Result<bool, Error>
+    where
+        F: FnOnce(Resend<'_>) -> Result<(), Error>,
+    {
+        while let Some(pkid) = self.resend.pop_front() {
+            let entry = self.store.get(pkid)?;
+
+            let packet = match entry.as_deref() {
+                Some(Entry::Publish(publish)) => Resend::Publish(publish.builder(pkid)),
+                Some(Entry::PubRel) => Resend::PubRel(Response::PubRel(pkid)),
+                // Acknowledged in the meantime
+                _ => continue,
+            };
+
+            return write(packet).map(|()| true);
+        }
+
+        Ok(false)
+    }
+
+    /// Reserves a packet identifier for a PUBLISH.
+    ///
+    /// # Errors
+    ///
+    /// If all the identifiers are in use, or the store failed.
+    pub fn reserve(&mut self) -> Result<NonZero<u16>, Error> {
+        self.store.reserve()
+    }
+
+    /// Releases a packet identifier that was reserved, but not used.
+    ///
+    /// # Errors
+    ///
+    /// If it's not reserved or the PUBLISH was already sent, or the store failed.
+    pub fn release(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        if self.store.state(pkid)? != Some(EntryState::Reserved) {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "packet identifier is not reserved",
+            ));
+        }
+
+        self.store.remove(pkid)
+    }
+
+    /// Sends a PUBLISH, storing it until the acknowledgement for QoS 1 and 2.
+    ///
+    /// The packet identifier must be reserved with [`Session::reserve`]. A PUBLISH already sent and
+    /// not acknowledged can be sent again with the DUP flag, the packet stored is not changed.
+    ///
+    /// # Errors
+    ///
+    /// If the packet identifier can't be used, or the store or the `write` closure failed. The
+    /// identifier is still reserved if the packet is invalid. With an I/O error the packet could
+    /// have been sent, so it's still waiting for the acknowledgement.
+    pub fn publish<F>(&mut self, publish: &PublishBuilder<'_>, write: F) -> Result<(), Error>
+    where
+        F: FnOnce() -> Result<(), Error>,
+    {
+        let (Some(pkid), Some(stored)) = (publish.pkid(), StoredPublish::new(publish)) else {
+            return write();
+        };
+
+        let entry = Entry::Publish(stored);
+        let state = self.store.state(pkid)?;
+
+        if state != Some(EntryState::Reserved) {
+            let resend = publish.publish_qos().dup()
+                && state == Some(entry.state())
+                && self.acked != Some(pkid);
+
+            if !resend {
+                return Err(Error::new(
+                    ErrorKind::Invalid,
+                    "packet identifier is not reserved for the PUBLISH",
+                ));
+            }
+
+            return write();
+        }
+
+        // Before writing it, so it's never sent without being stored
+        self.store.set(pkid, entry)?;
+
+        let res = write();
+
+        if res.as_ref().is_err_and(|err| !err.is_io()) {
+            self.store.set(pkid, Entry::Reserved)?;
+        }
+
+        res
+    }
+
+    /// Sends a SUBSCRIBE with a new packet identifier, in use until the SUBACK.
+    ///
+    /// # Errors
+    ///
+    /// If all the identifiers are in use, or the store or the `write` closure failed.
+    pub fn subscribe<F>(&mut self, write: F) -> Result<NonZero<u16>, Error>
     where
         F: FnOnce(NonZero<u16>) -> Result<(), Error>,
     {
-        self.outgoing.try_insert(inflight, write)
+        self.send(Entry::Subscribe, write)
+    }
+
+    /// Sends an UNSUBSCRIBE with a new packet identifier, in use until the UNSUBACK.
+    ///
+    /// # Errors
+    ///
+    /// If all the identifiers are in use, or the store or the `write` closure failed.
+    pub fn unsubscribe<F>(&mut self, write: F) -> Result<NonZero<u16>, Error>
+    where
+        F: FnOnce(NonZero<u16>) -> Result<(), Error>,
+    {
+        self.send(Entry::Unsubscribe, write)
+    }
+
+    /// Sends a packet with a new packet identifier, that is released if the packet is invalid.
+    fn send<F>(&mut self, entry: Entry, write: F) -> Result<NonZero<u16>, Error>
+    where
+        F: FnOnce(NonZero<u16>) -> Result<(), Error>,
+    {
+        let pkid = self.store.reserve()?;
+
+        let res = self.store.set(pkid, entry).and_then(|()| write(pkid));
+
+        if res.as_ref().is_err_and(|err| !err.is_io()) {
+            self.store.remove(pkid)?;
+        }
+
+        res.map(|()| pkid)
     }
 
     /// Sends the acknowledgement of the application for the last PUBLISH received.
@@ -109,94 +391,441 @@ impl Session {
     {
         self.pending_ack.ensure_matches(ack)?;
 
-        write()?;
+        let is_qos2 = ack.qos() == Qos::ExactlyOnce;
+
+        // Not when it's received: if the connection is closed before the application acknowledges it,
+        // the PUBLISH sent again by the Server must be delivered
+        if is_qos2 {
+            self.store.insert_received(ack.pkid())?;
+        }
+
+        let res = write();
+
+        if is_qos2 && res.as_ref().is_err_and(|err| !err.is_io()) {
+            self.store.remove_received(ack.pkid())?;
+        }
+
+        res?;
 
         self.pending_ack.clear();
 
         Ok(())
     }
 
-    /// Checks that another packet can be received.
+    /// Prepares to receive another packet, the application is done with the last one.
+    ///
+    /// If it was an acknowledgement, its packet identifier can be reused after this call
+    /// [MQTT-2.3.1-3].
     ///
     /// # Errors
     ///
-    /// If the last PUBLISH was not acknowledged.
-    pub fn ensure_acked(&self) -> Result<(), Error> {
-        self.pending_ack.ensure_acked()
+    /// If the last PUBLISH was not acknowledged, or the store failed.
+    pub fn start_recv(&mut self) -> Result<(), Error> {
+        self.pending_ack.ensure_acked()?;
+
+        self.release_acked()
     }
 
-    /// Returns the response if the frame is a duplicate PUBLISH, that must not be delivered.
-    ///
-    /// It must be called before [`Session::handle`]. Until the PUBREL, the same PUBLISH with QoS 2
-    /// MUST be acknowledged but not delivered again [MQTT-4.3.3-2].
-    ///
-    /// # Errors
-    ///
-    /// If the packet is malformed.
-    pub fn duplicate(&self, frame: &[u8]) -> Result<Option<Response>, Error> {
-        self.incoming
-            .duplicate(frame)
-            .map(|pkid| pkid.map(Response::PubRec))
+    /// Removes the packet of the last acknowledgement delivered.
+    fn release_acked(&mut self) -> Result<(), Error> {
+        if let Some(pkid) = self.acked {
+            self.store.remove(pkid)?;
+            self.acked = None;
+        }
+
+        Ok(())
     }
 
-    /// Updates the state for a packet received after the CONNACK, returning the response to send.
+    /// Updates the state for a packet received after the CONNACK.
     ///
     /// The Network Connection must be closed if the response can't be sent.
     ///
-    /// There is no response for a PUBLISH, since it's acknowledged by the application with
-    /// [`Session::ack`].
+    /// These packets are not delivered:
+    ///
+    /// - A duplicate PUBLISH with QoS 2, before the PUBREL [MQTT-4.3.3-2].
+    /// - An acknowledgement that doesn't match a packet sent.
+    ///
+    /// There is no response for a PUBLISH that is delivered, since it's acknowledged by the
+    /// application with [`Session::ack`].
     ///
     /// # Errors
     ///
-    /// If the packet is a protocol violation, the Network Connection must be closed.
-    pub fn handle(&mut self, packet: &Packet<'_>) -> Result<Option<Response>, Error> {
+    /// If the packet is a protocol violation or the store failed, the Network Connection must be
+    /// closed.
+    pub fn handle(&mut self, packet: &Packet<'_>) -> Result<Handled, Error> {
         match packet {
             Packet::Publish(publish) => {
-                if let Some(ack) = publish.ack() {
-                    self.incoming.received(ack);
-                    self.pending_ack.set(ack);
-                }
-            }
-            Packet::PubAck(puback) => {
-                self.outgoing
-                    .release(puback.pkid().read(), Inflight::PubAck);
-            }
-            Packet::PubRec(pubrec) => {
-                let pkid = pubrec.pkid().read();
+                let Some(ack) = publish.ack() else {
+                    return Ok(Handled::DELIVER);
+                };
 
-                // Send the PUBREL for a received PUBREC [MQTT-4.3.3-1]
-                if self.outgoing.pubrec(pkid) {
-                    return Ok(Some(Response::PubRel(pkid)));
+                // Until the PUBREL, the same PUBLISH MUST be acknowledged but not delivered again
+                // [MQTT-4.3.3-2]
+                if ack.qos() == Qos::ExactlyOnce && self.store.is_received(ack.pkid())? {
+                    return Ok(Handled::SKIP.respond(Response::PubRec(ack.pkid())));
                 }
+
+                self.pending_ack.set(ack);
+
+                Ok(Handled::DELIVER)
             }
-            Packet::PubComp(pubcomp) => {
-                self.outgoing
-                    .release(pubcomp.pkid().read(), Inflight::PubComp);
-            }
-            Packet::SubAck(suback) => {
-                self.outgoing
-                    .release(suback.pkid().read(), Inflight::SubAck);
-            }
-            Packet::UnsubAck(unsuback) => {
-                self.outgoing
-                    .release(unsuback.pkid().read(), Inflight::UnsubAck);
-            }
+            Packet::PubRec(pubrec) => self.pubrec(pubrec.pkid().read()),
+            Packet::PubAck(puback) => self.acked(puback.pkid().read(), EntryState::PubAck),
+            Packet::PubComp(pubcomp) => self.acked(pubcomp.pkid().read(), EntryState::PubComp),
+            Packet::SubAck(suback) => self.acked(suback.pkid().read(), EntryState::SubAck),
+            Packet::UnsubAck(unsuback) => self.acked(unsuback.pkid().read(), EntryState::UnsubAck),
             Packet::PubRel(pubrel) => {
                 let pkid = pubrel.pkid().read();
 
                 // The PUBLISH is released, a new one with the same identifier is a new message
-                self.incoming.released(pkid);
+                self.store.remove_received(pkid)?;
 
                 // Respond to the PUBREL with a PUBCOMP [MQTT-4.3.3-2]
-                return Ok(Some(Response::PubComp(pkid)));
+                Ok(Handled::DELIVER.respond(Response::PubComp(pkid)))
             }
             // Only the first packet from the Server is a CONNACK [MQTT-3.2.0-1]
-            Packet::ConnAck(_) => {
-                return Err(Error::new(ErrorKind::Invalid, "CONNACK already received"));
-            }
-            Packet::PingResp(_) => {}
+            Packet::ConnAck(_) => Err(Error::new(ErrorKind::Invalid, "CONNACK already received")),
+            Packet::PingResp(_) => Ok(Handled::DELIVER),
+        }
+    }
+
+    /// Handles the last acknowledgement of a packet.
+    fn acked(&mut self, pkid: NonZero<u16>, expected: EntryState) -> Result<Handled, Error> {
+        let state = self.store.state(pkid)?;
+
+        if state != Some(expected) {
+            warn!(
+                pkid,
+                ?expected,
+                ?state,
+                "ignoring acknowledgement for a packet not in flight"
+            );
+
+            return Ok(Handled::SKIP);
         }
 
-        Ok(None)
+        self.acked = Some(pkid);
+
+        Ok(Handled::DELIVER)
+    }
+
+    /// Handles a PUBREC, the packet identifier stays in use until the PUBCOMP.
+    fn pubrec(&mut self, pkid: NonZero<u16>) -> Result<Handled, Error> {
+        // Send the PUBREL for a received PUBREC [MQTT-4.3.3-1]
+        let response = Response::PubRel(pkid);
+
+        match self.store.state(pkid)? {
+            Some(EntryState::PubRec) => {
+                self.store.set(pkid, Entry::PubRel)?;
+
+                Ok(Handled::DELIVER.respond(response))
+            }
+            Some(EntryState::PubComp) => {
+                warn!(pkid, "PUBREC already received, sending the PUBREL again");
+
+                Ok(Handled::SKIP.respond(response))
+            }
+            state => {
+                warn!(pkid, ?state, "ignoring PUBREC for a packet not in flight");
+
+                Ok(Handled::SKIP)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mcutt_core::bytes::Decode;
+    use mcutt_packets::v3::publish::builder::PublishQos;
+    use mcutt_store::MemoryStore;
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    const PUBACK: u8 = 0x40;
+    const PUBREC: u8 = 0x50;
+    const PUBCOMP: u8 = 0x70;
+    const UNSUBACK: u8 = 0xB0;
+
+    fn session() -> Session<MemoryStore> {
+        Session::new(MemoryStore::new())
+    }
+
+    fn pkid(pkid: u16) -> NonZero<u16> {
+        NonZero::new(pkid).unwrap()
+    }
+
+    fn qos1(pkid: NonZero<u16>, dup: bool) -> PublishBuilder<'static> {
+        PublishBuilder::new("a/b", b"payload").qos(PublishQos::AtLeastOnce { pkid, dup })
+    }
+
+    fn qos2(pkid: NonZero<u16>) -> PublishBuilder<'static> {
+        PublishBuilder::new("a/b", b"payload").qos(PublishQos::ExactlyOnce { pkid, dup: false })
+    }
+
+    fn receive(session: &mut Session<MemoryStore>, header: u8, pkid: NonZero<u16>) -> Handled {
+        let [msb, lsb] = pkid.get().to_be_bytes();
+
+        session.start_recv().unwrap();
+        session
+            .handle(&Packet::consume(&[header, 2, msb, lsb]).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn publish_needs_a_reserved_pkid() {
+        let mut session = session();
+
+        let write = || panic!("must not be written");
+        assert!(session.publish(&qos1(pkid(1), false), write).is_err());
+        assert!(session.publish(&qos1(pkid(1), true), write).is_err());
+
+        let id = session.reserve().unwrap();
+        session.publish(&qos1(id, false), || Ok(())).unwrap();
+
+        // Already sent
+        assert!(session.publish(&qos1(id, false), write).is_err());
+        assert!(session.publish(&qos2(id), write).is_err());
+        assert!(session.release(id).is_err());
+
+        // Sent again
+        session.publish(&qos1(id, true), || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn release_only_a_reserved_pkid() {
+        let mut session = session();
+
+        let id = session.reserve().unwrap();
+        session.release(id).unwrap();
+        assert!(session.release(id).is_err());
+
+        assert_eq!(session.reserve().unwrap(), id);
+    }
+
+    #[test]
+    fn invalid_publish_keeps_the_reservation() {
+        let mut session = session();
+        let id = session.reserve().unwrap();
+
+        let invalid = || Err(Error::new(ErrorKind::Invalid, "test"));
+        session.publish(&qos1(id, false), invalid).unwrap_err();
+        assert_eq!(session.store.state(id).unwrap(), Some(EntryState::Reserved));
+
+        session.publish(&qos1(id, false), || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn invalid_subscribe_releases_the_pkid() {
+        let mut session = session();
+
+        session
+            .subscribe(|_| Err(Error::new(ErrorKind::Invalid, "test")))
+            .unwrap_err();
+
+        assert_eq!(session.unsubscribe(|_| Ok(())).unwrap(), pkid(1));
+    }
+
+    #[test]
+    fn only_the_expected_ack_is_delivered() {
+        let mut session = session();
+        let id = session.reserve().unwrap();
+
+        // Only reserved
+        assert_eq!(receive(&mut session, PUBACK, id), Handled::SKIP);
+
+        session.publish(&qos1(id, false), || Ok(())).unwrap();
+
+        for header in [PUBREC, PUBCOMP, UNSUBACK] {
+            assert_eq!(receive(&mut session, header, id), Handled::SKIP);
+        }
+        assert_eq!(receive(&mut session, PUBACK, pkid(9)), Handled::SKIP);
+
+        assert_eq!(receive(&mut session, PUBACK, id), Handled::DELIVER);
+        assert_eq!(receive(&mut session, PUBACK, id), Handled::SKIP);
+    }
+
+    #[test]
+    fn pkid_released_by_the_next_recv() {
+        let mut session = session();
+        let id = session.reserve().unwrap();
+
+        session.publish(&qos1(id, false), || Ok(())).unwrap();
+        assert_eq!(receive(&mut session, PUBACK, id), Handled::DELIVER);
+
+        // The application is still handling the PUBACK
+        assert_ne!(session.reserve().unwrap(), id);
+        assert!(session.publish(&qos1(id, true), || Ok(())).is_err());
+
+        session.start_recv().unwrap();
+        assert_eq!(session.reserve().unwrap(), id);
+    }
+
+    #[test]
+    fn repeated_pubrec_is_answered_but_not_delivered() {
+        let mut session = session();
+        let id = session.reserve().unwrap();
+        session.publish(&qos2(id), || Ok(())).unwrap();
+
+        let response = Response::PubRel(id);
+        assert_eq!(
+            receive(&mut session, PUBREC, id),
+            Handled::DELIVER.respond(response)
+        );
+        assert_eq!(
+            receive(&mut session, PUBREC, id),
+            Handled::SKIP.respond(response)
+        );
+        assert_eq!(receive(&mut session, PUBCOMP, id), Handled::DELIVER);
+        assert_eq!(receive(&mut session, PUBREC, id), Handled::SKIP);
+    }
+
+    #[test]
+    fn into_store_removes_the_acked_packet() {
+        let mut session = session();
+        let acked = session.reserve().unwrap();
+        let unacked = session.reserve().unwrap();
+
+        session.publish(&qos1(acked, false), || Ok(())).unwrap();
+        session.publish(&qos1(unacked, false), || Ok(())).unwrap();
+        assert_eq!(receive(&mut session, PUBACK, acked), Handled::DELIVER);
+
+        assert_eq!(session.into_store().unacked().unwrap(), [unacked]);
+    }
+
+    fn persistent(client_id: &str) -> ConnectBuilder<'_> {
+        ConnectBuilder::create(client_id).unwrap()
+    }
+
+    fn connack(session_present: bool) -> ConnAck {
+        *ConnAck::consume(&[0x20, 2, session_present.into(), 0]).unwrap()
+    }
+
+    /// Returns the packet identifiers sent again, and if it's a PUBREL.
+    fn resent(session: &mut Session<MemoryStore>) -> Vec<(NonZero<u16>, bool)> {
+        let mut resent = Vec::new();
+
+        while session
+            .resend(|packet| {
+                resent.push(match packet {
+                    Resend::Publish(publish) => {
+                        assert!(publish.publish_qos().dup());
+                        (publish.pkid().unwrap(), false)
+                    }
+                    Resend::PubRel(response) => (response.pkid(), true),
+                });
+
+                Ok(())
+            })
+            .unwrap()
+        {}
+
+        resent
+    }
+
+    #[test]
+    fn resends_the_unacked_packets() {
+        let connect = persistent("id");
+        let mut session = session();
+        session.connected(&connect, &connack(false)).unwrap();
+        assert_eq!(resent(&mut session), []);
+
+        let ids: [_; 4] = std::array::from_fn(|_| session.reserve().unwrap());
+        // Not in the order of the identifiers
+        session.publish(&qos1(ids[2], false), || Ok(())).unwrap();
+        session.publish(&qos2(ids[1]), || Ok(())).unwrap();
+        session.publish(&qos2(ids[0]), || Ok(())).unwrap();
+        let subscribe = session.subscribe(|_| Ok(())).unwrap();
+        let _ = receive(&mut session, PUBREC, ids[0]);
+
+        let mut session = Session::new(session.into_store());
+        session.check_session(&connect).unwrap();
+        session.connected(&connect, &connack(true)).unwrap();
+
+        assert_eq!(
+            resent(&mut session),
+            [(ids[0], true), (ids[2], false), (ids[1], false)]
+        );
+        assert_eq!(session.store.state(subscribe).unwrap(), None);
+        assert_eq!(
+            session.store.state(ids[3]).unwrap(),
+            Some(EntryState::Reserved)
+        );
+    }
+
+    #[test]
+    fn clean_session_is_never_resumed() {
+        let clean = persistent("id").clean_session();
+
+        for (first, second) in [
+            (persistent("id"), clean),
+            (clean, persistent("id")),
+            (clean, clean),
+        ] {
+            let mut session = session();
+            session.connected(&first, &connack(false)).unwrap();
+
+            let reserved = session.reserve().unwrap();
+            let sent = session.reserve().unwrap();
+            session.publish(&qos1(sent, false), || Ok(())).unwrap();
+            session.store.insert_received(pkid(9)).unwrap();
+
+            let mut session = Session::new(session.into_store());
+            session.check_session(&second).unwrap();
+            session.connected(&second, &connack(false)).unwrap();
+
+            assert_eq!(resent(&mut session), []);
+            let store = session.into_store();
+            assert_eq!(store.state(reserved).unwrap(), Some(EntryState::Reserved));
+            assert_eq!(store.state(sent).unwrap(), None);
+            assert!(!store.is_received(pkid(9)).unwrap());
+        }
+    }
+
+    #[test]
+    fn session_of_another_client_id_is_rejected() {
+        let mut session = session();
+        session
+            .connected(&persistent("id"), &connack(false))
+            .unwrap();
+
+        assert!(session.check_session(&persistent("other")).is_err());
+        session
+            .check_session(&persistent("other").clean_session())
+            .unwrap();
+    }
+
+    #[test]
+    fn session_present_with_a_clean_session_is_an_error() {
+        let clean = persistent("id").clean_session();
+
+        assert!(session().connected(&clean, &connack(true)).is_err());
+    }
+
+    #[test]
+    fn received_qos2_kept_only_if_acked_and_the_session_is_present() {
+        for (acked, session_present, duplicate) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let connect = persistent("id");
+            let frame = [0x34, 5, 0, 1, b'a', 0, 9];
+            let publish = Packet::consume(&frame).unwrap();
+
+            let mut session = session();
+            session.connected(&connect, &connack(false)).unwrap();
+            assert_eq!(session.handle(&publish).unwrap(), Handled::DELIVER);
+            if acked {
+                session.ack(PublishAck::PubRec(pkid(9)), || Ok(())).unwrap();
+            }
+
+            let mut session = Session::new(session.into_store());
+            session
+                .connected(&connect, &connack(session_present))
+                .unwrap();
+            assert_eq!(session.handle(&publish).unwrap().deliver, !duplicate);
+        }
     }
 }

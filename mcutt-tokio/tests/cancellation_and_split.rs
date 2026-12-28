@@ -7,9 +7,9 @@ use std::time::Duration;
 use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_tokio::mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
+use mcutt_tokio::mcutt_store::Store;
 use mcutt_tokio::{Receiver, Sender, WriterHalf};
 use pretty_assertions::assert_eq;
 use tokio::time::timeout;
@@ -142,6 +142,51 @@ fn cancelled_publish_is_completed_by_recv() {
 }
 
 #[test]
+fn cancelled_publish_can_be_retried_with_the_same_pkid() {
+    timed(|| async {
+        let (_broker, client, mut peer) = default_client().await;
+        let (_reader, writer) = client.split();
+
+        // The next packet has to wait for it
+        cancel_big_publish(&writer).await;
+
+        let pkid = writer.reserve_pkid().unwrap();
+        let publish = PublishBuilder::new("a/b", b"payload").qos(qos1(pkid));
+        assert!(timeout(SHORT, writer.publish(publish)).await.is_err());
+
+        let retry = tokio::spawn(async move {
+            // It was not sent
+            writer.publish(publish).await.unwrap();
+            // Already sent
+            assert!(writer.publish(publish).await.is_err());
+
+            writer
+        });
+
+        assert_big(peer.next_packet(BIG_WAIT));
+        assert_eq!(peer.expect_packet("PUBLISH").pkid(), pkid.get());
+        let _writer = retry.await.unwrap();
+        peer.assert_no_packet(SHORT);
+    });
+}
+
+#[test]
+fn store_is_returned_by_the_last_half() {
+    timed(|| async {
+        let (_broker, client, _peer) = default_client().await;
+
+        let pkid = send_publish(&client, b"payload", qos1).await;
+        let (reader, writer) = client.split();
+
+        assert!(writer.clone().into_store().is_none());
+        assert!(reader.into_store().is_none());
+
+        let store = writer.into_store().unwrap();
+        assert_eq!(store.unacked().unwrap(), [pkid]);
+    });
+}
+
+#[test]
 fn recv_is_not_blocked_by_a_publish() {
     timed(|| async {
         let (_broker, client, mut peer) = default_client().await;
@@ -235,8 +280,10 @@ fn many_writers_do_not_interleave() {
                     let payload = vec![i; 3000];
 
                     for _ in 0..MESSAGES {
+                        let pkid = writer.reserve_pkid().unwrap();
+
                         writer
-                            .publish(PublishBuilder::new("a/b", &payload).qos(QOS1))
+                            .publish(PublishBuilder::new("a/b", &payload).qos(qos1(pkid)))
                             .await
                             .unwrap();
                     }
@@ -354,16 +401,13 @@ fn futures_can_be_spawned() {
             let (_broker, mut client, mut peer) = default_client().await;
 
             client
-                .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+                .subscribe(&[SubscribeFilter {
                     topic: "a/b",
                     qos: RequestedQos::AtLeastOnce,
-                }))
+                }])
                 .await
                 .unwrap();
-            client
-                .unsubscribe(UnsubscribeBuilder::with_topic("a/b"))
-                .await
-                .unwrap();
+            client.unsubscribe(["a/b"]).await.unwrap();
 
             peer.send(&publish_qos1("a/b", 1, false, b"payload"));
             recv_and_ack(&mut client).await;

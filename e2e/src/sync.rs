@@ -7,9 +7,8 @@ use eyre::{WrapErr, bail, ensure};
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::subscribe::ack::SubAckCode;
-use mcutt_packets::v3::subscribe::builder::SubscribeBuilder;
 use mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
+use mcutt_sync::mcutt_store::MemoryStore;
 use mcutt_sync::{Connection, Receiver, Sender};
 
 use crate::{
@@ -61,10 +60,19 @@ impl TestClient {
     /// Connects to the broker with the options, it can be called many times to reconnect with the
     /// same client id.
     pub fn connect_with(options: &TestClientBuilder) -> eyre::Result<Self> {
+        Self::connect_with_store(options, MemoryStore::new())
+    }
+
+    /// Connects to the broker with the packets not acknowledged of a previous connection.
+    pub fn connect_with_store(
+        options: &TestClientBuilder,
+        store: MemoryStore,
+    ) -> eyre::Result<Self> {
         let addr = broker_addr();
 
-        let mut connection = Connection::create(addr.as_str(), CONNECT_TIMEOUT)
-            .wrap_err_with(|| format!("couldn't open a connection to the broker {addr}"))?;
+        let mut connection =
+            Connection::create_with_store(addr.as_str(), CONNECT_TIMEOUT, store)
+                .wrap_err_with(|| format!("couldn't open a connection to the broker {addr}"))?;
 
         let connack = connection.connect(options.packet()?)?.error_for_code()?;
 
@@ -133,7 +141,7 @@ impl TestClient {
     pub fn subscribe(&mut self, filters: &[(&str, RequestedQos)]) -> eyre::Result<Vec<SubAckCode>> {
         let filters = subscribe_filters(filters);
 
-        let pkid = self.connection.subscribe(SubscribeBuilder::new(&filters))?;
+        let pkid = self.connection.subscribe(&filters)?;
 
         match self.recv_response()? {
             Event::SubAck(id, codes) if id == pkid => Ok(codes),
@@ -143,9 +151,7 @@ impl TestClient {
 
     /// Unsubscribes from a filter, waiting for the UNSUBACK.
     pub fn unsubscribe(&mut self, topic: &str) -> eyre::Result<()> {
-        let pkid = self
-            .connection
-            .unsubscribe(UnsubscribeBuilder::with_topic(topic))?;
+        let pkid = self.connection.unsubscribe([topic])?;
 
         let event = self.recv_response()?;
         ensure!(
@@ -167,9 +173,10 @@ impl TestClient {
     }
 
     fn publish_packet(&mut self, publish: PublishBuilder<'_>, qos: Qos) -> eyre::Result<()> {
-        let pkid = self.connection.publish(publish.qos(publish_qos(qos)))?;
+        let qos = publish_qos(qos, || self.connection.reserve_pkid())?;
+        self.connection.publish(publish.qos(qos))?;
 
-        for exp in expected_acks(qos, pkid)? {
+        for exp in expected_acks(qos) {
             let event = self.recv_response()?;
             ensure!(event == exp, "expected {exp:?}, received {event:?}");
         }
@@ -182,6 +189,12 @@ impl TestClient {
         self.connection.disconnect()?;
 
         Ok(())
+    }
+
+    /// Closes the connection without sending the DISCONNECT, returning the store.
+    #[must_use]
+    pub fn into_store(self) -> MemoryStore {
+        self.connection.into_store()
     }
 
     /// Closes the connection without sending the DISCONNECT.

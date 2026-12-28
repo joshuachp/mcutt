@@ -1,7 +1,6 @@
 //! Handle subscribing to topics through the SUBSCRIBE packet.
 
 use core::fmt::Display;
-use core::num::NonZero;
 
 use crate::v3::common::fixed::ControlPacketType;
 use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
@@ -68,14 +67,9 @@ impl<'a> Display for Subscribe<'a> {
 }
 
 impl<'a> Input<SubscribeBuilder<'a>> for Subscribe<'a> {
-    type Validated = NonZero<u16>;
+    type Validated = ();
 
     fn validate_value(value: &SubscribeBuilder<'a>) -> Result<Self::Validated, Error> {
-        let pkid = value.pkid.ok_or(Error::new(
-            ErrorKind::Invalid,
-            "SUBSCRIBE must have a packet identifier",
-        ))?;
-
         if value.filters.is_empty() {
             return Err(Error::new(
                 ErrorKind::Invalid,
@@ -88,7 +82,7 @@ impl<'a> Input<SubscribeBuilder<'a>> for Subscribe<'a> {
             .iter()
             .try_for_each(TopicFilter::validate_value)?;
 
-        Ok(pkid)
+        Ok(())
     }
 }
 impl<'a> Parsed for Subscribe<'a> {
@@ -119,7 +113,7 @@ impl<'a> Encode<SubscribeBuilder<'a>> for Subscribe<'a> {
     where
         W: std::io::Write,
     {
-        let pkid = Self::validate_value(value)?;
+        Self::validate_value(value)?;
 
         let rem_len = Self::encode_len(value)?;
 
@@ -127,7 +121,7 @@ impl<'a> Encode<SubscribeBuilder<'a>> for Subscribe<'a> {
             .remaining_length(rem_len)?
             .write_sync(writer)?;
 
-        written += PacketId::write_sync(writer, &pkid)?;
+        written += PacketId::write_sync(writer, &value.pkid)?;
 
         value.filters.iter().try_fold(written, |acc, filter| {
             TopicFilter::write_sync(writer, filter).map(|written| acc + written)
@@ -182,17 +176,19 @@ mod tests {
     #[test]
     fn subscribe_roundtrip() {
         let pkid = NonZero::try_from(10u16).unwrap();
-        let packet = SubscribeBuilder::new(&[
-            SubscribeFilter {
-                topic: "a/b",
-                qos: RequestedQos::AtLeastOnce,
-            },
-            SubscribeFilter {
-                topic: "c/d",
-                qos: RequestedQos::ExactlyOnce,
-            },
-        ])
-        .pkid(pkid);
+        let packet = SubscribeBuilder::new(
+            pkid,
+            &[
+                SubscribeFilter {
+                    topic: "a/b",
+                    qos: RequestedQos::AtLeastOnce,
+                },
+                SubscribeFilter {
+                    topic: "c/d",
+                    qos: RequestedQos::ExactlyOnce,
+                },
+            ],
+        );
 
         let mut buf = Vec::new();
 
@@ -212,11 +208,8 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_without_pkid_is_rejected() {
-        let packet = SubscribeBuilder::with_topic(&SubscribeFilter {
-            topic: "a/b",
-            qos: RequestedQos::AtLeastOnce,
-        });
+    fn subscribe_without_filters_is_rejected() {
+        let packet = SubscribeBuilder::new(NonZero::new(10).unwrap(), &[]);
 
         let mut buf = Vec::new();
 

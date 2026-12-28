@@ -9,7 +9,7 @@ use mcutt_sync::mcutt_packets::v3::Qos;
 use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
 use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_sync::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_sync::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_sync::{Receiver, Sender};
 use pretty_assertions::assert_eq;
@@ -97,10 +97,10 @@ fn mqtt_3_1_0_1_subscribe_before_connect_is_rejected() {
         let broker = MockBroker::new();
         let (client, mut peer) = broker.client();
 
-        let res = client.subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+        let res = client.subscribe(&[SubscribeFilter {
             topic: "a/b",
             qos: RequestedQos::AtMostOnce,
-        }));
+        }]);
 
         peer.assert_rejected(res, "SUBSCRIBE before CONNECT must be rejected");
     });
@@ -156,16 +156,6 @@ server_side! {
     fn mqtt_3_1_4_4_server_acknowledges_connect;
     /// [MQTT-3.1.4-5] The Server MUST NOT process data after a rejected CONNECT.
     fn mqtt_3_1_4_5_server_ignores_data_after_rejected_connect;
-}
-
-unsupported! {
-    "unsupported: the client has no session state",
-    /// [MQTT-3.1.2-4] With CleanSession 0 the Client MUST store the Session after disconnecting.
-    fn mqtt_3_1_2_4_client_stores_session;
-    /// [MQTT-3.1.2-6] With CleanSession 1 the Client MUST discard any previous Session.
-    fn mqtt_3_1_2_6_client_discards_session;
-    /// [MQTT-3.1.3-2] The ClientId MUST be used to identify the Session state.
-    fn mqtt_3_1_3_2_client_id_identifies_session;
 }
 
 /// [MQTT-3.1.2-3] The reserved flag in the CONNECT MUST be zero.
@@ -258,6 +248,18 @@ fn mqtt_3_1_2_14_will_set_twice_is_not_qos3() {
 #[test]
 fn mqtt_3_1_2_15_no_will_retain_zero() {
     let connect = capture_connect(clean);
+
+    assert_eq!(connect.flags & ConnectInfo::WILL_RETAIN, 0);
+}
+
+/// [MQTT-3.1.2-17] Setting the will again MUST NOT keep the Will Retain of the previous one.
+#[test]
+fn mqtt_3_1_2_17_will_set_twice_clears_retain() {
+    let connect = capture_connect(|| {
+        let mut b = with_will();
+        b.will("will/topic", b"will message", Qos::AtMostOnce, false);
+        b
+    });
 
     assert_eq!(connect.flags & ConnectInfo::WILL_RETAIN, 0);
 }

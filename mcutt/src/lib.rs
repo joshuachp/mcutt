@@ -5,6 +5,8 @@
 
 pub use mcutt_core;
 pub use mcutt_packets;
+#[cfg(feature = "alloc")]
+pub use mcutt_store;
 #[cfg(feature = "sync")]
 pub use mcutt_sync;
 #[cfg(feature = "tokio")]

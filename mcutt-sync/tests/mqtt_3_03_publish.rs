@@ -3,9 +3,9 @@
 #[macro_use]
 mod common;
 
-use mcutt_sync::Receiver;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+use mcutt_sync::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -13,11 +13,12 @@ use self::common::*;
 
 /// [MQTT-3.3.1-1] The DUP flag MUST be set to 1 when re-delivering a PUBLISH.
 #[rstest]
-#[case::qos1(PublishQos::AtLeastOnce { dup: true }, 1)]
-#[case::qos2(PublishQos::ExactlyOnce { dup: true }, 2)]
+#[case::qos1(PublishQos::AtLeastOnce { pkid: pkid(1), dup: true }, 1)]
+#[case::qos2(PublishQos::ExactlyOnce { pkid: pkid(1), dup: true }, 2)]
 fn mqtt_3_3_1_1_dup_flag_set_on_redelivery(#[case] qos: PublishQos, #[case] exp_qos: u8) {
     timed(move || {
         let (_broker, client, mut peer) = default_client();
+        assert_eq!(client.reserve_pkid().unwrap(), pkid(1));
 
         client
             .publish(PublishBuilder::new("a/b", b"payload").qos(qos))
@@ -32,11 +33,12 @@ fn mqtt_3_3_1_1_dup_flag_set_on_redelivery(#[case] qos: PublishQos, #[case] exp_
 
 /// [MQTT-3.3.1-1] The DUP flag MUST NOT be set on the first delivery.
 #[rstest]
-#[case::qos1(QOS1)]
-#[case::qos2(QOS2)]
+#[case::qos1(qos1(pkid(1)))]
+#[case::qos2(qos2(pkid(1)))]
 fn mqtt_3_3_1_1_dup_flag_unset_on_first_delivery(#[case] qos: PublishQos) {
     timed(move || {
         let (_broker, client, mut peer) = default_client();
+        assert_eq!(client.reserve_pkid().unwrap(), pkid(1));
 
         client
             .publish(PublishBuilder::new("a/b", b"payload").qos(qos))
@@ -70,7 +72,10 @@ fn mqtt_3_3_1_2_qos_reset_to_0_clears_dup() {
         let (_broker, client, mut peer) = default_client();
 
         let publish = PublishBuilder::new("a/b", b"payload")
-            .qos(PublishQos::AtLeastOnce { dup: true })
+            .qos(PublishQos::AtLeastOnce {
+                pkid: pkid(1),
+                dup: true,
+            })
             .qos(PublishQos::AtMostOnce);
 
         client.publish(publish).unwrap();
@@ -120,10 +125,7 @@ fn mqtt_3_3_2_1_topic_is_first_field() {
     timed(|| {
         let (_broker, client, mut peer) = default_client();
 
-        let pkid = client
-            .publish(PublishBuilder::new("a/b", b"payload").qos(QOS1))
-            .unwrap()
-            .expect("pkid");
+        let pkid = send_publish(&client, b"payload", qos1);
 
         let pkt = peer.expect_packet("PUBLISH");
         let mut c = pkt.cursor();
@@ -198,11 +200,7 @@ fn mqtt_3_6_1_1_pubrel_reserved_flags() {
     timed(|| {
         let (_broker, mut client, mut peer) = default_client();
 
-        let pkid = client
-            .publish(PublishBuilder::new("a/b", b"payload").qos(QOS2))
-            .unwrap()
-            .expect("pkid")
-            .get();
+        let pkid = send_publish(&client, b"payload", qos2).get();
         peer.expect_packet("PUBLISH");
 
         peer.send(&pubrec(pkid));

@@ -77,6 +77,15 @@ component_management:
         - type: project
           target: auto
         - type: patch
+    - component_id: "mcutt-store"
+      name: "mcutt-store"
+      paths:
+        - mcutt-store/src/**
+        - mcutt-store/src/*
+      statuses: # the core component has its own statuses
+        - type: project
+          target: auto
+        - type: patch
     - component_id: "mcutt-sync"
       name: "mcutt-sync"
       paths:

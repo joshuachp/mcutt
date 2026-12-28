@@ -65,6 +65,12 @@ impl<'b> ConnectBuilder<'b> {
         }
     }
 
+    /// Returns the client id.
+    #[must_use]
+    pub fn client_id(&self) -> &'b str {
+        self.client_id
+    }
+
     /// Sets the clean session flag for the connection.
     ///
     /// It's used to control the lifetime of the session state in the broker. Calling this function
@@ -73,6 +79,12 @@ impl<'b> ConnectBuilder<'b> {
         self.flags |= ConnectFlags::CLEAN_SESSION;
 
         self
+    }
+
+    /// Returns `true` if the clean session flag is set.
+    #[must_use]
+    pub fn is_clean_session(&self) -> bool {
+        self.flags.contains(ConnectFlags::CLEAN_SESSION)
     }
 
     /// Sets the keep alive for the connection
@@ -105,9 +117,7 @@ impl<'b> ConnectBuilder<'b> {
             Qos::ExactlyOnce => self.flags |= ConnectFlags::WILL_QOS_2,
         };
 
-        if retain {
-            self.flags |= ConnectFlags::WILL_RETAIN;
-        }
+        self.flags.set(ConnectFlags::WILL_RETAIN, retain);
 
         self
     }

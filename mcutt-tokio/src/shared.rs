@@ -5,13 +5,13 @@
 //! packet.
 
 use std::net::Shutdown;
-use std::num::NonZero;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mcutt_core::bytes::{Encode, Error, ErrorKind};
 use mcutt_packets::v3::ping::PingReq;
-use mcutt_packets::v3::publish::Response;
-use mcutt_session::{Inflight, Session, State, closed_error};
+use mcutt_packets::v3::publish::{Publish, Response};
+use mcutt_session::{Resend, Session, State, closed_error};
+use mcutt_store::Store;
 use socket2::SockRef;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -101,26 +101,31 @@ impl Queue {
 
 /// State to send the packets.
 #[derive(Debug)]
-pub(crate) struct Output {
+pub(crate) struct Output<T> {
     pub(crate) queue: Queue,
-    pub(crate) session: Session,
+    pub(crate) session: Session<T>,
     /// A packet was sent since the last keep alive tick.
     sent: bool,
 }
 
-impl Output {
-    /// Encodes a packet with a new packet identifier.
-    pub(crate) fn push_inflight<F>(
-        &mut self,
-        inflight: Inflight,
-        push: F,
-    ) -> Result<NonZero<u16>, Error>
+impl<T> Output<T> {
+    /// Encodes the next packet of the previous connection to send again, if the queue is empty.
+    ///
+    /// They are encoded one at a time, to not copy all the packets stored in memory.
+    fn fill(&mut self) -> Result<(), Error>
     where
-        F: FnOnce(&mut Queue, NonZero<u16>) -> Result<(), Error>,
+        T: Store,
     {
-        let queue = &mut self.queue;
+        let Self { queue, session, .. } = self;
 
-        self.session.send(inflight, |pkid| push(queue, pkid))
+        while queue.unwritten() == 0
+            && session.resend(|packet| match packet {
+                Resend::Publish(publish) => queue.push::<Publish, _>(&publish),
+                Resend::PubRel(response) => queue.push::<Response, _>(&response),
+            })?
+        {}
+
+        Ok(())
     }
 
     /// Encodes the response to a received packet, if any.
@@ -144,28 +149,42 @@ impl Output {
 
 /// State shared by the halves of a connection.
 #[derive(Debug)]
-pub(crate) struct Shared {
+pub(crate) struct Shared<T> {
     stream: TcpStream,
     state: watch::Sender<State>,
     /// Held while sending, so a packet is encoded only after the previous one was written.
     ///
     /// The responses sent by the reader don't wait for it.
     sending: tokio::sync::Mutex<()>,
-    output: Mutex<Output>,
+    output: Mutex<Output<T>>,
 }
 
-impl Shared {
-    pub(crate) fn new(stream: TcpStream) -> Self {
+impl<T> Shared<T> {
+    pub(crate) fn new(stream: TcpStream, store: T) -> Self
+    where
+        T: Store,
+    {
         Self {
             stream,
             state: watch::Sender::new(State::Init),
             sending: tokio::sync::Mutex::new(()),
             output: Mutex::new(Output {
                 queue: Queue::default(),
-                session: Session::new(),
+                session: Session::new(store),
                 sent: false,
             }),
         }
+    }
+
+    pub(crate) fn into_store(self) -> T
+    where
+        T: Store,
+    {
+        self.output
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .session
+            .into_store()
     }
 
     pub(crate) fn stream(&self) -> &TcpStream {
@@ -190,7 +209,7 @@ impl Shared {
         self.state.send_replace(State::Connected);
     }
 
-    pub(crate) fn output(&self) -> Result<MutexGuard<'_, Output>, Error> {
+    pub(crate) fn output(&self) -> Result<MutexGuard<'_, Output<T>>, Error> {
         self.output
             .lock()
             .map_err(|_| Error::new(ErrorKind::Invalid, "connection state poisoned"))
@@ -213,21 +232,32 @@ impl Shared {
     }
 
     /// Closes the Network Connection if the result is an error.
-    pub(crate) fn close_on_err<T>(&self, res: Result<T, Error>) -> Result<T, Error> {
+    pub(crate) fn close_on_err<O>(&self, res: Result<O, Error>) -> Result<O, Error> {
         res.inspect_err(|err| {
             warn!(%err, "closing the connection on error");
 
             self.close();
         })
     }
+}
 
+impl<T> Shared<T>
+where
+    T: Store,
+{
     /// Writes the queue without waiting, returning the bytes left.
+    ///
+    /// When it's empty, it continues with the next packet to send again. So all of them are written
+    /// before the ones that wait for the queue to be drained.
     ///
     /// There is at most one write, so the output is not locked for long with a big packet. The bytes
     /// left could be written immediately if the socket is still writable.
     ///
     /// The connection is closed on error, since a packet could be partially written.
-    fn write(&self, output: &mut Output) -> Result<usize, Error> {
+    fn write(&self, output: &mut Output<T>) -> Result<usize, Error> {
+        let res = output.fill();
+        self.close_on_err(res)?;
+
         let queue = &mut output.queue;
 
         if queue.unwritten() == 0 {
@@ -256,7 +286,7 @@ impl Shared {
             Err(error) => Err(Error::from_io(&error, "while writing")),
         };
 
-        self.close_on_err(res)?;
+        self.close_on_err(res.and_then(|()| output.fill()))?;
 
         Ok(output.queue.unwritten())
     }
@@ -267,9 +297,9 @@ impl Shared {
     }
 
     /// Encodes some packets and writes them without waiting, the bytes left will be written later.
-    pub(crate) fn push<T, F>(&self, push: F) -> Result<T, Error>
+    pub(crate) fn push<O, F>(&self, push: F) -> Result<O, Error>
     where
-        F: FnOnce(&mut Output) -> Result<T, Error>,
+        F: FnOnce(&mut Output<T>) -> Result<O, Error>,
     {
         let mut output = self.output()?;
 
@@ -316,9 +346,9 @@ impl Shared {
     }
 
     /// Encodes a packet, if the connection is still open.
-    pub(crate) fn commit<T, F>(&self, push: F) -> Result<T, Error>
+    pub(crate) fn commit<O, F>(&self, push: F) -> Result<O, Error>
     where
-        F: FnOnce(&mut Output) -> Result<T, Error>,
+        F: FnOnce(&mut Output<T>) -> Result<O, Error>,
     {
         self.push(|output| {
             self.state().ensure_connected()?;
@@ -328,9 +358,9 @@ impl Shared {
     }
 
     /// Encodes and sends a packet.
-    pub(crate) async fn send<T, F>(&self, push: F) -> Result<T, Error>
+    pub(crate) async fn send<O, F>(&self, push: F) -> Result<O, Error>
     where
-        F: FnOnce(&mut Output) -> Result<T, Error>,
+        F: FnOnce(&mut Output<T>) -> Result<O, Error>,
     {
         let _sending = self.start_send().await?;
 
@@ -344,10 +374,10 @@ impl Shared {
 
 /// Closes the connection when dropped.
 #[derive(Debug)]
-pub(crate) struct CloseGuard<'a>(Option<&'a Shared>);
+pub(crate) struct CloseGuard<'a, T>(Option<&'a Shared<T>>);
 
-impl<'a> CloseGuard<'a> {
-    pub(crate) fn new(shared: &'a Shared) -> Self {
+impl<'a, T> CloseGuard<'a, T> {
+    pub(crate) fn new(shared: &'a Shared<T>) -> Self {
         Self(Some(shared))
     }
 
@@ -357,7 +387,7 @@ impl<'a> CloseGuard<'a> {
     }
 }
 
-impl Drop for CloseGuard<'_> {
+impl<T> Drop for CloseGuard<'_, T> {
     fn drop(&mut self) {
         if let Some(shared) = self.0 {
             shared.close();

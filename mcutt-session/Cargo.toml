@@ -13,6 +13,7 @@ description = "State of an MQTT connection, without I/O, shared by the mcutt cli
 [dependencies]
 mcutt-core = { workspace = true, features = ["alloc"] }
 mcutt-packets = { workspace = true, features = ["alloc", "mqtt_3_1_1"] }
+mcutt-store = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
