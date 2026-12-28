@@ -10,11 +10,9 @@ extern crate alloc;
 
 use alloc::collections::VecDeque;
 use core::num::NonZero;
-use core::time::Duration;
 
 use mcutt_core::bytes::{Error, ErrorKind};
 use mcutt_packets::v3::Qos;
-use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::packet::Packet;
@@ -26,12 +24,14 @@ use tracing::warn;
 mod backoff;
 pub mod frame;
 mod incoming;
+mod liveness;
 mod options;
 
 use self::frame::SkippedPublish;
 use self::incoming::PendingAck;
 
 pub use self::backoff::Backoff;
+pub use self::liveness::Liveness;
 pub use self::options::Options;
 
 /// State of the MQTT connection.
@@ -92,15 +92,6 @@ impl State {
 #[must_use]
 pub fn closed_error() -> Error {
     Error::new(ErrorKind::Closed, "connection")
-}
-
-/// Returns how often to check if a PINGREQ must be sent, or [`None`] if the keep alive is disabled.
-///
-/// It's half of the keep alive. A PINGREQ is sent on a tick if no other packet was sent since the
-/// previous one, so the interval between packets never exceeds the keep alive [MQTT-3.1.2-23].
-#[must_use]
-pub fn ping_interval(keep_alive: KeepAlive) -> Option<Duration> {
-    keep_alive.is_enabled().then(|| keep_alive.read() / 2)
 }
 
 /// What to do with a received packet.

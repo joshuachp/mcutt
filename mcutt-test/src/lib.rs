@@ -216,6 +216,14 @@ impl MockPeer {
             .unwrap_or_else(|| panic!("expected {what} from the client, nothing was received"))
     }
 
+    /// Reads the next packet, that must be a PINGREQ for a keep alive of 1 second.
+    #[track_caller]
+    pub fn expect_ping(&mut self) {
+        let ping = self.next_packet_raw(Duration::from_millis(1500));
+
+        assert_eq!(ping.expect("PINGREQ").header, 0xC0);
+    }
+
     /// Asserts the client doesn't send any (non PINGREQ) packet.
     pub fn assert_no_packet(&mut self, timeout: Duration) {
         if let Some(pkt) = self.next_packet(timeout) {
@@ -274,6 +282,63 @@ impl MockPeer {
                 std::thread::sleep(interval);
             }
         });
+    }
+
+    /// Answers every PINGREQ from another thread, until the connection is closed.
+    ///
+    /// It returns how many there were.
+    pub fn answer_pings(mut self) -> std::thread::JoinHandle<usize> {
+        std::thread::spawn(move || {
+            let mut pings = 0;
+
+            while let Some(packet) = self.next_packet_raw(TEST_TIMEOUT) {
+                if packet.header == 0xC0 {
+                    pings += 1;
+                    self.send(&pingresp());
+                }
+            }
+
+            pings
+        })
+    }
+
+    /// Writes some bytes at a time from another thread.
+    pub fn send_slowly(
+        mut self,
+        bytes: Vec<u8>,
+        chunk: usize,
+        interval: Duration,
+    ) -> std::thread::JoinHandle<Self> {
+        std::thread::spawn(move || {
+            for chunk in bytes.chunks(chunk) {
+                self.send(chunk);
+                std::thread::sleep(interval);
+            }
+
+            self
+        })
+    }
+
+    /// Reads and discards some bytes at a time from another thread, until they are the total.
+    pub fn read_slowly(
+        mut self,
+        total: usize,
+        chunk: usize,
+        interval: Duration,
+    ) -> std::thread::JoinHandle<Self> {
+        std::thread::spawn(move || {
+            let mut buf = vec![0; chunk];
+            let mut read = 0;
+
+            while read < total {
+                let len = chunk.min(total - read);
+                self.stream.read_exact(&mut buf[..len]).expect("read bytes");
+                read += len;
+                std::thread::sleep(interval);
+            }
+
+            self
+        })
     }
 
     /// Closes the server side of the connection.

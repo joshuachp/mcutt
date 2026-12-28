@@ -87,7 +87,14 @@ impl<'b> ConnectBuilder<'b> {
         self.flags.contains(ConnectFlags::CLEAN_SESSION)
     }
 
-    /// Sets the keep alive for the connection
+    /// Sets the keep alive for the connection.
+    ///
+    /// It's the longest interval between two packets sent by the client, that sends a PINGREQ when
+    /// needed. The clients also use it to detect a dead connection: it's lost if nothing is received
+    /// for a whole keep alive after a PINGREQ, so at most after about twice this value.
+    ///
+    /// It should be longer than the time to send the data buffered by the operating system, since
+    /// the PINGREQ is sent after it. With `0` it's disabled, and a dead connection is not detected.
     pub fn keepalive(mut self, keepalive: KeepAlive) -> Self {
         self.keepalive = keepalive;
 

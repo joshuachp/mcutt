@@ -26,7 +26,7 @@ use mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_session::frame::{Frame, FrameBuffer};
-use mcutt_session::{Resend, Session, State, closed_error, ping_interval};
+use mcutt_session::{Liveness, Resend, Session, State, closed_error};
 use mcutt_store::{MemoryStore, Store};
 
 use self::semaphore::{Permit, ReaderGuard, Semaphore};
@@ -65,7 +65,9 @@ mod writer;
 /// # Lost connection
 ///
 /// The connection is lost when [`Receiver::recv`] returns an I/O error or a protocol violation, or
-/// if a packet can't be written. Until the client [reconnects](ReaderHalf::reconnect):
+/// if a packet can't be written. It's also lost if the Server stops answering for a whole
+/// [keep alive](ConnectBuilder::keepalive), but only while calling [`Receiver::recv`]. Until the
+/// client [reconnects](ReaderHalf::reconnect):
 ///
 /// - A PUBLISH with QoS 1 or 2 is stored, and it's sent after the reconnection.
 /// - The other packets can't be sent, it's an error with [`ErrorKind::Closed`].
@@ -162,6 +164,9 @@ pub trait Receiver {
     ///
     /// On any other error the Network Connection is closed. Use [`ReaderHalf::reconnect`] or
     /// [`Connection::reconnect`] to open a new one.
+    ///
+    /// If nothing is received for a whole [keep alive](ConnectBuilder::keepalive) after a PINGREQ,
+    /// the connection is dead and the error is a [`TimedOut`](std::io::ErrorKind::TimedOut) one.
     fn recv(&mut self) -> Result<Packet<'_>, Error>;
 }
 
@@ -714,9 +719,9 @@ impl<W, T> Shared<W, T>
 where
     for<'a> &'a W: Write,
 {
-    /// Sends a PING packet if no other packet was sent since the last tick.
+    /// Sends a PINGREQ packet, if the connection is open.
     #[instrument(skip_all)]
-    fn handle_ping(&self) -> Result<(), Error>
+    fn ping(&self) -> Result<(), Error>
     where
         W: ShutdownStream,
     {
@@ -724,18 +729,10 @@ where
             return Ok(());
         }
 
-        if self.sent_flag.swap(false, Ordering::AcqRel) {
-            trace!("control packet already sent");
-
-            return Ok(());
-        }
-
-        trace!("sending ping");
-
         // The PINGREQ is a sent packet too, it sets the flag
         self.write_packet::<PingReq, _>(&())?;
 
-        debug!("PING packet sent");
+        debug!("PINGREQ packet sent");
 
         Ok(())
     }
@@ -1046,6 +1043,8 @@ pub struct ReaderHalf<R, T = MemoryStore> {
     poll: mio::Poll,
     events: mio::Events,
     timer: Timer,
+    /// Detects a dead connection, if the keep alive is enabled.
+    liveness: Option<Liveness<Instant>>,
     buf: FrameBuffer,
     inner: R,
     shared: Arc<Shared<R, T>>,
@@ -1067,6 +1066,7 @@ impl<R, T> ReaderHalf<R, T> {
             buf,
             inner: reader,
             timer,
+            liveness: None,
             poll,
             events: mio::Events::with_capacity(128),
             _guard: ReaderGuard(Arc::clone(&shared.inflight)),
@@ -1085,11 +1085,13 @@ impl<R, T> ReaderHalf<R, T> {
         Arc::into_inner(self.shared).map(Shared::into_store)
     }
 
-    /// Arms the keep alive timer, see [`ping_interval`].
+    /// Starts the keep alive, see [`Liveness`].
     #[instrument(skip(self))]
     fn set_keep_alive(&mut self, keep_alive: KeepAlive) -> Result<(), Error> {
+        self.liveness = Liveness::new(keep_alive);
+
         self.timer
-            .set(ping_interval(keep_alive))
+            .set(self.liveness.as_ref().map(Liveness::interval))
             .map_err(|error| Error::from_io(&error, "while setting interval time"))
     }
 
@@ -1131,9 +1133,64 @@ impl<R, T> ReaderHalf<R, T> {
             }
 
             self.buf.advance(read);
+
+            if let Some(liveness) = &mut self.liveness {
+                liveness.progress();
+            }
         }
 
         Ok(())
+    }
+
+    /// Sends the PINGREQ if it's needed after a tick of the timer.
+    fn handle_tick(&mut self) -> Result<(), Error>
+    where
+        R: ShutdownStream,
+        for<'a> &'a R: Write,
+    {
+        let Some(liveness) = &mut self.liveness else {
+            return Ok(());
+        };
+
+        if liveness.tick(self.shared.sent_flag.swap(false, Ordering::AcqRel)) {
+            self.shared.ping()?;
+            // After the write, since it could wait for another one
+            liveness.pinged(Instant::now());
+        }
+
+        Ok(())
+    }
+
+    /// Checks if a packet can still arrive, returning how long to wait for it.
+    ///
+    /// It must be called when there is nothing to read.
+    fn time_left(&self, deadline: Option<Instant>) -> Result<Duration, Error> {
+        const POLL: Duration = Duration::from_millis(100);
+
+        let answer = self.liveness.as_ref().and_then(Liveness::deadline);
+        let mut wait = POLL;
+
+        for (deadline, msg) in [
+            (deadline, "while waiting for a packet"),
+            (answer, "the server didn't answer the PINGREQ"),
+        ] {
+            let Some(deadline) = deadline else {
+                continue;
+            };
+
+            let left = deadline.saturating_duration_since(Instant::now());
+
+            if left.is_zero() {
+                return Err(Error::new(
+                    ErrorKind::StdIo(std::io::ErrorKind::TimedOut),
+                    msg,
+                ));
+            }
+
+            wait = wait.min(left);
+        }
+
+        Ok(wait)
     }
 
     /// Waits for the next packet, sending the PINGREQ when the timer ticks.
@@ -1142,7 +1199,8 @@ impl<R, T> ReaderHalf<R, T> {
     /// [`WouldBlock`](std::io::ErrorKind::WouldBlock), so both the timer and the socket are always
     /// read before polling.
     ///
-    /// It's an error if there is no packet before the deadline.
+    /// It's an error if there is no packet before the deadline, or if the Server doesn't answer the
+    /// PINGREQ.
     fn poll_event(&mut self, deadline: Option<Instant>) -> Result<(), Error>
     where
         R: Read + ShutdownStream,
@@ -1158,7 +1216,7 @@ impl<R, T> ReaderHalf<R, T> {
             if expired {
                 debug!("timer checking for ping");
 
-                self.shared.handle_ping()?;
+                self.handle_tick()?;
             }
 
             match self.read() {
@@ -1167,20 +1225,8 @@ impl<R, T> ReaderHalf<R, T> {
                 Err(err) => return Err(err),
             }
 
-            let mut wait = Duration::from_millis(100);
-
-            if let Some(deadline) = deadline {
-                let left = deadline.saturating_duration_since(Instant::now());
-
-                if left.is_zero() {
-                    return Err(Error::new(
-                        ErrorKind::StdIo(std::io::ErrorKind::TimedOut),
-                        "while waiting for a packet",
-                    ));
-                }
-
-                wait = wait.min(left);
-            }
+            // Only after reading, the answer could already be in the socket
+            let wait = self.time_left(deadline)?;
 
             self.poll
                 .poll(&mut self.events, Some(wait))
@@ -1251,6 +1297,7 @@ where
         self.register()?;
 
         self.buf.reset();
+        self.liveness = None;
 
         // Until the CONNACK, discarding a previous tick
         self.timer

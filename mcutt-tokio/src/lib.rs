@@ -4,7 +4,8 @@
 //! receive from different ones.
 //!
 //! No task is spawned by the client: the packets are read, and the PINGREQ for the keep alive are
-//! sent, only while [`Receiver::recv`] is polled.
+//! sent, only while [`Receiver::recv`] is polled. This is also needed to detect that the Server
+//! doesn't answer anymore.
 //!
 //! The runtime must have both the I/O and time drivers enabled.
 
@@ -23,7 +24,6 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, instrument, trace, warn};
 
 use mcutt_core::bytes::{Decode, Error, ErrorKind};
-use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::packet::Packet;
@@ -34,7 +34,7 @@ use mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_session::frame::{Frame, FrameBuffer};
-use mcutt_session::{Session, State, closed_error, ping_interval};
+use mcutt_session::{Liveness, Session, State, closed_error};
 use mcutt_store::{MemoryStore, Store};
 
 use self::shared::{LoseGuard, Output, Shared};
@@ -75,7 +75,9 @@ const MAX_RESPONSES: usize = 64 * 1024;
 /// # Lost connection
 ///
 /// The connection is lost when [`Receiver::recv`] returns an I/O error or a protocol violation, or
-/// if a packet can't be written. Until the client [reconnects](ReaderHalf::reconnect):
+/// if a packet can't be written. It's also lost if the Server stops answering for a whole
+/// [keep alive](ConnectBuilder::keepalive), but only while calling [`Receiver::recv`]. Until the
+/// client [reconnects](ReaderHalf::reconnect):
 ///
 /// - A PUBLISH with QoS 1 or 2 is stored, and it's sent after the reconnection.
 /// - The other packets can't be sent, it's an error with [`ErrorKind::Closed`].
@@ -186,6 +188,9 @@ pub trait Receiver {
     ///
     /// On any other error the Network Connection is closed. Use [`ReaderHalf::reconnect`] or
     /// [`Connection::reconnect`] to open a new one.
+    ///
+    /// If nothing is received for a whole [keep alive](ConnectBuilder::keepalive) after a PINGREQ,
+    /// the connection is dead and the error is a [`TimedOut`](std::io::ErrorKind::TimedOut) one.
     ///
     /// It must be polled for the Client to send the PINGREQ packets for the keep alive.
     ///
@@ -552,7 +557,9 @@ pub struct ReaderHalf<T = MemoryStore> {
     /// The current socket, replaced only by the reader.
     stream: Arc<TcpStream>,
     buf: FrameBuffer,
-    /// Timer for the PINGREQ, see [`ping_interval`].
+    /// Ticks when a PINGREQ could be needed, see [`Liveness::interval`].
+    ///
+    /// It's [`None`] before the CONNACK, or if the keep alive is disabled.
     keep_alive: Option<Interval>,
     /// PUBLISH in flight over [`Options::max_inflight`], they were in the store when it was created.
     over_limit: usize,
@@ -564,6 +571,7 @@ pub struct ReaderHalf<T = MemoryStore> {
 /// Reason the reader was woken up.
 enum Event {
     Tick,
+    Deadline,
     Writable(std::io::Result<()>),
     Readable(std::io::Result<()>),
 }
@@ -580,15 +588,20 @@ where
         Arc::into_inner(self.shared).map(Shared::into_store)
     }
 
-    /// Starts the keep alive timer.
-    fn set_keep_alive(&mut self, keep_alive: KeepAlive) {
-        self.keep_alive = ping_interval(keep_alive).map(|period| {
-            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
-            // Only one PINGREQ is needed if the application didn't call `recv` for a while
-            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    /// Checks if the Server answered after the deadline, otherwise the connection is dead.
+    fn handle_deadline(&mut self) -> Result<(), Error> {
+        // The answer could be in the socket, if the application didn't call `recv` for a while
+        self.try_read()?;
 
-            interval
-        });
+        // Only the reader starts to wait again, so it's the same deadline if it's still there
+        if self.shared.output()?.deadline().is_some() {
+            return Err(Error::new(
+                ErrorKind::StdIo(std::io::ErrorKind::TimedOut),
+                "the server didn't answer the PINGREQ",
+            ));
+        }
+
+        Ok(())
     }
 
     /// Reads until the packet in the buffer is complete.
@@ -603,18 +616,22 @@ where
 
         // The next packet could already be in the buffer, and the loop would never check the timer
         if ticked(&mut self.keep_alive).await {
-            self.shared.push(|output| output.ping())?;
+            self.shared.push(Output::tick)?;
         }
 
         while self.buf.unfilled()?.is_some() {
-            let (unwritten, responses) = {
+            let (unwritten, responses, deadline) = {
                 let output = self.shared.output()?;
 
-                (output.queue.unwritten(), output.queue.responses())
+                (
+                    output.queue.unwritten(),
+                    output.queue.responses(),
+                    output.deadline(),
+                )
             };
 
             // The timer is checked before the socket, so the ping is sent even if there is always
-            // data to read
+            // data to read. The deadline is after it, since any data is an answer.
             let event = tokio::select! {
                 biased;
 
@@ -624,10 +641,12 @@ where
                 res = self.stream.readable(), if responses < MAX_RESPONSES => {
                     Event::Readable(res)
                 }
+                () = wait_until(deadline) => Event::Deadline,
             };
 
             match event {
-                Event::Tick => self.shared.push(|output| output.ping())?,
+                Event::Tick => self.shared.push(Output::tick)?,
+                Event::Deadline => self.handle_deadline()?,
                 Event::Writable(res) => {
                     res.map_err(|error| Error::from_io(&error, "while waiting to write"))?;
 
@@ -646,6 +665,8 @@ where
 
     /// Reads the bytes available for the current packet, without waiting.
     fn try_read(&mut self) -> Result<(), Error> {
+        let mut received = false;
+
         while let Some(space) = self.buf.unfilled()? {
             match self.stream.try_read(space) {
                 Ok(0) => {
@@ -654,11 +675,18 @@ where
                         "while reading",
                     ));
                 }
-                Ok(read) => self.buf.advance(read),
+                Ok(read) => {
+                    self.buf.advance(read);
+                    received = true;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(Error::from_io(&error, "while reading")),
             }
+        }
+
+        if received {
+            self.shared.output()?.progress();
         }
 
         Ok(())
@@ -694,10 +722,18 @@ where
         }
 
         // Send the PINGREQ in time for the keep alive [MQTT-3.1.2-23]
-        self.set_keep_alive(connect.get_keepalive());
+        let liveness = Liveness::new(connect.get_keepalive());
+        self.keep_alive = liveness.as_ref().map(|liveness| {
+            let period = liveness.interval();
+            let mut interval = tokio::time::interval_at(Instant::now() + period, period);
+            // Only one PINGREQ is needed if the application didn't call `recv` for a while
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+            interval
+        });
 
         // Starts to send the packets stored, without waiting for all of them
-        let discarded = shared.finish_connect(epoch, connect, &connack)?;
+        let discarded = shared.finish_connect(epoch, connect, &connack, liveness)?;
         self.free_slots(discarded);
 
         guard.disarm();
@@ -781,6 +817,14 @@ async fn tick(interval: &mut Option<Interval>) {
         Some(interval) => {
             interval.tick().await;
         }
+        None => std::future::pending().await,
+    }
+}
+
+/// Waits until the deadline, forever if there is none.
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
 }

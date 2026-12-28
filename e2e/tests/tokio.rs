@@ -747,3 +747,46 @@ async fn reconnects_with_a_clean_session() -> eyre::Result<()> {
     })
     .await
 }
+
+/// The network is lost without closing the connection, only the missing PINGRESP detects it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn reconnects_after_losing_the_network() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("frozen");
+        let proxy = Proxy::start()?;
+        let options = TestClient::builder("frozen").keep_alive(1);
+        let persistent = options.clone().persistent_session().proxy(&proxy);
+
+        let mut publisher = TestClient::connect("frozen-publisher").await?;
+        let mut client = TestClient::connect_with(&persistent).await?;
+        client
+            .subscribe(&[(&topic, RequestedQos::ExactlyOnce)])
+            .await?;
+
+        for round in 0..2 {
+            proxy.freeze();
+            publisher
+                .publish(&topic, &[round], Qos::ExactlyOnce)
+                .await?;
+
+            let start = Instant::now();
+            assert!(client.recv_event().await.is_err());
+            assert!(start.elapsed() < Duration::from_secs(4));
+
+            client.reconnect(&persistent).await?;
+            assert!(client.session_present());
+            assert_eq!(
+                client.recv_message().await?,
+                Message::new(topic.as_str(), [round], Qos::ExactlyOnce)
+            );
+        }
+
+        client.disconnect().await?;
+        publisher.disconnect().await?;
+
+        // Removes the session from the broker
+        TestClient::connect_with(&options).await?.disconnect().await
+    })
+    .await
+}

@@ -15,11 +15,12 @@ use mcutt_packets::v3::disconnect::Disconnect;
 use mcutt_packets::v3::ping::PingReq;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::publish::{Publish, Response};
-use mcutt_session::{Options, Resend, Session, State, closed_error};
+use mcutt_session::{Liveness, Options, Resend, Session, State, closed_error};
 use mcutt_store::Store;
 use socket2::SockRef;
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
 /// Capacity of the queue that is kept after all the bytes are written.
@@ -134,6 +135,10 @@ pub(crate) struct Output<T> {
     pub(crate) session: Session<T>,
     /// A packet was sent since the last keep alive tick.
     sent: bool,
+    /// The socket was full on the last write.
+    blocked: bool,
+    /// Detects a dead connection. It's [`None`] before the CONNACK, or if the keep alive is disabled.
+    liveness: Option<Liveness<Instant>>,
 }
 
 impl<T> Output<T> {
@@ -169,17 +174,41 @@ impl<T> Output<T> {
         response.map_or(Ok(()), |response| self.queue.respond(response))
     }
 
-    /// Encodes a PINGREQ if no other packet was sent since the last tick.
-    pub(crate) fn ping(&mut self) -> Result<(), Error> {
-        if std::mem::take(&mut self.sent) || self.queue.unwritten() > 0 {
-            trace!("control packet already sent");
+    /// The Server is alive, see [`Liveness::progress`].
+    pub(crate) fn progress(&mut self) {
+        if let Some(liveness) = &mut self.liveness {
+            liveness.progress();
+        }
+    }
+
+    /// Returns when the connection is dead, see [`Liveness::deadline`].
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.liveness.as_ref().and_then(Liveness::deadline)
+    }
+
+    /// Encodes a PINGREQ if it's needed after a tick of the keep alive.
+    pub(crate) fn tick(&mut self) -> Result<(), Error> {
+        let Some(liveness) = &mut self.liveness else {
+            return Ok(());
+        };
+
+        if !liveness.tick(std::mem::take(&mut self.sent)) {
+            trace!("PINGREQ not needed");
 
             return Ok(());
         }
 
-        debug!("sending PINGREQ");
+        // Otherwise there are already bytes to write. The Server must read them, or the connection is
+        // dead like without an answer.
+        if self.queue.unwritten() == 0 {
+            debug!("sending PINGREQ");
 
-        self.queue.push::<PingReq, _>(&())
+            self.queue.push::<PingReq, _>(&())?;
+        }
+
+        liveness.pinged(Instant::now());
+
+        Ok(())
     }
 }
 
@@ -218,6 +247,8 @@ impl<T> Shared<T> {
                 queue: Queue::default(),
                 session,
                 sent: false,
+                blocked: false,
+                liveness: None,
             }),
             options,
             inflight: Semaphore::new(options.get_max_inflight().get().into()),
@@ -355,12 +386,15 @@ where
             Ok(written) => {
                 queue.advance(written);
                 output.sent = true;
+
+                // The Server is reading only if the socket was full. Otherwise the bytes are just
+                // buffered by the operating system, also if the connection is dead.
+                if std::mem::take(&mut output.blocked) {
+                    output.progress();
+                }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => output.blocked = true,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(Error::from_io(&error, "while writing")),
         }
 
@@ -475,6 +509,8 @@ where
         output.session.reset()?;
         output.queue = queue;
         output.sent = false;
+        output.blocked = false;
+        output.liveness = None;
         if let Some(stream) = stream {
             output.stream = stream;
         }
@@ -489,17 +525,21 @@ where
 
     /// Updates the session for the CONNACK, and starts to send the packets stored.
     ///
+    /// The liveness is the one of the new connection.
+    ///
     /// Returns how many PUBLISH in flight were discarded.
     pub(crate) fn finish_connect(
         &self,
         epoch: u64,
         connect: &ConnectBuilder<'_>,
         connack: &ConnAck,
+        liveness: Option<Liveness<Instant>>,
     ) -> Result<usize, Error> {
         let mut output = self.output()?;
         self.status().ensure_open(epoch)?;
 
         let discarded = output.session.connected(connect, connack)?;
+        output.liveness = liveness;
 
         // With the same lock, so a PUBLISH is either stored before or sent after the ones stored
         self.set_state(State::Connected);

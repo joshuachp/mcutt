@@ -652,3 +652,41 @@ fn reconnects_with_a_clean_session() -> eyre::Result<()> {
         publisher.disconnect()
     })
 }
+
+/// The network is lost without closing the connection, only the missing PINGRESP detects it.
+#[test]
+#[ignore = "requires the MQTT broker"]
+fn reconnects_after_losing_the_network() -> eyre::Result<()> {
+    timed(|| {
+        let topic = unique_topic("frozen");
+        let proxy = Proxy::start()?;
+        let options = TestClient::builder("frozen").keep_alive(1);
+        let persistent = options.clone().persistent_session().proxy(&proxy);
+
+        let mut publisher = TestClient::connect("frozen-publisher")?;
+        let mut client = TestClient::connect_with(&persistent)?;
+        client.subscribe(&[(&topic, RequestedQos::ExactlyOnce)])?;
+
+        for round in 0..2 {
+            proxy.freeze();
+            publisher.publish(&topic, &[round], Qos::ExactlyOnce)?;
+
+            let start = Instant::now();
+            assert!(client.recv_event().is_err());
+            assert!(start.elapsed() < Duration::from_secs(4));
+
+            client.reconnect(&persistent)?;
+            assert!(client.session_present());
+            assert_eq!(
+                client.recv_message()?,
+                Message::new(topic.as_str(), [round], Qos::ExactlyOnce)
+            );
+        }
+
+        client.disconnect()?;
+        publisher.disconnect()?;
+
+        // Removes the session from the broker
+        TestClient::connect_with(&options)?.disconnect()
+    })
+}

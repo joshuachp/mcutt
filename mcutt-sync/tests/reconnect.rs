@@ -620,15 +620,14 @@ fn keep_alive_after_reconnecting() {
 
         let connect = persistent().keepalive(KeepAlive::from(1));
         let mut peer = reconnect!(broker, client, connect, true);
-        let recv = std::thread::spawn(move || client.recv().map(drop));
+        let recv = std::thread::spawn(move || (0..2).all(|_| client.recv().is_ok()));
 
         for _ in 0..2 {
-            let ping = peer.next_packet_raw(Duration::from_millis(1500));
-            assert_eq!(ping.expect("PINGREQ").header, 0xC0);
+            peer.expect_ping();
+            peer.send(&pingresp());
         }
 
-        peer.send(&pingresp());
-        recv.join().unwrap().unwrap();
+        assert!(recv.join().unwrap());
     });
 }
 

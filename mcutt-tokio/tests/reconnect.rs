@@ -637,15 +637,18 @@ fn keep_alive_after_reconnecting() {
 
         let connect = persistent().keepalive(KeepAlive::from(1));
         let mut peer = reconnect!(broker, client, connect, true);
-        let recv = tokio::spawn(async move { client.recv().await.map(drop) });
+        let recv = tokio::spawn(async move {
+            for _ in 0..2 {
+                client.recv().await.unwrap();
+            }
+        });
 
         for _ in 0..2 {
-            let ping = peer.next_packet_raw(Duration::from_millis(1500));
-            assert_eq!(ping.expect("PINGREQ").header, 0xC0);
+            peer.expect_ping();
+            peer.send(&pingresp());
         }
 
-        peer.send(&pingresp());
-        recv.await.unwrap().unwrap();
+        recv.await.unwrap();
     });
 }
 
