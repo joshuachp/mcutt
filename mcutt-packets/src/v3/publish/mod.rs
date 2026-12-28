@@ -135,13 +135,15 @@ impl Encode<PublishAck> for PublishAck {
     }
 }
 
-/// Packet the Client sends automatically in the QoS 2 flow.
+/// Packet the Client sends automatically, to respond to a received one.
 ///
 /// The other acknowledgements are sent by the application, see [`PublishAck`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Response {
-    /// PUBREC for a duplicate PUBLISH.
+    /// PUBACK for a PUBLISH that is not delivered to the application.
+    PubAck(NonZero<u16>),
+    /// PUBREC for a PUBLISH that is not delivered to the application, like a duplicate.
     PubRec(NonZero<u16>),
     /// PUBREL for a received PUBREC.
     PubRel(NonZero<u16>),
@@ -154,7 +156,10 @@ impl Response {
     #[must_use]
     pub fn pkid(&self) -> NonZero<u16> {
         match self {
-            Response::PubRec(pkid) | Response::PubRel(pkid) | Response::PubComp(pkid) => *pkid,
+            Response::PubAck(pkid)
+            | Response::PubRec(pkid)
+            | Response::PubRel(pkid)
+            | Response::PubComp(pkid) => *pkid,
         }
     }
 }
@@ -178,6 +183,7 @@ impl Encode<Response> for Response {
         W: std::io::Write,
     {
         match value {
+            Response::PubAck(pkid) => ack::PubAck::write_sync(writer, pkid),
             Response::PubRec(pkid) => rec::PubRec::write_sync(writer, pkid),
             Response::PubRel(pkid) => rel::PubRel::write_sync(writer, pkid),
             Response::PubComp(pkid) => comp::PubComp::write_sync(writer, pkid),
@@ -201,13 +207,6 @@ impl<'a> Input<PublishBuilder<'a>> for Publish<'a> {
     type Validated = ();
 
     fn validate_value(value: &PublishBuilder<'a>) -> Result<Self::Validated, Error> {
-        if value.needs_pkid() != value.pkid.is_some() {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "PUBLISH must have a packet identifier only for QoS 1 and 2",
-            ));
-        }
-
         MqttStr::validate_value(value.topic)?;
 
         validate_topic_name(value.topic)
@@ -232,7 +231,7 @@ impl<'a> Encode<PublishBuilder<'a>> for Publish<'a> {
     fn encode_len(value: &PublishBuilder<'a>) -> Result<usize, Error> {
         let mut len = MqttStr::encode_len(value.topic)?;
 
-        if let Some(pkid) = &value.pkid {
+        if let Some(pkid) = &value.pkid() {
             let packet_id = PacketId::encode_len(pkid)?;
 
             len = len
@@ -253,15 +252,14 @@ impl<'a> Encode<PublishBuilder<'a>> for Publish<'a> {
 
         let rem_len = Self::encode_len(value)?;
 
-        // TODO: Set appropriate flags from builder
-        let mut written = FixedHeaderBuilder::with_flags(ControlPacketType::Publish, value.flags)
+        let mut written = FixedHeaderBuilder::with_flags(ControlPacketType::Publish, value.flags())
             .remaining_length(rem_len)?
             .write_sync(writer)?;
 
         // Already validated
         written += Buff::write_sync(writer, value.topic.as_bytes())?;
 
-        if let Some(pkid) = &value.pkid {
+        if let Some(pkid) = &value.pkid() {
             written += PacketId::write_sync(writer, pkid)?;
         }
 
@@ -326,9 +324,8 @@ mod tests {
     #[test]
     fn should_encode_and_decode_publish() {
         let pkid = NonZero::new(10).unwrap();
-        let publish = PublishBuilder::new("a/b", &[42])
-            .qos(PublishQos::AtLeastOnce { dup: true })
-            .pkid(pkid);
+        let publish =
+            PublishBuilder::new("a/b", &[42]).qos(PublishQos::AtLeastOnce { pkid, dup: true });
 
         let mut buf = Vec::new();
 
@@ -371,23 +368,24 @@ mod tests {
     }
 
     #[test]
-    fn publish_pkid_must_match_qos() {
-        let mut buf = Vec::new();
+    fn publish_flags_and_pkid_match_qos() {
+        let pkid = NonZero::new(10).unwrap();
 
-        let without = PublishBuilder::new("a/b", &[42]).qos(PublishQos::AtLeastOnce { dup: false });
-        let err = Publish::write_sync(&mut buf, &without).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Invalid);
+        for (qos, header, len) in [
+            (PublishQos::AtMostOnce, 0x31, 6),
+            (PublishQos::AtLeastOnce { pkid, dup: false }, 0x33, 8),
+            (PublishQos::ExactlyOnce { pkid, dup: true }, 0x3D, 8),
+        ] {
+            let publish = PublishBuilder::new("a/b", &[42]).retain().qos(qos);
 
-        let qos0 = PublishBuilder::new("a/b", &[42]).pkid(NonZero::new(1).unwrap());
-        let err = Publish::write_sync(&mut buf, &qos0).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Invalid);
+            let mut buf = Vec::new();
+            Publish::write_sync(&mut buf, &publish).unwrap();
 
-        assert!(buf.is_empty());
+            assert_eq!(buf[..2], [header, len]);
 
-        // QoS 0 clears the packet identifier
-        let cleared = qos0
-            .qos(PublishQos::AtLeastOnce { dup: false })
-            .qos(PublishQos::AtMostOnce);
-        Publish::write_sync(&mut buf, &cleared).unwrap();
+            let res = Publish::consume(&buf).unwrap();
+            assert_eq!(res.pkid().map(PacketId::read), qos.pkid());
+            assert_eq!(res.qos(), qos.level());
+        }
     }
 }

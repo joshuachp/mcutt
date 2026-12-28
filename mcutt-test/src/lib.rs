@@ -269,10 +269,14 @@ enum ReadError {
 }
 
 /// QoS 1 for a first delivery.
-pub const QOS1: PublishQos = PublishQos::AtLeastOnce { dup: false };
+pub fn qos1(pkid: NonZero<u16>) -> PublishQos {
+    PublishQos::AtLeastOnce { pkid, dup: false }
+}
 
 /// QoS 2 for a first delivery.
-pub const QOS2: PublishQos = PublishQos::ExactlyOnce { dup: false };
+pub fn qos2(pkid: NonZero<u16>) -> PublishQos {
+    PublishQos::ExactlyOnce { pkid, dup: false }
+}
 
 /// Packet received from the client.
 #[derive(Clone, PartialEq, Eq)]

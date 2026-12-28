@@ -13,7 +13,7 @@ description = "mcutt is a simple and transport agnostic MQTT v3.1 client library
 [features]
 default = ["sync"]
 # Enable the std and deps alloc features
-alloc = ["mcutt-core/alloc", "mcutt-packets/alloc"]
+alloc = ["mcutt-core/alloc", "mcutt-packets/alloc", "dep:mcutt-store"]
 # Enable the std system features
 std = ["alloc", "mcutt-core/std", "mcutt-packets/std"]
 # Enables the std sync client using the std lib sockets
@@ -24,5 +24,6 @@ tokio = ["std", "dep:mcutt-tokio"]
 [dependencies]
 mcutt-core = { workspace = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
+mcutt-store = { workspace = true, optional = true }
 mcutt-sync = { workspace = true, optional = true }
 mcutt-tokio = { workspace = true, optional = true }

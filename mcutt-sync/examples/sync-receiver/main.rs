@@ -3,7 +3,7 @@ use std::time::Duration;
 use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
 use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
-use mcutt_sync::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_sync::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_sync::{Connection, Receiver, Sender};
 use tracing::debug;
@@ -33,10 +33,10 @@ fn main() -> color_eyre::Result<()> {
 
     debug!(%connack);
 
-    connection.subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+    connection.subscribe(&[SubscribeFilter {
         topic: "interval/seconds",
         qos: RequestedQos::AtLeastOnce,
-    }))?;
+    }])?;
 
     loop {
         let ack = match connection.recv()? {

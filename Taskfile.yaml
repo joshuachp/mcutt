@@ -10,7 +10,7 @@ set: [errexit, nounset, pipefail]
 
 vars:
   MAIN_CRATE: "mcutt"
-  CRATES: "mcutt-core mcutt-packets mcutt-session mcutt-sync mcutt-tokio mcutt"
+  CRATES: "mcutt-core mcutt-packets mcutt-store mcutt-session mcutt-sync mcutt-tokio mcutt"
   MSRV: 1.88
 
 env:

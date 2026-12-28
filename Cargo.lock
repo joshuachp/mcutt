@@ -490,6 +490,7 @@ version = "0.1.0-init1"
 dependencies = [
  "mcutt-core",
  "mcutt-packets",
+ "mcutt-store",
  "mcutt-sync",
  "mcutt-tokio",
 ]
@@ -522,8 +523,18 @@ version = "0.1.0-init1"
 dependencies = [
  "mcutt-core",
  "mcutt-packets",
+ "mcutt-store",
  "pretty_assertions",
  "tracing",
+]
+
+[[package]]
+name = "mcutt-store"
+version = "0.1.0-init1"
+dependencies = [
+ "mcutt-core",
+ "mcutt-packets",
+ "pretty_assertions",
 ]
 
 [[package]]
@@ -536,6 +547,7 @@ dependencies = [
  "mcutt-core",
  "mcutt-packets",
  "mcutt-session",
+ "mcutt-store",
  "mcutt-test",
  "mio",
  "nix",
@@ -562,6 +574,7 @@ dependencies = [
  "mcutt-core",
  "mcutt-packets",
  "mcutt-session",
+ "mcutt-store",
  "mcutt-test",
  "pretty_assertions",
  "rstest",

@@ -9,9 +9,8 @@ use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
 use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_tokio::mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_tokio::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -47,16 +46,10 @@ fn mqtt_2_2_2_1_client_packet_reserved_flags(#[case] name: &'static str, #[case]
 
         match name {
             "SUBSCRIBE" => {
-                client
-                    .subscribe(SubscribeBuilder::with_topic(&FILTER))
-                    .await
-                    .unwrap();
+                client.subscribe(&[FILTER]).await.unwrap();
             }
             "UNSUBSCRIBE" => {
-                client
-                    .unsubscribe(UnsubscribeBuilder::with_topic("a/b"))
-                    .await
-                    .unwrap();
+                client.unsubscribe(["a/b"]).await.unwrap();
             }
             "DISCONNECT" => client.disconnect().await.unwrap(),
             _ => unreachable!(),
@@ -118,12 +111,7 @@ fn mqtt_2_2_2_1_pubrel_reserved_flags() {
     timed(|| async {
         let (_broker, mut client, mut peer) = default_client().await;
 
-        let pkid = client
-            .publish(PublishBuilder::new("a/b", b"payload").qos(QOS2))
-            .await
-            .unwrap()
-            .expect("pkid")
-            .get();
+        let pkid = send_publish(&client, b"payload", qos2).await.get();
         peer.expect_packet("PUBLISH");
 
         peer.send(&pubrec(pkid));
@@ -178,28 +166,16 @@ fn mqtt_2_3_1_1_client_packets_have_non_zero_pkid() {
 
         let mut pkids = Vec::new();
 
-        client
-            .subscribe(SubscribeBuilder::with_topic(&FILTER))
-            .await
-            .unwrap();
+        client.subscribe(&[FILTER]).await.unwrap();
         pkids.push(peer.expect_packet("SUBSCRIBE").pkid());
 
-        client
-            .unsubscribe(UnsubscribeBuilder::with_topic("a/b"))
-            .await
-            .unwrap();
+        client.unsubscribe(["a/b"]).await.unwrap();
         pkids.push(peer.expect_packet("UNSUBSCRIBE").pkid());
 
-        client
-            .publish(PublishBuilder::new("a/b", b"1").qos(QOS1))
-            .await
-            .unwrap();
+        send_publish(&client, b"1", qos1).await;
         pkids.push(peer.expect_packet("PUBLISH").pkid());
 
-        client
-            .publish(PublishBuilder::new("a/b", b"2").qos(QOS2))
-            .await
-            .unwrap();
+        send_publish(&client, b"2", qos2).await;
         pkids.push(peer.expect_packet("PUBLISH").pkid());
 
         assert!(!pkids.contains(&0), "zero packet identifier: {pkids:?}");
@@ -224,17 +200,11 @@ fn mqtt_2_3_1_2_subscribe_uses_unused_pkid() {
     timed(|| async {
         let (_broker, client, mut peer) = default_client().await;
 
-        let first = client
-            .subscribe(SubscribeBuilder::with_topic(&FILTER))
-            .await
-            .unwrap();
+        let first = client.subscribe(&[FILTER]).await.unwrap();
         assert_eq!(peer.expect_packet("SUBSCRIBE").pkid(), first.get());
 
         // No SUBACK received, the identifier is still in use.
-        let second = client
-            .subscribe(SubscribeBuilder::with_topic(&FILTER))
-            .await
-            .unwrap();
+        let second = client.subscribe(&[FILTER]).await.unwrap();
         assert_ne!(first, second, "pkid {first} is still in use");
         assert_eq!(peer.expect_packet("SUBSCRIBE").pkid(), second.get());
     });
@@ -246,19 +216,19 @@ fn mqtt_2_3_1_2_publish_uses_unused_pkid() {
     timed(|| async {
         let (_broker, client, mut peer) = default_client().await;
 
-        let publish = PublishBuilder::new("a/b", b"payload").qos(QOS1);
-
-        let first = client.publish(publish).await.unwrap().expect("pkid");
+        let first = send_publish(&client, b"payload", qos1).await;
         assert_eq!(peer.expect_packet("PUBLISH").pkid(), first.get());
 
         // No PUBACK received, the identifier is still in use.
-        let second = client.publish(publish).await.unwrap().expect("pkid");
+        let second = send_publish(&client, b"payload", qos1).await;
         assert_ne!(first, second, "pkid {first} is still in use");
         assert_eq!(peer.expect_packet("PUBLISH").pkid(), second.get());
     });
 }
 
 /// [MQTT-2.3.1-3] The Packet Identifier becomes available for reuse after the acknowledgement.
+///
+/// The identifier is released when the application receives the packet after the acknowledgement.
 ///
 /// The spec only allows the reuse. The test also pins mcutt's allocation of the lowest free
 /// identifier, which is the only black-box way to see that the identifier was released.
@@ -273,24 +243,10 @@ fn mqtt_2_3_1_3_pkid_reusable_after_ack(#[case] kind: &'static str) {
 
         let send = async |client: &Client| {
             let pkid = match kind {
-                "QOS1" => client
-                    .publish(PublishBuilder::new("a/b", b"1").qos(QOS1))
-                    .await
-                    .map(|p| p.expect("QoS 1 has a pkid")),
-                "QOS2" => client
-                    .publish(PublishBuilder::new("a/b", b"1").qos(QOS2))
-                    .await
-                    .map(|p| p.expect("QoS 2 has a pkid")),
-                "SUBSCRIBE" => {
-                    client
-                        .subscribe(SubscribeBuilder::with_topic(&FILTER))
-                        .await
-                }
-                "UNSUBSCRIBE" => {
-                    client
-                        .unsubscribe(UnsubscribeBuilder::with_topic("a/b"))
-                        .await
-                }
+                "QOS1" => Ok(send_publish(client, b"1", qos1).await),
+                "QOS2" => Ok(send_publish(client, b"1", qos2).await),
+                "SUBSCRIBE" => client.subscribe(&[FILTER]).await,
+                "UNSUBSCRIBE" => client.unsubscribe(["a/b"]).await,
                 _ => unreachable!(),
             };
 
@@ -325,6 +281,8 @@ fn mqtt_2_3_1_3_pkid_reusable_after_ack(#[case] kind: &'static str) {
             _ => unreachable!(),
         }
 
+        recv_ping(&mut client, &mut peer).await;
+
         let second = send(&client).await.expect("second send");
         assert_eq!(second, pkid, "the pkid is reused after the acknowledgement");
         assert_eq!(peer.expect_packet(kind).pkid(), pkid);
@@ -357,7 +315,7 @@ fn mqtt_2_3_1_5_qos_reset_to_0_has_no_pkid() {
         let (_broker, client, mut peer) = default_client().await;
 
         let publish = PublishBuilder::new("a/b", b"payload")
-            .qos(QOS1)
+            .qos(qos1(pkid(1)))
             .qos(PublishQos::AtMostOnce);
 
         client.publish(publish).await.unwrap();
@@ -406,12 +364,7 @@ fn mqtt_2_3_1_6_pubrel_has_publish_pkid() {
     timed(|| async {
         let (_broker, mut client, mut peer) = default_client().await;
 
-        let pkid = client
-            .publish(PublishBuilder::new("a/b", b"payload").qos(QOS2))
-            .await
-            .unwrap()
-            .expect("pkid")
-            .get();
+        let pkid = send_publish(&client, b"payload", qos2).await.get();
         peer.expect_packet("PUBLISH");
 
         peer.send(&pubrec(pkid));

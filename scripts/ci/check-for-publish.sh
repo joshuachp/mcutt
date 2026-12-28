@@ -26,7 +26,7 @@ listPackage() {
 
 pkgsFiles=$(
     # e2e and mcutt-test are not published, but the workspace needs all its members
-    for crate in e2e mcutt-test mcutt-core mcutt-packets mcutt-session mcutt-sync mcutt-tokio mcutt; do
+    for crate in e2e mcutt-test mcutt-core mcutt-packets mcutt-store mcutt-session mcutt-sync mcutt-tokio mcutt; do
         listPackage "$crate"
     done |
         sort -i |

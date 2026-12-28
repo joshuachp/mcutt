@@ -2,7 +2,6 @@
 
 use core::borrow::Borrow;
 use core::fmt::Display;
-use core::num::NonZero;
 
 use crate::v3::common::fixed::{ControlPacketType, FixedHeaderSlice};
 use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
@@ -78,16 +77,11 @@ where
     for<'t> &'t T: IntoIterator<Item = &'t S>,
     S: Borrow<str>,
 {
-    type Validated = NonZero<u16>;
+    type Validated = ();
 
     fn validate_value(
         value: &UnsubscribeBuilder<T>,
     ) -> Result<Self::Validated, mcutt_core::bytes::Error> {
-        let pkid = value.pkid.ok_or(Error::new(
-            ErrorKind::Invalid,
-            "UNSUBSCRIBE must have a packet identifier",
-        ))?;
-
         if (&value.filters).into_iter().next().is_none() {
             return Err(Error::new(
                 ErrorKind::Invalid,
@@ -102,7 +96,7 @@ where
             validate_topic_filter(filter)?;
         }
 
-        Ok(pkid)
+        Ok(())
     }
 }
 
@@ -143,7 +137,7 @@ where
     where
         W: std::io::Write,
     {
-        let pkid = Self::validate_value(value)?;
+        Self::validate_value(value)?;
 
         let rem_len = Self::encode_len(value)?;
 
@@ -151,7 +145,7 @@ where
             .remaining_length(rem_len)?
             .write_sync(writer)?;
 
-        written += PacketId::write_sync(writer, &pkid)?;
+        written += PacketId::write_sync(writer, &value.pkid)?;
 
         value.filters.into_iter().try_fold(written, |acc, filter| {
             // Already validated
@@ -204,7 +198,7 @@ mod tests {
     #[test]
     fn unsubscribe_roundtrip() {
         let pkid = NonZero::new(10u16).unwrap();
-        let packet = UnsubscribeBuilder::new(["a/b", "c/d"]).pkid(pkid);
+        let packet = UnsubscribeBuilder::new(pkid, ["a/b", "c/d"]);
 
         let mut buf = Vec::new();
 
@@ -224,8 +218,8 @@ mod tests {
     }
 
     #[test]
-    fn unsubscribe_without_pkid_is_rejected() {
-        let packet = UnsubscribeBuilder::with_topic("a/b");
+    fn unsubscribe_without_filters_is_rejected() {
+        let packet = UnsubscribeBuilder::new::<&str>(NonZero::new(10).unwrap(), []);
 
         let mut buf = Vec::new();
 

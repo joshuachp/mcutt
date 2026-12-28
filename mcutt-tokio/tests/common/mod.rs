@@ -5,10 +5,14 @@
 
 #![allow(dead_code)]
 
+use std::num::NonZero;
+
 use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::PublishAck;
-use mcutt_tokio::{Connection, Receiver, Sender};
+use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+use mcutt_tokio::mcutt_store::MemoryStore;
+use mcutt_tokio::{Connection, Options, Receiver, Sender};
 
 pub use mcutt_test::*;
 
@@ -71,13 +75,61 @@ pub async fn connected(builder: ConnectBuilder<'_>) -> (MockBroker, Client, Mock
 
 /// Connects a default client with a valid client id and a clean session.
 pub async fn default_client() -> (MockBroker, Client, MockPeer) {
-    let builder = ConnectBuilder::create("mcutt-test")
+    let builder = ConnectBuilder::create(CLIENT_ID)
         .expect("valid client id")
         .clean_session();
 
     let (broker, client, peer, _connect) = connected(builder).await;
 
     (broker, client, peer)
+}
+
+/// Client id used by [`resume`] and [`default_client`].
+pub const CLIENT_ID: &str = "mcutt-test";
+
+/// Connects a new client with the store of a previous one, without a clean session.
+pub async fn resume(store: MemoryStore, session_present: bool) -> (MockBroker, Client, MockPeer) {
+    let connect = ConnectBuilder::create(CLIENT_ID).expect("valid client id");
+
+    connect_with_store(store, connect, session_present).await
+}
+
+/// Connects a new client with the store of a previous one.
+pub async fn connect_with_store(
+    store: MemoryStore,
+    connect: ConnectBuilder<'_>,
+    session_present: bool,
+) -> (MockBroker, Client, MockPeer) {
+    connect_with_options(store, connect, session_present, Options::new()).await
+}
+
+/// Connects a new client with the store of a previous one and the limits.
+pub async fn connect_with_options(
+    store: MemoryStore,
+    connect: ConnectBuilder<'_>,
+    session_present: bool,
+    options: Options,
+) -> (MockBroker, Client, MockPeer) {
+    let broker = MockBroker::new();
+    let mut client = Connection::create_with_options(broker.addr(), CONN_TIMEOUT, store, options)
+        .await
+        .expect("client connection");
+    let mut peer = broker.accept();
+
+    peer.send(&connack(session_present, 0));
+    client.connect(connect).await.expect("client connect");
+    peer.expect_packet("CONNECT");
+
+    (broker, client, peer)
+}
+
+/// Connects a client with the limits, a new store and a clean session.
+pub async fn client_with(options: Options) -> (MockBroker, Client, MockPeer) {
+    let connect = ConnectBuilder::create(CLIENT_ID)
+        .expect("valid client id")
+        .clean_session();
+
+    connect_with_options(MemoryStore::new(), connect, false, options).await
 }
 
 /// The broker sends the bytes: the client MUST reject them and close the Network Connection.
@@ -93,6 +145,33 @@ pub fn assert_rejected_and_closed(bytes: Vec<u8>) {
         );
         peer.assert_closed();
     });
+}
+
+/// Reserves a packet identifier and publishes to `a/b` with it.
+pub async fn send_publish(
+    client: &Client,
+    payload: &[u8],
+    qos: fn(NonZero<u16>) -> PublishQos,
+) -> NonZero<u16> {
+    let pkid = client.reserve_pkid().expect("free pkid");
+
+    client
+        .publish(PublishBuilder::new("a/b", payload).qos(qos(pkid)))
+        .await
+        .expect("send PUBLISH");
+
+    pkid
+}
+
+/// Receives a PINGRESP, so the identifier of the acknowledgement received before it is released.
+pub async fn recv_ping(client: &mut Client, peer: &mut MockPeer) {
+    peer.send(&pingresp());
+
+    let pkt = client.recv().await.expect("recv PINGRESP");
+    assert!(
+        matches!(pkt, Packet::PingResp(_)),
+        "expected PINGRESP, got {pkt}"
+    );
 }
 
 /// Receives a PUBLISH, returning its topic and payload.

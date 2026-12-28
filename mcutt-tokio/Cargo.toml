@@ -14,6 +14,7 @@ description = "Async MQTT client of the mcutt library, using the tokio sockets"
 mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
 mcutt-session = { workspace = true }
+mcutt-store = { workspace = true }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 tracing = { workspace = true, features = ["std", "attributes"] }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::bail;
+use mcutt_packets::mcutt_core::bytes::Error;
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
@@ -19,6 +20,7 @@ use mcutt_packets::v3::publish::builder::PublishQos;
 use mcutt_packets::v3::subscribe::ack::SubAckCode;
 use mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt_tokio::Options;
 
 pub mod sync;
 pub mod tokio;
@@ -106,6 +108,7 @@ struct Will {
 /// Options to connect a test client.
 #[derive(Debug, Clone)]
 pub struct TestClientBuilder {
+    limits: Options,
     client_id: String,
     clean_session: bool,
     keep_alive: u16,
@@ -117,6 +120,7 @@ impl TestClientBuilder {
     #[must_use]
     pub fn new(name: &str) -> Self {
         Self {
+            limits: Options::new(),
             client_id: unique(name),
             clean_session: true,
             keep_alive: DEFAULT_KEEP_ALIVE,
@@ -153,6 +157,13 @@ impl TestClientBuilder {
             payload: payload.to_vec(),
             qos,
         });
+        self
+    }
+
+    /// Sets the limits for the packets.
+    #[must_use]
+    pub fn limits(mut self, limits: Options) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -222,21 +233,31 @@ fn subscribe_filters<'a>(filters: &[(&'a str, RequestedQos)]) -> Vec<SubscribeFi
         .collect()
 }
 
-/// Returns the acknowledgements to wait for after a PUBLISH, given the identifier assigned to it.
-fn expected_acks(qos: Qos, pkid: Option<NonZero<u16>>) -> eyre::Result<Vec<Event>> {
-    match (qos, pkid) {
-        (Qos::AtMostOnce, None) => Ok(Vec::new()),
-        (Qos::AtLeastOnce, Some(pkid)) => Ok(vec![Event::PubAck(pkid)]),
-        (Qos::ExactlyOnce, Some(pkid)) => Ok(vec![Event::PubRec(pkid), Event::PubComp(pkid)]),
-        _ => bail!("unexpected packet identifier {pkid:?} for a PUBLISH with {qos}"),
+/// Returns the acknowledgements to wait for after a PUBLISH.
+fn expected_acks(qos: PublishQos) -> Vec<Event> {
+    match qos {
+        PublishQos::AtMostOnce => Vec::new(),
+        PublishQos::AtLeastOnce { pkid, .. } => vec![Event::PubAck(pkid)],
+        PublishQos::ExactlyOnce { pkid, .. } => vec![Event::PubRec(pkid), Event::PubComp(pkid)],
     }
 }
 
-/// Returns the QoS for the first delivery of a PUBLISH.
-fn publish_qos(qos: Qos) -> PublishQos {
-    match qos {
+/// Returns the QoS for the first delivery of a PUBLISH, reserving the packet identifier if needed.
+fn publish_qos<F>(qos: Qos, reserve: F) -> eyre::Result<PublishQos>
+where
+    F: FnOnce() -> Result<NonZero<u16>, Error>,
+{
+    let qos = match qos {
         Qos::AtMostOnce => PublishQos::AtMostOnce,
-        Qos::AtLeastOnce => PublishQos::AtLeastOnce { dup: false },
-        Qos::ExactlyOnce => PublishQos::ExactlyOnce { dup: false },
-    }
+        Qos::AtLeastOnce => PublishQos::AtLeastOnce {
+            pkid: reserve()?,
+            dup: false,
+        },
+        Qos::ExactlyOnce => PublishQos::ExactlyOnce {
+            pkid: reserve()?,
+            dup: false,
+        },
+    };
+
+    Ok(qos)
 }

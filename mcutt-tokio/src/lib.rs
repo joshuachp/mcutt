@@ -18,6 +18,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, instrument, trace};
 
@@ -27,19 +28,22 @@ use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::connect::{Connect, KeepAlive};
 use mcutt_packets::v3::disconnect::Disconnect;
 use mcutt_packets::v3::packet::Packet;
+use mcutt_packets::v3::publish::PublishAck;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_packets::v3::publish::{Publish, PublishAck};
 use mcutt_packets::v3::subscribe::Subscribe;
-use mcutt_packets::v3::subscribe::builder::SubscribeBuilder;
+use mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
-use mcutt_session::frame::FrameBuffer;
-use mcutt_session::{Inflight, State, closed_error, ping_interval};
+use mcutt_session::frame::{Frame, FrameBuffer};
+use mcutt_session::{State, closed_error, ping_interval};
+use mcutt_store::{MemoryStore, Store};
 
-use self::shared::{CloseGuard, Shared};
+use self::shared::{CloseGuard, Output, Shared};
 
 pub use mcutt_core;
 pub use mcutt_packets;
+pub use mcutt_session::Options;
+pub use mcutt_store;
 
 mod shared;
 
@@ -51,46 +55,88 @@ const MAX_RESPONSES: usize = 64 * 1024;
 
 /// Sends packet to the broker.
 ///
-/// The packet identifiers of PUBLISH with QoS 1 and 2, SUBSCRIBE and UNSUBSCRIBE are assigned
-/// when the packet is sent, and stay in use until the Server acknowledges the packet.
+/// # Sending a PUBLISH
+///
+/// A PUBLISH with QoS 1 or 2 needs a packet identifier, so the application knows which message it's
+/// for before it's sent:
+///
+/// 1. Get an identifier with [`Sender::reserve_pkid`], and associate it to the message.
+/// 2. Send the message with [`Sender::publish`].
+/// 3. When [`Receiver::recv`] returns the acknowledgement for the identifier, mark the message as
+///    sent. It's the PUBACK for QoS 1. For QoS 2 it's the PUBREC, but the identifier is still in use
+///    until the PUBCOMP.
+///
+/// The identifier can be reserved again only after the next call to [`Receiver::recv`], so the
+/// application must be done with the acknowledgement before it.
+///
+/// The packets not acknowledged are kept in the [`Store`]. Without a clean session, they are sent
+/// again automatically on the next connection created with the same store, see
+/// [`Connection::create_with_store`].
+///
+/// # Acknowledgements
 ///
 /// The Client sends the PUBREL for a PUBREC it receives, and the PUBCOMP for a PUBREL. Only a
 /// PUBLISH received from the Server is acknowledged by the application, with [`Sender::ack`].
 ///
 /// # Cancel safety
 ///
-/// If one of the futures is dropped before it completes, the packet could be sent or not. It's
+/// If one of the futures is dropped before it completes, the packet could be sent or not. For a
+/// PUBLISH with QoS 1 or 2, calling [`Sender::publish`] again with the same packet identifier
+/// without the DUP flag sends it only if it was not, otherwise it's an error. It's
 /// never sent partially: the bytes left are written by the next packet sent or by
 /// [`Receiver::recv`]. A `recv` that was already waiting writes them when it's woken up, for example
 /// by the keep alive. Dropping [`Sender::disconnect`] can also close the connection.
 pub trait Sender {
+    /// Reserves a packet identifier for a PUBLISH with QoS 1 or 2.
+    ///
+    /// It's in use until the PUBLISH is acknowledged, or [`Sender::release_pkid`] is called. It can
+    /// be reserved before connecting.
+    fn reserve_pkid(&self) -> Result<NonZero<u16>, Error>;
+
+    /// Releases a packet identifier that will not be used.
+    ///
+    /// It's an error if it's not reserved, or if the PUBLISH was already sent.
+    fn release_pkid(&self, pkid: NonZero<u16>) -> Result<(), Error>;
+
     /// Sends a PUBLISH packet.
     ///
-    /// Returns the packet identifier assigned to a PUBLISH with QoS 1 or 2. It replaces any
-    /// identifier set on the builder.
+    /// The packet identifier of a PUBLISH with QoS 1 or 2 must be reserved with
+    /// [`Sender::reserve_pkid`]. It's still reserved if the packet is invalid. With an I/O error the
+    /// packet could have been sent, so it's kept in the [`Store`].
+    ///
+    /// If there are already [`Options::max_inflight`] PUBLISH with QoS 1 or 2 not acknowledged, the
+    /// [`WriterHalf`] waits for the next PUBACK or PUBCOMP, in the order of the calls. If
+    /// many can be sent at the same time, the order is guaranteed only for the ones of the same task. They are
+    /// received by [`Receiver::recv`], so it must be called from another task, or polled concurrently. It's an error if the
+    /// [`ReaderHalf`] is dropped, or if the connection is closed.
+    ///
+    /// The [`Connection`] can't receive while it's sending, so it doesn't wait and returns an error
+    /// with [`ErrorKind::MaxInflight`]. Nothing is sent and the identifier is still reserved: call
+    /// [`Receiver::recv`] until the next acknowledgement and try again.
+    ///
+    /// A packet bigger than [`Options::max_send_size`] is an error with [`ErrorKind::PacketTooBig`].
+    ///
+    /// A PUBLISH that was not acknowledged can be sent again, with the same identifier and the DUP
+    /// flag. It's not needed on a new connection, since the Client already does it.
     fn publish(
         &self,
         publish: PublishBuilder<'_>,
-    ) -> impl Future<Output = Result<Option<NonZero<u16>>, Error>> + Send;
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// Sends a SUBSCRIBE packet, returning the packet identifier assigned to it.
-    ///
-    /// It replaces any identifier set on the builder.
     fn subscribe(
         &self,
-        subscribe: SubscribeBuilder<'_>,
+        filters: &[SubscribeFilter<'_>],
     ) -> impl Future<Output = Result<NonZero<u16>, Error>> + Send;
 
     /// Sends an UNSUBSCRIBE packet, returning the packet identifier assigned to it.
-    ///
-    /// It replaces any identifier set on the builder.
-    fn unsubscribe<T, S>(
+    fn unsubscribe<F, S>(
         &self,
-        unsubscribe: UnsubscribeBuilder<T>,
+        filters: F,
     ) -> impl Future<Output = Result<NonZero<u16>, Error>> + Send
     where
-        for<'t> &'t T: IntoIterator<Item = &'t S>,
-        T: Send,
+        for<'f> &'f F: IntoIterator<Item = &'f S>,
+        F: Send,
         S: Borrow<str>;
 
     /// Acknowledges the last PUBLISH with QoS 1 or 2 returned by [`Receiver::recv`].
@@ -100,7 +146,7 @@ pub trait Sender {
     /// acknowledgements are sent in the order the PUBLISH packets were received [MQTT-4.6.0-2]
     /// [MQTT-4.6.0-3].
     ///
-    /// Use [`Publish::ack`] to create the acknowledgement. It's an error if it doesn't match the
+    /// Use [`Publish::ack`](mcutt_packets::v3::publish::Publish::ack) to create the acknowledgement. It's an error if it doesn't match the
     /// PUBLISH waiting for one.
     ///
     /// If the future is dropped, [`Receiver::recv`] returns an error only if the acknowledgement
@@ -120,7 +166,8 @@ pub trait Receiver {
     ///
     /// A PUBLISH with QoS 1 or 2 must be acknowledged with [`Sender::ack`] before the next call,
     /// otherwise an error is returned. A duplicate PUBLISH with QoS 2 is acknowledged by the Client
-    /// and not returned [MQTT-4.3.3-2].
+    /// and not returned [MQTT-4.3.3-2]. Neither is an acknowledgement that doesn't match a packet
+    /// sent.
     ///
     /// On any other error the Network Connection is closed.
     ///
@@ -136,17 +183,65 @@ pub trait Receiver {
 /// The MQTT connection, for both reading and writing.
 ///
 /// The Network Connection is closed when it's dropped.
+///
+/// The [`Store`] keeps the packets sent until they are acknowledged.
 #[derive(Debug)]
-pub struct Connection {
-    reader: ReaderHalf,
-    writer: WriterHalf,
+pub struct Connection<T = MemoryStore> {
+    reader: ReaderHalf<T>,
+    writer: WriterHalf<T>,
 }
 
 impl Connection {
-    /// Creates a new connection from a socket.
+    /// Creates a new connection from a socket, with an empty [`MemoryStore`].
+    ///
+    /// It uses the default [`Options`]: at most 64 PUBLISH with QoS 1 or 2 in flight, and 256 KiB for
+    /// each packet sent or received. Use [`Connection::create_with_options`] to change them.
     ///
     /// The timeout is for each one of the addresses, they are tried in order until one succeeds.
     pub async fn create(addr: impl ToSocketAddrs, timeout: Duration) -> Result<Self, Error> {
+        Self::create_with_store(addr, timeout, MemoryStore::new()).await
+    }
+}
+
+impl<T> Connection<T>
+where
+    T: Store + Send,
+{
+    /// Creates a new connection from a socket, with the packets sent on the previous ones.
+    ///
+    /// The PUBLISH and PUBREL packets not acknowledged are sent again after [`Connection::connect`],
+    /// with the same identifiers and before any other packet [MQTT-4.4.0-1]. Their acknowledgements
+    /// are returned by [`Receiver::recv`]. Use [`Store::unacked`] and [`Store::get`] before this
+    /// call to know which ones they are, for example after the application restarts.
+    ///
+    /// The packets are discarded when connecting with a clean session, or if the previous
+    /// connection had one [MQTT-3.1.2-6]. The client id must be the same of the previous connection.
+    ///
+    /// It uses the default [`Options`], see [`Connection::create`].
+    ///
+    /// The timeout is for each one of the addresses, they are tried in order until one succeeds.
+    pub async fn create_with_store(
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        store: T,
+    ) -> Result<Self, Error> {
+        Self::create_with_options(addr, timeout, store, Options::new()).await
+    }
+
+    /// Creates a new connection from a socket, with the packets sent on the previous ones and the
+    /// limits for the packets.
+    ///
+    /// See [`Connection::create_with_store`]. It's an error if [`Options::max_receive_size`] is too
+    /// small for the header of a packet.
+    pub async fn create_with_options(
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        store: T,
+        options: Options,
+    ) -> Result<Self, Error> {
+        let buf = FrameBuffer::with_capacity(options.get_max_receive_size())
+            .ok_or(Error::new(ErrorKind::Invalid, "max receive size"))?;
+
         let addrs = tokio::net::lookup_host(addr)
             .await
             .map_err(|error| Error::from_io(&error, "while resolving the address"))?;
@@ -160,7 +255,7 @@ impl Connection {
             };
 
             match res.and_then(|stream| stream.set_nodelay(true).map(|()| stream)) {
-                Ok(stream) => return Ok(Self::new(stream)),
+                Ok(stream) => return Ok(Self::new(stream, buf, store, options)),
                 Err(error) => {
                     debug!(%addr, %error, "couldn't connect to the address");
 
@@ -172,11 +267,18 @@ impl Connection {
         Err(last_error)
     }
 
-    fn new(stream: TcpStream) -> Self {
-        let shared = Arc::new(Shared::new(stream));
+    fn new(stream: TcpStream, buf: FrameBuffer, store: T, options: Options) -> Self {
+        let (alive, rx) = watch::channel(());
+        let shared = Arc::new(Shared::new(stream, store, options, rx));
 
         Self {
-            reader: ReaderHalf::new(Arc::clone(&shared)),
+            reader: ReaderHalf {
+                buf,
+                keep_alive: None,
+                over_limit: 0,
+                _alive: alive,
+                shared: Arc::clone(&shared),
+            },
             writer: WriterHalf { shared },
         }
     }
@@ -184,6 +286,9 @@ impl Connection {
     /// Sends a [`Connect`] packet and waits for the Server's [`ConnAck`].
     ///
     /// The connection is closed if the CONNACK is invalid or the Server refused the connection.
+    ///
+    /// The packets sent again from the [`Store`] are written by the next calls to
+    /// [`Receiver::recv`], or before the next packet sent.
     ///
     /// # Cancel safety
     ///
@@ -199,7 +304,13 @@ impl Connection {
 
         trace!("sending CONNECT packet");
 
-        shared.output()?.queue.push::<Connect, _>(&connect)?;
+        {
+            let mut output = shared.output()?;
+
+            output.session.check_session(&connect)?;
+            shared.options.check_send_size::<Connect, _>(&connect)?;
+            output.queue.push::<Connect, _>(&connect)?;
+        }
 
         // Closes the connection for every return, except when it's accepted
         let guard = CloseGuard::new(shared);
@@ -210,7 +321,7 @@ impl Connection {
 
         self.reader.read_frame().await?;
 
-        let connack = *ConnAck::consume(self.reader.buf.frame())?;
+        let connack = *ConnAck::consume(self.reader.buf.packet()?)?;
 
         trace!("CONNACK received");
 
@@ -221,6 +332,10 @@ impl Connection {
 
         // Send the PINGREQ in time for the keep alive [MQTT-3.1.2-23]
         self.reader.set_keep_alive(connect.get_keepalive());
+
+        // Starts to send again the packets of the previous connection, without waiting for all of them
+        let inflight = shared.push(|output| output.session.connected(&connect, &connack))?;
+        self.reader.over_limit = inflight - shared.inflight.forget_permits(inflight);
 
         guard.disarm();
         shared.set_connected();
@@ -235,30 +350,54 @@ impl Connection {
     ///
     /// It should be called after [`Connection::connect`], since no packet can be sent before it.
     #[must_use]
-    pub fn split(self) -> (ReaderHalf, WriterHalf) {
+    pub fn split(self) -> (ReaderHalf<T>, WriterHalf<T>) {
         (self.reader, self.writer)
+    }
+
+    /// Closes the connection, returning the store with the packets not acknowledged.
+    ///
+    /// Pass it to [`Connection::create_with_store`] to continue the session on a new connection.
+    ///
+    /// The DISCONNECT is not sent, call [`Sender::disconnect`] before it if needed.
+    #[must_use]
+    pub fn into_store(self) -> T {
+        let Self { reader, writer } = self;
+        drop(reader);
+
+        writer
+            .into_store()
+            .expect("the state is shared only between the two halves")
     }
 }
 
-impl Sender for Connection {
-    async fn publish(&self, publish: PublishBuilder<'_>) -> Result<Option<NonZero<u16>>, Error> {
-        self.writer.publish(publish).await
+impl<T> Sender for Connection<T>
+where
+    T: Store + Send,
+{
+    fn reserve_pkid(&self) -> Result<NonZero<u16>, Error> {
+        self.writer.reserve_pkid()
     }
 
-    async fn subscribe(&self, subscribe: SubscribeBuilder<'_>) -> Result<NonZero<u16>, Error> {
-        self.writer.subscribe(subscribe).await
+    fn release_pkid(&self, pkid: NonZero<u16>) -> Result<(), Error> {
+        self.writer.release_pkid(pkid)
     }
 
-    async fn unsubscribe<T, S>(
-        &self,
-        unsubscribe: UnsubscribeBuilder<T>,
-    ) -> Result<NonZero<u16>, Error>
+    async fn publish(&self, publish: PublishBuilder<'_>) -> Result<(), Error> {
+        // The reader is borrowed too, so no acknowledgement can be received while waiting
+        self.writer.shared.publish(&publish).await
+    }
+
+    async fn subscribe(&self, filters: &[SubscribeFilter<'_>]) -> Result<NonZero<u16>, Error> {
+        self.writer.subscribe(filters).await
+    }
+
+    async fn unsubscribe<F, S>(&self, filters: F) -> Result<NonZero<u16>, Error>
     where
-        for<'t> &'t T: IntoIterator<Item = &'t S>,
-        T: Send,
+        for<'f> &'f F: IntoIterator<Item = &'f S>,
+        F: Send,
         S: Borrow<str>,
     {
-        self.writer.unsubscribe(unsubscribe).await
+        self.writer.unsubscribe(filters).await
     }
 
     async fn ack(&self, ack: PublishAck) -> Result<(), Error> {
@@ -270,7 +409,10 @@ impl Sender for Connection {
     }
 }
 
-impl Receiver for Connection {
+impl<T> Receiver for Connection<T>
+where
+    T: Store + Send,
+{
     async fn recv(&mut self) -> Result<Packet<'_>, Error> {
         self.reader.recv().await
     }
@@ -279,45 +421,63 @@ impl Receiver for Connection {
 /// Writer half of an MQTT connection.
 ///
 /// It can be cloned to send packets from many tasks.
-#[derive(Debug, Clone)]
-pub struct WriterHalf {
-    shared: Arc<Shared>,
+#[derive(Debug)]
+pub struct WriterHalf<T = MemoryStore> {
+    shared: Arc<Shared<T>>,
 }
 
-impl Sender for WriterHalf {
+impl<T> WriterHalf<T>
+where
+    T: Store,
+{
+    /// Returns the store with the packets not acknowledged, if it's the last half.
+    ///
+    /// Otherwise the half is dropped and it returns [`None`]. See [`Connection::into_store`].
+    #[must_use]
+    pub fn into_store(self) -> Option<T> {
+        Arc::into_inner(self.shared).map(Shared::into_store)
+    }
+}
+
+impl<T> Clone for WriterHalf<T> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<T> Sender for WriterHalf<T>
+where
+    T: Store + Send,
+{
+    fn reserve_pkid(&self) -> Result<NonZero<u16>, Error> {
+        self.shared.output()?.session.reserve()
+    }
+
+    fn release_pkid(&self, pkid: NonZero<u16>) -> Result<(), Error> {
+        self.shared.output()?.session.release(pkid)
+    }
+
     /// Sends a PUBLISH packet
     #[instrument(skip_all, fields(payload_bytes = publish.payload_len()))]
-    async fn publish(&self, publish: PublishBuilder<'_>) -> Result<Option<NonZero<u16>>, Error> {
-        let inflight = Inflight::for_publish(publish.qos_level());
-
-        let pkid = self
-            .shared
-            .send(|output| {
-                let Some(inflight) = inflight else {
-                    return output.queue.push::<Publish, _>(&publish).map(|()| None);
-                };
-
-                output
-                    .push_inflight(inflight, |queue, pkid| {
-                        queue.push::<Publish, _>(&publish.pkid(pkid))
-                    })
-                    .map(Some)
-            })
-            .await?;
-
-        debug!(pkid, "PUBLISH packet sent");
-
-        Ok(pkid)
+    async fn publish(&self, publish: PublishBuilder<'_>) -> Result<(), Error> {
+        self.shared.publish_wait(&publish).await
     }
 
     /// Subscribes to one or more topic
     #[instrument(skip(self))]
-    async fn subscribe(&self, subscribe: SubscribeBuilder<'_>) -> Result<NonZero<u16>, Error> {
+    async fn subscribe(&self, filters: &[SubscribeFilter<'_>]) -> Result<NonZero<u16>, Error> {
         let pkid = self
             .shared
-            .send(|output| {
-                output.push_inflight(Inflight::SubAck, |queue, pkid| {
-                    queue.push::<Subscribe, _>(&subscribe.pkid(pkid))
+            .send(|Output { queue, session, .. }| {
+                session.subscribe(|pkid| {
+                    let packet = SubscribeBuilder::new(pkid, filters);
+                    self.shared
+                        .options
+                        .check_send_size::<Subscribe, _>(&packet)?;
+
+                    queue.push::<Subscribe, _>(&packet)
                 })
             })
             .await?;
@@ -329,20 +489,22 @@ impl Sender for WriterHalf {
 
     /// Unsubscribe to one or more topics
     #[instrument(skip_all)]
-    async fn unsubscribe<T, S>(
-        &self,
-        unsubscribe: UnsubscribeBuilder<T>,
-    ) -> Result<NonZero<u16>, Error>
+    async fn unsubscribe<F, S>(&self, filters: F) -> Result<NonZero<u16>, Error>
     where
-        for<'t> &'t T: IntoIterator<Item = &'t S>,
-        T: Send,
+        for<'f> &'f F: IntoIterator<Item = &'f S>,
+        F: Send,
         S: Borrow<str>,
     {
         let pkid = self
             .shared
-            .send(|output| {
-                output.push_inflight(Inflight::UnsubAck, |queue, pkid| {
-                    queue.push::<Unsubscribe, _>(&unsubscribe.pkid(pkid))
+            .send(|Output { queue, session, .. }| {
+                session.unsubscribe(|pkid| {
+                    let packet = UnsubscribeBuilder::new(pkid, filters);
+                    self.shared
+                        .options
+                        .check_send_size::<Unsubscribe, _>(&packet)?;
+
+                    queue.push::<Unsubscribe, _>(&packet)
                 })
             })
             .await?;
@@ -391,11 +553,15 @@ impl Sender for WriterHalf {
 
 /// Reader half of an MQTT connection.
 #[derive(Debug)]
-pub struct ReaderHalf {
+pub struct ReaderHalf<T = MemoryStore> {
     buf: FrameBuffer,
     /// Timer for the PINGREQ, see [`ping_interval`].
     keep_alive: Option<Interval>,
-    shared: Arc<Shared>,
+    /// PUBLISH in flight over [`Options::max_inflight`], they were sent again after connecting.
+    over_limit: usize,
+    /// Dropped with the reader, to stop the PUBLISH waiting for an acknowledgement.
+    _alive: watch::Sender<()>,
+    shared: Arc<Shared<T>>,
 }
 
 /// Reason the reader was woken up.
@@ -405,13 +571,16 @@ enum Event {
     Readable(std::io::Result<()>),
 }
 
-impl ReaderHalf {
-    fn new(shared: Arc<Shared>) -> Self {
-        Self {
-            buf: FrameBuffer::default(),
-            keep_alive: None,
-            shared,
-        }
+impl<T> ReaderHalf<T>
+where
+    T: Store,
+{
+    /// Returns the store with the packets not acknowledged, if it's the last half.
+    ///
+    /// Otherwise the half is dropped and it returns [`None`]. See [`Connection::into_store`].
+    #[must_use]
+    pub fn into_store(self) -> Option<T> {
+        Arc::into_inner(self.shared).map(Shared::into_store)
     }
 
     /// Starts the keep alive timer.
@@ -495,7 +664,7 @@ impl ReaderHalf {
         Ok(())
     }
 
-    /// Reads the next packet to deliver, skipping duplicate PUBLISH packets with QoS 2.
+    /// Reads the next packet to deliver, handling the ones that are not.
     ///
     /// The packet is left in the read buffer.
     async fn read_next(&mut self) -> Result<(), Error> {
@@ -506,15 +675,36 @@ impl ReaderHalf {
             self.read_frame().await?;
 
             // Nothing is awaited while the packet is complete, so it's handled only once
-            let frame = self.buf.frame();
+            let bytes = match self.buf.frame() {
+                Frame::Packet(bytes) => bytes,
+                Frame::Skipped(publish) => {
+                    self.shared.push(|output| {
+                        let response = output.session.skip(&publish)?;
 
-            let duplicate = self.shared.push(|output| {
-                let response = output.session.duplicate(frame)?;
+                        output.respond(response)
+                    })?;
 
-                output.respond(response).map(|()| response.is_some())
+                    continue;
+                }
+            };
+
+            let packet = Packet::consume(bytes)?;
+
+            let handled = self.shared.push(|output| {
+                let handled = output.session.handle(&packet)?;
+
+                output.respond(handled.response).map(|()| handled)
             })?;
 
-            if !duplicate {
+            if handled.freed {
+                if self.over_limit > 0 {
+                    self.over_limit -= 1;
+                } else {
+                    self.shared.inflight.add_permits(1);
+                }
+            }
+
+            if handled.deliver {
                 return Ok(());
             }
         }
@@ -543,28 +733,22 @@ async fn tick(interval: &mut Option<Interval>) {
     }
 }
 
-impl Receiver for ReaderHalf {
+impl<T> Receiver for ReaderHalf<T>
+where
+    T: Store + Send,
+{
     /// Receives from the socket.
     #[instrument(skip(self))]
     async fn recv(&mut self) -> Result<Packet<'_>, Error> {
         self.shared.state().ensure_connected()?;
-        self.shared.output()?.session.ensure_acked()?;
+        self.shared.output()?.session.start_recv()?;
 
         // Malformed packets, protocol violations and transient errors MUST close the Network
         // Connection [MQTT-4.8.0-1] [MQTT-4.8.0-2]
         let res = self.read_next().await;
         self.shared.close_on_err(res)?;
 
-        let res = Packet::consume(self.buf.frame()).and_then(|pkt| {
-            self.shared
-                .push(|output| {
-                    let response = output.session.handle(&pkt)?;
-
-                    output.respond(response)
-                })
-                .map(|()| pkt)
-        });
-        let pkt = self.shared.close_on_err(res)?;
+        let pkt = Packet::consume(self.buf.packet()?)?;
 
         info!(%pkt, "packet received");
 

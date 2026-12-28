@@ -3,7 +3,7 @@ use std::time::Duration;
 use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
 use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_tokio::{Connection, Receiver, Sender};
 use tracing::debug;
@@ -36,10 +36,10 @@ async fn main() -> color_eyre::Result<()> {
     debug!(%connack);
 
     connection
-        .subscribe(SubscribeBuilder::with_topic(&SubscribeFilter {
+        .subscribe(&[SubscribeFilter {
             topic: "interval/seconds",
             qos: RequestedQos::AtLeastOnce,
-        }))
+        }])
         .await?;
 
     loop {
