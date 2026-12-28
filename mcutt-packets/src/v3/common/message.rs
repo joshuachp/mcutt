@@ -80,15 +80,10 @@ impl Encode<[u8]> for Buff {
 
         writer
             .write_all(U16::from(buf_len).as_bytes())
-            .map_err(|error| {
-                Error::new(ErrorKind::StdIo(error.kind()), "writing message buffer len")
-            })?;
-        writer.write_all(value).map_err(|error| {
-            Error::new(
-                ErrorKind::StdIo(error.kind()),
-                "writing message buffer value",
-            )
-        })?;
+            .map_err(|error| Error::from_io(&error, "writing message buffer len"))?;
+        writer
+            .write_all(value)
+            .map_err(|error| Error::from_io(&error, "writing message buffer value"))?;
 
         // We already checked the size is less than 2 bytes
         Ok(size_of::<u16>() + value.len())

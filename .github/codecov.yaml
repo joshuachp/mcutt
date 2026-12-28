@@ -17,6 +17,8 @@ coverage:
 # Test files aren't important for coverage
 ignore:
   - "mcutt-sync/tests"
+  - "mcutt-tokio/tests"
+  - "mcutt-test"
   - "mcutt-core/src/test_utils.rs"
   - "e2e"
   - "mcutt-sync/benches"
@@ -66,11 +68,29 @@ component_management:
         - type: project
           target: auto
         - type: patch
+    - component_id: "mcutt-session"
+      name: "mcutt-session"
+      paths:
+        - mcutt-session/src/**
+        - mcutt-session/src/*
+      statuses: # the core component has its own statuses
+        - type: project
+          target: auto
+        - type: patch
     - component_id: "mcutt-sync"
       name: "mcutt-sync"
       paths:
         - mcutt-sync/src/**
         - mcutt-sync/src/*
+      statuses: # the core component has its own statuses
+        - type: project
+          target: auto
+        - type: patch
+    - component_id: "mcutt-tokio"
+      name: "mcutt-tokio"
+      paths:
+        - mcutt-tokio/src/**
+        - mcutt-tokio/src/*
       statuses: # the core component has its own statuses
         - type: project
           target: auto

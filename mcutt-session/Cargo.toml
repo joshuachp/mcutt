@@ -1,0 +1,19 @@
+[package]
+name = "mcutt-session"
+version = "0.1.0-init1"
+categories.workspace = true
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "State of an MQTT connection, without I/O, shared by the mcutt clients"
+
+[dependencies]
+mcutt-core = { workspace = true, features = ["alloc"] }
+mcutt-packets = { workspace = true, features = ["alloc", "mqtt_3_1_1"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }

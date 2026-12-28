@@ -89,12 +89,9 @@ impl<'a> Encode<SubscribeFilter<'a>> for TopicFilter<'a> {
     {
         // The filters are validated by the SUBSCRIBE before anything is written
         let topic = Buff::write_sync(writer, value.topic.as_bytes())?;
-        writer.write_all(value.qos.as_bytes()).map_err(|error| {
-            Error::new(
-                ErrorKind::StdIo(error.kind()),
-                "while writing SUBSCRIBE topic filter",
-            )
-        })?;
+        writer
+            .write_all(value.qos.as_bytes())
+            .map_err(|error| Error::from_io(&error, "while writing SUBSCRIBE topic filter"))?;
 
         Ok(topic + size_of::<RequestedQos>())
     }

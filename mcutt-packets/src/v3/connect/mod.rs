@@ -306,9 +306,9 @@ impl<'a> Encode<ConnectBuilder<'a>> for ConnectHeader {
     {
         let this = Self::validate_value(value)?;
 
-        writer.write_all(this.as_bytes()).map_err(|error| {
-            Error::new(ErrorKind::StdIo(error.kind()), "writing CONNECT header")
-        })?;
+        writer
+            .write_all(this.as_bytes())
+            .map_err(|error| Error::from_io(&error, "writing CONNECT header"))?;
 
         Ok(size_of::<Self>())
     }

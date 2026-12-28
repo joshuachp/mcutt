@@ -1,0 +1,490 @@
+//! End-to-end tests of `mcutt-tokio`.
+//!
+//! They need a running broker, use `scripts/ci/e2e-test.sh` to start it and run them.
+
+use std::time::{Duration, Instant};
+
+use e2e::tokio::{TestClient, timed};
+use e2e::{Event, Message, unique_topic};
+use eyre::bail;
+use mcutt_tokio::Sender;
+use mcutt_tokio::mcutt_packets::v3::Qos;
+use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
+use mcutt_tokio::mcutt_packets::v3::subscribe::ack::SubAckCode;
+use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn connects_with_a_clean_session() -> eyre::Result<()> {
+    timed(async {
+        let client = TestClient::connect("connect").await?;
+
+        assert!(!client.session_present());
+
+        client.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn connects_with_an_empty_client_id() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("empty-client-id");
+        let mut client =
+            TestClient::connect_with(&TestClient::builder("").empty_client_id()).await?;
+
+        client
+            .subscribe(&[(&topic, RequestedQos::AtMostOnce)])
+            .await?;
+        client.publish(&topic, b"payload", Qos::AtMostOnce).await?;
+
+        assert_eq!(
+            client.recv_message().await?,
+            Message::new(topic, "payload", Qos::AtMostOnce)
+        );
+
+        client.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn persistent_session_keeps_subscriptions_and_messages() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("session");
+        let options = TestClient::builder("session");
+        let persistent = options.clone().persistent_session();
+
+        let mut client = TestClient::connect_with(&persistent).await?;
+        assert!(!client.session_present());
+        client
+            .subscribe(&[(&topic, RequestedQos::AtLeastOnce)])
+            .await?;
+        client.disconnect().await?;
+
+        TestClient::connect("session-publisher")
+            .await?
+            .publish(&topic, b"offline", Qos::AtLeastOnce)
+            .await?;
+
+        let mut client = TestClient::connect_with(&persistent).await?;
+        assert!(client.session_present());
+        assert_eq!(
+            client.recv_message().await?,
+            Message::new(topic, "offline", Qos::AtLeastOnce)
+        );
+        client.disconnect().await?;
+
+        // A clean session removes the stored one from the broker
+        let client = TestClient::connect_with(&options).await?;
+        assert!(!client.session_present());
+        client.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn sending_after_disconnect_fails() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("disconnected");
+        let mut client = TestClient::connect("disconnected").await?;
+
+        client.connection().disconnect().await?;
+
+        assert!(client.publish(&topic, b"", Qos::AtMostOnce).await.is_err());
+        assert!(client.recv_event().await.is_err());
+
+        Ok(())
+    })
+    .await
+}
+
+#[rstest]
+#[case::qos0(Qos::AtMostOnce)]
+#[case::qos1(Qos::AtLeastOnce)]
+#[case::qos2(Qos::ExactlyOnce)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn delivers_a_message(#[case] qos: Qos) -> eyre::Result<()> {
+    timed(async move {
+        let topic = unique_topic("deliver");
+        let mut subscriber = TestClient::connect("subscriber").await?;
+        let mut publisher = TestClient::connect("publisher").await?;
+
+        subscriber
+            .subscribe(&[(&topic, RequestedQos::ExactlyOnce)])
+            .await?;
+
+        // The second message checks that the exchange of the first one was completed
+        for payload in ["first", "second"] {
+            // Waits for the acknowledgements of the broker
+            publisher.publish(&topic, payload.as_bytes(), qos).await?;
+
+            assert_eq!(
+                subscriber.recv_event().await?,
+                Event::Message(Message::new(&topic, payload, qos))
+            );
+
+            if qos == Qos::ExactlyOnce {
+                let event = subscriber.recv_event().await?;
+                assert!(matches!(event, Event::PubRel(_)), "received {event:?}");
+            }
+        }
+
+        publisher.disconnect().await?;
+        subscriber.disconnect().await
+    })
+    .await
+}
+
+#[rstest]
+#[case::qos0(RequestedQos::AtMostOnce, SubAckCode::Qos0, Qos::AtMostOnce)]
+#[case::qos1(RequestedQos::AtLeastOnce, SubAckCode::Qos1, Qos::AtLeastOnce)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn lowers_the_qos_to_the_subscription(
+    #[case] requested: RequestedQos,
+    #[case] code: SubAckCode,
+    #[case] delivered: Qos,
+) -> eyre::Result<()> {
+    timed(async move {
+        let topic = unique_topic("lower-qos");
+        let mut subscriber = TestClient::connect("subscriber").await?;
+        let mut publisher = TestClient::connect("publisher").await?;
+
+        assert_eq!(subscriber.subscribe(&[(&topic, requested)]).await?, [code]);
+        publisher
+            .publish(&topic, b"payload", Qos::ExactlyOnce)
+            .await?;
+
+        assert_eq!(
+            subscriber.recv_message().await?,
+            Message::new(topic, "payload", delivered)
+        );
+
+        publisher.disconnect().await?;
+        subscriber.disconnect().await
+    })
+    .await
+}
+
+#[rstest]
+#[case::single_level("+/value", &["a/value", "b/value"], &["a", "a/b/value", "a/other"])]
+#[case::multi_level("a/#", &["a", "a/b", "a/b/c"], &["b", "b/a"])]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn wildcards_match_the_topics(
+    #[case] filter: &'static str,
+    #[case] matching: &'static [&'static str],
+    #[case] other: &'static [&'static str],
+) -> eyre::Result<()> {
+    timed(async move {
+        let base = unique_topic("wildcard");
+        let mut client = TestClient::connect("wildcard").await?;
+
+        client
+            .subscribe(&[(&format!("{base}/{filter}"), RequestedQos::AtLeastOnce)])
+            .await?;
+
+        // The matching ones are last, so another topic would be received before them
+        for topic in other.iter().chain(matching) {
+            client
+                .publish(&format!("{base}/{topic}"), b"", Qos::AtLeastOnce)
+                .await?;
+        }
+
+        for topic in matching {
+            assert_eq!(
+                client.recv_message().await?.topic,
+                format!("{base}/{topic}")
+            );
+        }
+
+        client.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn subscribes_to_many_filters() -> eyre::Result<()> {
+    timed(async {
+        let base = unique_topic("filters");
+        let topics = ["a", "b", "c"].map(|topic| format!("{base}/{topic}"));
+        let mut client = TestClient::connect("filters").await?;
+
+        // The return codes are in the order of the filters
+        let codes = client
+            .subscribe(&[
+                (&topics[0], RequestedQos::ExactlyOnce),
+                (&topics[1], RequestedQos::AtMostOnce),
+                (&topics[2], RequestedQos::AtLeastOnce),
+            ])
+            .await?;
+        assert_eq!(
+            codes,
+            [SubAckCode::Qos2, SubAckCode::Qos0, SubAckCode::Qos1]
+        );
+
+        let delivered = [Qos::ExactlyOnce, Qos::AtMostOnce, Qos::AtLeastOnce];
+        for (topic, qos) in topics.iter().zip(delivered) {
+            client.publish(topic, b"payload", Qos::ExactlyOnce).await?;
+
+            assert_eq!(
+                client.recv_message().await?,
+                Message::new(topic, "payload", qos)
+            );
+        }
+
+        client.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn unsubscribe_stops_the_delivery() -> eyre::Result<()> {
+    timed(async {
+        let removed = unique_topic("removed");
+        let kept = unique_topic("kept");
+        let mut client = TestClient::connect("unsubscribe").await?;
+
+        client
+            .subscribe(&[
+                (&removed, RequestedQos::AtLeastOnce),
+                (&kept, RequestedQos::AtLeastOnce),
+            ])
+            .await?;
+
+        client
+            .publish(&removed, b"before", Qos::AtLeastOnce)
+            .await?;
+        assert_eq!(client.recv_message().await?.payload, b"before");
+
+        client.unsubscribe(&removed).await?;
+
+        client.publish(&removed, b"after", Qos::AtLeastOnce).await?;
+        client.publish(&kept, b"kept", Qos::AtLeastOnce).await?;
+        assert_eq!(client.recv_message().await?.payload, b"kept");
+
+        client.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn retained_message_is_delivered_until_cleared() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("retained");
+        let mut publisher = TestClient::connect("publisher").await?;
+
+        publisher
+            .publish_retained(&topic, b"retained", Qos::AtLeastOnce)
+            .await?;
+
+        let mut subscriber = TestClient::connect("subscriber").await?;
+        subscriber
+            .subscribe(&[(&topic, RequestedQos::AtLeastOnce)])
+            .await?;
+        assert_eq!(
+            subscriber.recv_message().await?,
+            Message::new(&topic, "retained", Qos::AtLeastOnce)
+        );
+        subscriber.disconnect().await?;
+
+        // An empty payload removes the message
+        publisher
+            .publish_retained(&topic, b"", Qos::AtLeastOnce)
+            .await?;
+
+        let mut subscriber = TestClient::connect("subscriber").await?;
+        subscriber
+            .subscribe(&[(&topic, RequestedQos::AtLeastOnce)])
+            .await?;
+        publisher.publish(&topic, b"live", Qos::AtLeastOnce).await?;
+        assert_eq!(subscriber.recv_message().await?.payload, b"live");
+
+        subscriber.disconnect().await?;
+        publisher.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn will_is_sent_when_the_connection_is_lost() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("will");
+        let mut observer = TestClient::connect("observer").await?;
+        observer
+            .subscribe(&[(&topic, RequestedQos::AtLeastOnce)])
+            .await?;
+
+        TestClient::connect_with(&TestClient::builder("will").will(
+            &topic,
+            b"lost",
+            Qos::AtLeastOnce,
+        ))
+        .await?
+        .abort();
+
+        assert_eq!(
+            observer.recv_message().await?,
+            Message::new(topic, "lost", Qos::AtLeastOnce)
+        );
+
+        observer.disconnect().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn will_is_discarded_after_a_disconnect() -> eyre::Result<()> {
+    timed(async {
+        let topic = unique_topic("no-will");
+        let mut observer = TestClient::connect("observer").await?;
+        observer
+            .subscribe(&[(&topic, RequestedQos::AtLeastOnce)])
+            .await?;
+
+        let options = TestClient::builder("no-will").will(&topic, b"lost", Qos::AtLeastOnce);
+        TestClient::connect_with(&options)
+            .await?
+            .disconnect()
+            .await?;
+
+        // With the same client id, the broker has to be done with the previous connection
+        let mut client = TestClient::connect_with(&options).await?;
+        client.publish(&topic, b"alive", Qos::AtLeastOnce).await?;
+        assert_eq!(observer.recv_message().await?.payload, b"alive");
+
+        client.disconnect().await?;
+        observer.disconnect().await
+    })
+    .await
+}
+
+/// The broker closes the connection after 1.5 times the keep alive without packets.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn keep_alive_keeps_an_idle_client_connected() -> eyre::Result<()> {
+    timed(async {
+        let idle = Duration::from_secs(3);
+        let topic = unique_topic("keep-alive");
+
+        let mut client =
+            TestClient::connect_with(&TestClient::builder("keep-alive").keep_alive(1)).await?;
+        client
+            .subscribe(&[(&topic, RequestedQos::AtLeastOnce)])
+            .await?;
+
+        let start = Instant::now();
+        let publisher = tokio::spawn({
+            let topic = topic.clone();
+            async move {
+                tokio::time::sleep(idle).await;
+
+                TestClient::connect("publisher")
+                    .await?
+                    .publish(&topic, b"awake", Qos::AtLeastOnce)
+                    .await
+            }
+        });
+
+        let mut pings = 0;
+        let message = loop {
+            match client.recv_event().await? {
+                Event::PingResp => pings += 1,
+                Event::Message(message) => break message,
+                event => bail!("unexpected {event:?}"),
+            }
+        };
+
+        assert_eq!(message.payload, b"awake");
+        assert!(start.elapsed() >= idle);
+        assert!(pings >= 2, "only {pings} PINGRESP received");
+
+        publisher.await??;
+
+        client.disconnect().await
+    })
+    .await
+}
+
+#[rstest]
+#[case::qos0(Qos::AtMostOnce)]
+#[case::qos1(Qos::AtLeastOnce)]
+#[case::qos2(Qos::ExactlyOnce)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn queued_messages_are_received_in_order(#[case] qos: Qos) -> eyre::Result<()> {
+    const MESSAGES: u32 = 200;
+
+    timed(async move {
+        let topic = unique_topic("queued");
+        let mut subscriber = TestClient::connect("subscriber").await?;
+        let mut publisher = TestClient::connect("publisher").await?;
+
+        subscriber
+            .subscribe(&[(&topic, RequestedQos::ExactlyOnce)])
+            .await?;
+
+        // The subscriber doesn't read until all the messages are sent
+        for i in 0..MESSAGES {
+            publisher.publish(&topic, &i.to_be_bytes(), qos).await?;
+        }
+
+        for i in 0..MESSAGES {
+            assert_eq!(
+                subscriber.recv_message().await?,
+                Message::new(&topic, i.to_be_bytes(), qos)
+            );
+        }
+
+        publisher.disconnect().await?;
+        subscriber.disconnect().await
+    })
+    .await
+}
+
+/// The biggest packet that can be received is the size of the read buffer of the client.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn receives_a_packet_as_big_as_the_buffer() -> eyre::Result<()> {
+    const BUFFER: usize = 8 * 1024;
+    /// Type, two bytes of remaining length, and the length of the topic
+    const HEADERS: usize = 1 + 2 + 2;
+
+    timed(async {
+        let topic = unique_topic("big");
+        let mut client = TestClient::connect("big").await?;
+        client
+            .subscribe(&[(&topic, RequestedQos::AtMostOnce)])
+            .await?;
+
+        let payload: Vec<u8> = (0..=u8::MAX)
+            .cycle()
+            .take(BUFFER - HEADERS - topic.len())
+            .collect();
+
+        client
+            .connection()
+            .publish(PublishBuilder::new(&topic, &payload))
+            .await?;
+
+        assert_eq!(
+            client.recv_message().await?,
+            Message::new(topic, payload, Qos::AtMostOnce)
+        );
+
+        client.disconnect().await
+    })
+    .await
+}

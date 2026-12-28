@@ -1,0 +1,12 @@
+[package]
+name = "mcutt-test"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Mock MQTT broker for the tests of the mcutt clients"
+
+[dependencies]
+mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }

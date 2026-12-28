@@ -44,6 +44,12 @@ impl Error {
         Self { kind, msg }
     }
 
+    /// Creates an error from an I/O one, with a message describing the context.
+    #[cfg(feature = "std")]
+    pub fn from_io(error: &std::io::Error, msg: &'static str) -> Self {
+        Self::new(ErrorKind::StdIo(error.kind()), msg)
+    }
+
     /// Returns the kind of the error
     pub fn kind(&self) -> ErrorKind {
         self.kind
