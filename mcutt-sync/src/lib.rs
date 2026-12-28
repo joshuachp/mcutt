@@ -35,7 +35,7 @@ use self::writer::{BlockingWriter, WriteWait};
 
 pub use mcutt_core;
 pub use mcutt_packets;
-pub use mcutt_session::Options;
+pub use mcutt_session::{Backoff, Options};
 pub use mcutt_store;
 
 mod semaphore;
@@ -59,8 +59,16 @@ mod writer;
 /// application must be done with the acknowledgement before it.
 ///
 /// The packets not acknowledged are kept in the [`Store`]. Without a clean session, they are sent
-/// again automatically on the next connection created with the same store, see
-/// [`Connection::create_with_store`].
+/// again automatically by [`ReaderHalf::reconnect`], or on the next connection created with the same
+/// store, see [`Connection::create_with_store`].
+///
+/// # Lost connection
+///
+/// The connection is lost when [`Receiver::recv`] returns an I/O error or a protocol violation, or
+/// if a packet can't be written. Until the client [reconnects](ReaderHalf::reconnect):
+///
+/// - A PUBLISH with QoS 1 or 2 is stored, and it's sent after the reconnection.
+/// - The other packets can't be sent, it's an error with [`ErrorKind::Closed`].
 ///
 /// # Acknowledgements
 ///
@@ -81,14 +89,19 @@ pub trait Sender {
     /// Sends a PUBLISH packet.
     ///
     /// The packet identifier of a PUBLISH with QoS 1 or 2 must be reserved with
-    /// [`Sender::reserve_pkid`]. It's still reserved if the packet is invalid. With an I/O error the
-    /// packet could have been sent, so it's kept in the [`Store`].
+    /// [`Sender::reserve_pkid`]. On success the packet is in the [`Store`] until it's acknowledged,
+    /// but it could still have to be sent if the connection is lost. On error it was not accepted,
+    /// and the identifier is still reserved.
     ///
     /// If there are already [`Options::max_inflight`] PUBLISH with QoS 1 or 2 not acknowledged, the
     /// [`WriterHalf`] waits for the next PUBACK or PUBCOMP, in the order of the calls. If
     /// many can be sent at the same time, the order is guaranteed only for the ones of the same thread. They are
     /// received by [`Receiver::recv`], so it must be called from another thread. It's an error if the
     /// [`ReaderHalf`] is dropped, or if the connection is closed.
+    ///
+    /// The packets stored while the connection is lost are in flight too. No acknowledgement can be
+    /// received in the meantime, so it doesn't wait and returns an error with
+    /// [`ErrorKind::MaxInflight`].
     ///
     /// The [`Connection`] can't receive while it's sending, so it doesn't wait and returns an error
     /// with [`ErrorKind::MaxInflight`]. Nothing is sent and the identifier is still reserved: call
@@ -132,7 +145,9 @@ pub trait Sender {
 
     /// Sends a DISCONNECT packet.
     ///
-    /// The Network Connection is closed after the packet is sent.
+    /// The Network Connection is closed after the packet is sent, and the client can't reconnect. If
+    /// the connection is lost nothing is sent, but a [`ReaderHalf::reconnect`] in progress or called
+    /// later fails with [`ErrorKind::Closed`].
     fn disconnect(&self) -> Result<(), Error>;
 }
 
@@ -145,7 +160,8 @@ pub trait Receiver {
     /// and not returned [MQTT-4.3.3-2]. Neither is an acknowledgement that doesn't match a packet
     /// sent.
     ///
-    /// On any other error the Network Connection is closed.
+    /// On any other error the Network Connection is closed. Use [`ReaderHalf::reconnect`] or
+    /// [`Connection::reconnect`] to open a new one.
     fn recv(&mut self) -> Result<Packet<'_>, Error>;
 }
 
@@ -159,6 +175,54 @@ impl ShutdownStream for mio::net::TcpStream {
     fn shutdown_both(&self) -> std::io::Result<()> {
         self.shutdown(std::net::Shutdown::Both)
     }
+}
+
+/// Opens the socket trying the addresses in order, returning the writer and the reader.
+// TODO: use non blocking connect
+fn connect_socket(
+    addr: impl ToSocketAddrs,
+    timeout: Duration,
+) -> Result<(mio::net::TcpStream, mio::net::TcpStream), Error> {
+    let open = |addr| -> std::io::Result<_> {
+        let writer = TcpStream::connect_timeout(&addr, timeout)?;
+
+        writer.set_nodelay(true)?;
+        writer.set_nonblocking(true)?;
+        writer.set_read_timeout(Some(timeout))?;
+        writer.set_write_timeout(Some(timeout))?;
+
+        let reader = writer.try_clone().map(mio::net::TcpStream::from_std)?;
+
+        Ok((mio::net::TcpStream::from_std(writer), reader))
+    };
+
+    let addrs = addr
+        .to_socket_addrs()
+        .map_err(|error| Error::from_io(&error, "while resolving the address"))?;
+
+    let mut last_error = Error::new(ErrorKind::Invalid, "socket addrs");
+
+    for addr in addrs {
+        match open(addr) {
+            Ok(sockets) => return Ok(sockets),
+            Err(error) => {
+                debug!(%addr, %error, "couldn't connect to the address");
+
+                last_error = Error::from_io(&error, "while opening socket");
+            }
+        }
+    }
+
+    Err(last_error)
+}
+
+/// Checks that a packet can be encoded, without sending it.
+fn check_packet<P, V>(value: &V) -> Result<(), Error>
+where
+    P: Encode<V>,
+    V: ?Sized,
+{
+    P::write_sync(&mut std::io::sink(), value).map(drop)
 }
 
 /// The MQTT connection, for both reading  and writing.
@@ -187,36 +251,13 @@ impl<T> Connection<mio::net::TcpStream, T>
 where
     T: Store,
 {
-    // TODO: use non blocking connect
-    fn connect_socket(
-        addr: impl ToSocketAddrs,
-        timeout: Duration,
-    ) -> std::io::Result<Option<(mio::net::TcpStream, mio::net::TcpStream)>> {
-        addr.to_socket_addrs().and_then(|addrs| {
-            addrs
-                .map(|addr| {
-                    let writer = TcpStream::connect_timeout(&addr, timeout)?;
-
-                    writer.set_nodelay(true)?;
-                    writer.set_nonblocking(true)?;
-                    writer.set_read_timeout(Some(timeout))?;
-                    writer.set_write_timeout(Some(timeout))?;
-
-                    let reader = writer.try_clone().map(mio::net::TcpStream::from_std)?;
-
-                    Ok((mio::net::TcpStream::from_std(writer), reader))
-                })
-                .find(Result::is_ok)
-                .transpose()
-        })
-    }
-
     /// Creates a new connection from a socket, with the packets sent on the previous ones.
     ///
     /// The PUBLISH and PUBREL packets not acknowledged are sent again after [`Connection::connect`],
     /// with the same identifiers and before any other packet [MQTT-4.4.0-1]. Their acknowledgements
     /// are returned by [`Receiver::recv`]. Use [`Store::unacked`] and [`Store::get`] before this
-    /// call to know which ones they are, for example after the application restarts.
+    /// call to know which ones they are, for example after the application restarts. To replace a
+    /// connection that was lost, [`Connection::reconnect`] is enough.
     ///
     /// The packets are discarded when connecting with a clean session, or if the previous
     /// connection had one [MQTT-3.1.2-6]. The client id must be the same of the previous connection.
@@ -244,14 +285,12 @@ where
         let buf = FrameBuffer::with_capacity(options.get_max_receive_size())
             .ok_or(Error::new(ErrorKind::Invalid, "max receive size"))?;
 
-        let (mut writer, reader) = Self::connect_socket(addr, timeout)
-            .map_err(|error| Error::from_io(&error, "while opening socket"))
-            .and_then(|opt| opt.ok_or(Error::new(ErrorKind::Invalid, "socket addrs")))?;
+        let (mut writer, reader) = connect_socket(addr, timeout)?;
 
         let wait = WriteWait::new(&mut writer, timeout)
             .map_err(|error| Error::from_io(&error, "while registering the writer"))?;
 
-        let writer = Arc::new(Shared::new(writer, wait, store, options));
+        let writer = Arc::new(Shared::new(writer, wait, store, options)?);
 
         let mut reader = ReaderHalf::create(reader, buf, Arc::clone(&writer))?;
 
@@ -262,6 +301,18 @@ where
             reader,
         })
     }
+
+    /// Opens a new Network Connection after the previous one was lost.
+    ///
+    /// See [`ReaderHalf::reconnect`].
+    pub fn reconnect(
+        &mut self,
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        connect: ConnectBuilder,
+    ) -> Result<ConnAck, Error> {
+        self.reader.reconnect(addr, timeout, connect)
+    }
 }
 
 impl<S, T> Connection<S, T>
@@ -270,7 +321,8 @@ where
 {
     /// Sends a [`Connect`] packet and waits for the Server's [`ConnAck`].
     ///
-    /// The connection is closed if the CONNACK is invalid or the Server refused the connection.
+    /// The connection is closed if the CONNACK is invalid or the Server refused the connection. Call
+    /// [`Connection::reconnect`] to try again.
     ///
     /// It returns after the packets of the [`Store`] are sent again.
     #[instrument(skip(self, connect))]
@@ -279,51 +331,16 @@ where
         for<'a> &'a S: Write,
         S: Read + ShutdownStream,
     {
-        if self.writer.shared.state() != State::Init {
+        let shared = &self.writer.shared;
+
+        if shared.state() != State::Init {
             return Err(Error::new(ErrorKind::Invalid, "CONNECT already sent"));
         }
 
-        trace!("sending CONNECT packet");
+        shared.check_connect(&connect)?;
+        shared.state.transition(State::Init, State::Connecting);
 
-        lock(&self.writer.shared.session)?.check_session(&connect)?;
-        self.writer
-            .shared
-            .options
-            .check_send_size::<Connect, _>(&connect)?;
-
-        self.writer.shared.write_packet::<Connect, _>(&connect)?;
-
-        trace!("waiting for CONNACK packet");
-
-        let connack = self
-            .reader
-            .poll_event()
-            .and_then(|()| self.reader.buf.packet())
-            .and_then(ConnAck::consume)
-            .copied();
-        let connack = self.writer.shared.close_on_err(connack)?;
-
-        trace!("CONNACK received");
-
-        if !connack.return_code().is_accepted() {
-            // The Server will close the connection [MQTT-3.2.2-5]
-            self.writer.shared.close();
-
-            return Ok(connack);
-        }
-
-        // Send the PINGREQ in time for the keep alive [MQTT-3.1.2-23]
-        self.writer
-            .shared
-            .close_on_err(self.reader.set_keep_alive(connect.get_keepalive()))?;
-
-        self.writer
-            .shared
-            .close_on_err(self.writer.shared.resume_session(&connect, &connack))?;
-
-        self.writer.shared.set_state(State::Connected);
-
-        Ok(connack)
+        self.reader.handshake(&connect, None)
     }
 
     /// Sends a PUBLISH packet.
@@ -434,21 +451,37 @@ impl AtomicState {
     const fn encode(state: State) -> u8 {
         match state {
             State::Init => 0,
-            State::Connected => 1,
-            State::Closed => 2,
+            State::Connecting => 1,
+            State::Connected => 2,
+            State::Lost => 3,
+            State::Closed => 4,
         }
     }
 
     fn load(&self) -> State {
         match self.0.load(Ordering::Acquire) {
             0 => State::Init,
-            1 => State::Connected,
+            1 => State::Connecting,
+            2 => State::Connected,
+            3 => State::Lost,
             _ => State::Closed,
         }
     }
 
     fn store(&self, state: State) {
         self.0.store(Self::encode(state), Ordering::Release);
+    }
+
+    /// Changes the state only if it's the expected one, returning whether it was.
+    fn transition(&self, from: State, to: State) -> bool {
+        self.0
+            .compare_exchange(
+                Self::encode(from),
+                Self::encode(to),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 }
 
@@ -535,8 +568,12 @@ struct Shared<W, T> {
     /// Must not be locked after `wait`.
     session: Mutex<Session<T>>,
     /// Locked while writing a packet, so it's not interleaved with the ones of other threads.
+    ///
+    /// The socket is replaced only while it's locked, so an error of the previous one can't close the
+    /// new connection.
     wait: Mutex<WriteWait>,
-    inner: W,
+    /// Locked only to clone or replace it, so the socket can be closed during a write.
+    inner: Mutex<Arc<W>>,
     options: Options,
     /// Slots for the PUBLISH in flight.
     inflight: Arc<Semaphore>,
@@ -550,19 +587,25 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, Error> {
 }
 
 impl<W, T> Shared<W, T> {
-    fn new(inner: W, wait: WriteWait, store: T, options: Options) -> Self
+    fn new(inner: W, wait: WriteWait, store: T, options: Options) -> Result<Self, Error>
     where
         T: Store,
     {
-        Self {
+        let session = Session::new(store);
+
+        // They are counted even over the limit
+        let inflight = Semaphore::new(options.get_max_inflight());
+        inflight.set_used(session.in_flight()?);
+
+        Ok(Self {
             sent_flag: AtomicBool::new(false),
             state: AtomicState::new(State::Init),
-            session: Mutex::new(Session::new(store)),
+            session: Mutex::new(session),
             wait: Mutex::new(wait),
-            inner,
+            inner: Mutex::new(Arc::new(inner)),
             options,
-            inflight: Arc::new(Semaphore::new(options.get_max_inflight())),
-        }
+            inflight: Arc::new(inflight),
+        })
     }
 
     fn into_store(self) -> T
@@ -579,8 +622,10 @@ impl<W, T> Shared<W, T> {
         self.state.load()
     }
 
-    fn set_state(&self, state: State) {
-        self.state.store(state);
+    /// Returns the current socket.
+    fn stream(&self) -> Arc<W> {
+        // It's always valid, nothing can panic while it's locked
+        Arc::clone(&self.inner.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Checks that the CONNECT was accepted and the connection is still open.
@@ -588,7 +633,7 @@ impl<W, T> Shared<W, T> {
         self.state().ensure_connected()
     }
 
-    /// Closes the Network Connection.
+    /// Closes the Network Connection, the client can't reconnect.
     ///
     /// No other packet can be sent after this call.
     #[instrument(skip_all)]
@@ -596,16 +641,43 @@ impl<W, T> Shared<W, T> {
     where
         W: ShutdownStream,
     {
-        self.set_state(State::Closed);
+        self.state.store(State::Closed);
 
-        if let Err(error) = self.inner.shutdown_both() {
-            // The connection could already be closed by the peer
-            debug!(%error, "couldn't shutdown the socket");
-        }
-
+        self.shutdown();
         self.inflight.close();
 
         info!("connection closed");
+    }
+
+    /// Closes the Network Connection after an error, the client can reconnect.
+    ///
+    /// It does nothing if it's already closed.
+    #[instrument(skip_all)]
+    fn lose(&self)
+    where
+        W: ShutdownStream,
+    {
+        let lost = self.state.transition(State::Connecting, State::Lost)
+            || self.state.transition(State::Connected, State::Lost);
+
+        if !lost {
+            return;
+        }
+
+        self.shutdown();
+        self.inflight.set_down(true);
+
+        info!("connection lost");
+    }
+
+    fn shutdown(&self)
+    where
+        W: ShutdownStream,
+    {
+        if let Err(error) = self.stream().shutdown_both() {
+            // The connection could already be closed by the peer
+            debug!(%error, "couldn't shutdown the socket");
+        }
     }
 
     /// Closes the Network Connection if the result is an error.
@@ -616,7 +688,7 @@ impl<W, T> Shared<W, T> {
         res.inspect_err(|err| {
             warn!(%err, "closing the connection on error");
 
-            self.close();
+            self.lose();
         })
     }
 
@@ -632,7 +704,7 @@ impl<W, T> Shared<W, T> {
             if err.is_io() {
                 warn!(%err, "closing the connection on write error");
 
-                self.close();
+                self.lose();
             }
         })
     }
@@ -680,12 +752,15 @@ where
         V: ?Sized,
         W: ShutdownStream,
     {
+        let mut wait = lock(&self.wait)?;
+
+        // After the lock, the connection could be lost or replaced by a new one while waiting for it
         self.ensure_connected()?;
 
-        self.write_packet::<P, V>(value)
+        self.write_locked::<P, V>(&mut wait, value)
     }
 
-    /// Encodes and writes a packet.
+    /// Encodes and writes a packet, also before the CONNACK.
     fn write_packet<P, V>(&self, value: &V) -> Result<(), Error>
     where
         P: Encode<V>,
@@ -693,6 +768,11 @@ where
         W: ShutdownStream,
     {
         let mut wait = lock(&self.wait)?;
+
+        // It could be closed by another thread while waiting for the lock
+        if !self.state().is_open() {
+            return Err(closed_error());
+        }
 
         self.write_locked::<P, V>(&mut wait, value)
     }
@@ -704,12 +784,8 @@ where
         V: ?Sized,
         W: ShutdownStream,
     {
-        // It could be closed by another thread while waiting for the lock
-        if self.state() == State::Closed {
-            return Err(closed_error());
-        }
-
-        let mut writer = BlockingWriter::new(&self.inner, wait);
+        let stream = self.stream();
+        let mut writer = BlockingWriter::new(&*stream, wait);
 
         let res = P::write_sync(&mut writer, value).and_then(|_| {
             writer
@@ -724,7 +800,45 @@ where
         Ok(())
     }
 
-    /// Updates the session for the CONNACK, and sends again the packets not acknowledged.
+    /// Checks that the CONNECT is valid and it can be sent with the packets stored.
+    fn check_connect(&self, connect: &ConnectBuilder<'_>) -> Result<(), Error>
+    where
+        T: Store,
+    {
+        lock(&self.session)?.check_session(connect)?;
+        self.options.check_send_size::<Connect, _>(connect)?;
+
+        check_packet::<Connect, _>(connect)
+    }
+
+    /// Replaces the socket after the connection was lost.
+    fn replace(&self, inner: W, wait: WriteWait) -> Result<(), Error>
+    where
+        T: Store,
+        W: ShutdownStream,
+    {
+        lock(&self.session)?.reset()?;
+
+        let mut current = lock(&self.wait)?;
+
+        *current = wait;
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(inner);
+        self.sent_flag.store(false, Ordering::Release);
+
+        // After the socket is replaced, so it's closed by a concurrent disconnect
+        if !self.state.transition(State::Lost, State::Connecting) {
+            self.shutdown();
+
+            return Err(closed_error());
+        }
+
+        Ok(())
+    }
+
+    /// Updates the session for the CONNACK, and sends the packets stored.
+    ///
+    /// The session is locked until the state changes. A PUBLISH of another thread is either stored
+    /// before, or sent after the ones stored.
     fn resume_session(&self, connect: &ConnectBuilder<'_>, connack: &ConnAck) -> Result<(), Error>
     where
         T: Store,
@@ -732,12 +846,19 @@ where
     {
         let mut session = lock(&self.session)?;
 
-        self.inflight.set_used(session.connected(connect, connack)?);
+        self.inflight
+            .release_many(session.connected(connect, connack)?);
 
         while session.resend(|packet| match packet {
             Resend::Publish(publish) => self.write_packet::<Publish, _>(&publish),
             Resend::PubRel(response) => self.respond(response),
         })? {}
+
+        if !self.state.transition(State::Connecting, State::Connected) {
+            return Err(closed_error());
+        }
+
+        self.inflight.set_down(false);
 
         Ok(())
     }
@@ -781,7 +902,10 @@ where
     where
         F: FnOnce(&'s Semaphore) -> Result<Permit<'s>, Error>,
     {
-        self.ensure_connected()?;
+        match self.state() {
+            state @ (State::Init | State::Closed) => state.ensure_connected()?,
+            State::Connecting | State::Connected | State::Lost => {}
+        }
         // Before waiting, since it could never be sent
         self.options.check_send_size::<Publish, _>(&publish)?;
 
@@ -790,20 +914,48 @@ where
             let needs_slot = lock(&self.session)?.needs_slot(&publish)?;
             let permit = needs_slot.then(|| acquire(&self.inflight)).transpose()?;
 
-            let taken = lock(&self.session)?.publish(&publish, permit.is_some(), || {
-                self.write_packet::<Publish, _>(&publish)
-            })?;
+            let taken = self.publish_or_queue(&publish, permit.is_some())?;
 
             if let Some(permit) = permit.filter(|_| taken) {
                 permit.forget();
             }
         } else {
-            self.write_packet::<Publish, _>(&publish)?;
+            self.send::<Publish, _>(&publish)?;
         }
 
         debug!(qos = %publish.publish_qos(), "PUBLISH packet sent");
 
         Ok(())
+    }
+
+    /// Sends a PUBLISH with QoS 1 or 2, or stores it if the connection is lost.
+    ///
+    /// Returns whether the slot was taken.
+    fn publish_or_queue(&self, publish: &PublishBuilder, has_slot: bool) -> Result<bool, Error> {
+        // The state can't change to connected while it's locked
+        let mut session = lock(&self.session)?;
+
+        if self.state() == State::Connected {
+            let res = session.publish(publish, has_slot, || self.send::<Publish, _>(publish));
+
+            match res {
+                // Lost before writing it
+                Err(err) if err.kind() == ErrorKind::Closed => {}
+                res => return res,
+            }
+        }
+
+        // Nothing would ever send it
+        if self.state() == State::Closed || self.inflight.is_reader_dropped() {
+            return Err(closed_error());
+        }
+
+        // Or every reconnection would fail
+        check_packet::<Publish, _>(publish)?;
+
+        debug!("connection lost, storing the PUBLISH");
+
+        session.queue(publish, has_slot)
     }
 
     /// Subscribes to one or more topic
@@ -815,7 +967,7 @@ where
             let packet = SubscribeBuilder::new(pkid, filters);
             self.options.check_send_size::<Subscribe, _>(&packet)?;
 
-            self.write_packet::<Subscribe, _>(&packet)
+            self.send::<Subscribe, _>(&packet)
         })?;
 
         debug!(pkid, "SUBSCRIBE packet sent");
@@ -836,7 +988,7 @@ where
             let packet = UnsubscribeBuilder::new(pkid, filters);
             self.options.check_send_size::<Unsubscribe, _>(&packet)?;
 
-            self.write_packet::<Unsubscribe, _>(&packet)
+            self.send::<Unsubscribe, _>(&packet)
         })?;
 
         debug!(pkid, "UNSUBSCRIBE packet sent");
@@ -857,17 +1009,34 @@ where
     /// Sends the DISCONNECT and closes the Network Connection [MQTT-3.14.4-1].
     #[instrument(skip_all)]
     fn disconnect(&self) -> Result<(), Error> {
-        self.ensure_connected()?;
+        loop {
+            match self.state() {
+                state @ (State::Init | State::Closed) => return state.ensure_connected(),
+                state @ (State::Connecting | State::Lost) => {
+                    if self.state.transition(state, State::Closed) {
+                        // There could already be a new socket
+                        self.close();
 
-        let mut wait = lock(&self.wait)?;
+                        return Ok(());
+                    }
+                }
+                State::Connected => {
+                    let mut wait = lock(&self.wait)?;
 
-        let res = self.write_locked::<Disconnect, _>(&mut wait, &());
+                    if self.state() != State::Connected {
+                        continue;
+                    }
 
-        // No other packet can be sent after a DISCONNECT [MQTT-3.14.4-2]. It's still locked, so the
-        // other threads can't send one in the meantime.
-        self.close();
+                    let res = self.write_locked::<Disconnect, _>(&mut wait, &());
 
-        res
+                    // No other packet can be sent after a DISCONNECT [MQTT-3.14.4-2]. It's still
+                    // locked, so the other threads can't send one in the meantime.
+                    self.close();
+
+                    return res;
+                }
+            }
+        }
     }
 }
 
@@ -972,7 +1141,9 @@ impl<R, T> ReaderHalf<R, T> {
     /// The events are only used to wake up. A new one is guaranteed only after the source returned
     /// [`WouldBlock`](std::io::ErrorKind::WouldBlock), so both the timer and the socket are always
     /// read before polling.
-    fn poll_event(&mut self) -> Result<(), Error>
+    ///
+    /// It's an error if there is no packet before the deadline.
+    fn poll_event(&mut self, deadline: Option<Instant>) -> Result<(), Error>
     where
         R: Read + ShutdownStream,
         for<'a> &'a R: Write,
@@ -996,12 +1167,97 @@ impl<R, T> ReaderHalf<R, T> {
                 Err(err) => return Err(err),
             }
 
+            let mut wait = Duration::from_millis(100);
+
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+
+                if left.is_zero() {
+                    return Err(Error::new(
+                        ErrorKind::StdIo(std::io::ErrorKind::TimedOut),
+                        "while waiting for a packet",
+                    ));
+                }
+
+                wait = wait.min(left);
+            }
+
             self.poll
-                .poll(&mut self.events, Some(Duration::from_millis(100)))
+                .poll(&mut self.events, Some(wait))
                 .map_err(|error| Error::from_io(&error, "while polling"))?;
         }
 
         Ok(())
+    }
+}
+
+impl<T> ReaderHalf<mio::net::TcpStream, T>
+where
+    T: Store,
+{
+    /// Opens a new Network Connection after the previous one was lost.
+    ///
+    /// Call it when [`Receiver::recv`] fails. The [`WriterHalf`]s are still valid, and can be used
+    /// in the meantime as described in [`Sender`]. It tries only once and it can be called again
+    /// if it fails, use [`Backoff`] for the delay between the attempts.
+    ///
+    /// Without a clean session, the PUBLISH and PUBREL packets not acknowledged are sent again as
+    /// for [`Connection::create_with_store`]. With one they are discarded [MQTT-3.1.2-6]. The
+    /// PUBLISH packets stored while the connection was lost are always sent, after the other ones.
+    ///
+    /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. If the
+    /// [`ConnAck::session_present`] is `false` the Server lost the subscriptions, so the application
+    /// must subscribe again.
+    ///
+    /// The timeout is for each one of the addresses, for the CONNACK and for sending the packets as
+    /// in [`Connection::create`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ErrorKind::Closed`] if the connection was closed by [`Sender::disconnect`], it can't be
+    /// opened again. It's also an error if it's still open, or if [`Connection::connect`] was never
+    /// called.
+    ///
+    /// Like for [`Connection::connect`], it's not an error if the Server refused the connection.
+    #[instrument(skip_all)]
+    pub fn reconnect(
+        &mut self,
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        connect: ConnectBuilder,
+    ) -> Result<ConnAck, Error> {
+        self.shared.state().ensure_lost()?;
+        self.shared.check_connect(&connect)?;
+
+        let (mut writer, reader) = connect_socket(addr, timeout)?;
+        let wait = WriteWait::new(&mut writer, timeout)
+            .map_err(|error| Error::from_io(&error, "while registering the writer"))?;
+
+        self.replace_socket(reader)?;
+        self.shared.replace(writer, wait)?;
+
+        // Without a deadline if it's too far to be represented
+        self.handshake(&connect, Instant::now().checked_add(timeout))
+    }
+
+    /// Discards the state of the previous socket, and registers the new one.
+    fn replace_socket(&mut self, reader: mio::net::TcpStream) -> Result<(), Error> {
+        // Explicitly, since the writer could still have the same socket open
+        if let Err(error) = self.poll.registry().deregister(&mut self.inner) {
+            debug!(%error, "couldn't deregister the previous socket");
+        }
+
+        self.inner = reader;
+        self.register()?;
+
+        self.buf.reset();
+
+        // Until the CONNACK, discarding a previous tick
+        self.timer
+            .set(None)
+            .and_then(|()| self.timer.expired())
+            .map(drop)
+            .map_err(|error| Error::from_io(&error, "while stopping the timer"))
     }
 }
 
@@ -1011,6 +1267,50 @@ where
     R: Read + ShutdownStream,
     for<'a> &'a R: Write,
 {
+    /// Sends the CONNECT and waits for the CONNACK, then sends the packets stored.
+    ///
+    /// The connection is lost if it fails.
+    fn handshake(
+        &mut self,
+        connect: &ConnectBuilder<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<ConnAck, Error> {
+        let res = self.try_handshake(connect, deadline);
+
+        self.shared.close_on_err(res)
+    }
+
+    fn try_handshake(
+        &mut self,
+        connect: &ConnectBuilder<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<ConnAck, Error> {
+        trace!("sending CONNECT packet");
+
+        self.shared.write_packet::<Connect, _>(connect)?;
+
+        trace!("waiting for CONNACK packet");
+
+        self.poll_event(deadline)?;
+        let connack = *ConnAck::consume(self.buf.packet()?)?;
+
+        trace!("CONNACK received");
+
+        if !connack.return_code().is_accepted() {
+            // The Server will close the connection [MQTT-3.2.2-5]
+            self.shared.lose();
+
+            return Ok(connack);
+        }
+
+        // Send the PINGREQ in time for the keep alive [MQTT-3.1.2-23]
+        self.set_keep_alive(connect.get_keepalive())?;
+
+        self.shared.resume_session(connect, &connack)?;
+
+        Ok(connack)
+    }
+
     /// Reads the next packet to deliver, handling the ones that are not.
     ///
     /// The packet is left in the read buffer.
@@ -1018,7 +1318,7 @@ where
         loop {
             self.buf.consume();
 
-            self.poll_event()?;
+            self.poll_event(None)?;
 
             let bytes = match self.buf.frame() {
                 Frame::Packet(bytes) => bytes,
@@ -1038,14 +1338,20 @@ where
             let mut session = lock(&self.shared.session)?;
             let handled = session.handle(&packet)?;
 
-            if let Some(response) = handled.response {
-                self.shared.respond(response)?;
-            }
+            let responded = handled
+                .response
+                .map_or(Ok(()), |response| self.shared.respond(response));
 
             drop(session);
 
             if handled.freed {
                 self.shared.inflight.release();
+            }
+
+            // The session is already updated, so the packet must be delivered even if the connection
+            // was lost. The next call returns the error.
+            if !handled.deliver {
+                responded?;
             }
 
             if handled.deliver {
@@ -1064,7 +1370,7 @@ where
     /// Receives from the socket.
     #[instrument(skip(self))]
     fn recv(&mut self) -> Result<Packet<'_>, Error> {
-        if self.shared.state() == State::Closed {
+        if matches!(self.shared.state(), State::Lost | State::Closed) {
             return Err(closed_error());
         }
 

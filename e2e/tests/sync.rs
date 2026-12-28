@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use e2e::sync::{TestClient, timed};
-use e2e::{Event, Message, unique_topic};
+use e2e::{Event, Message, Proxy, unique_topic};
 use eyre::{bail, eyre};
 use mcutt_sync::mcutt_packets::v3::Qos;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
@@ -547,5 +547,108 @@ fn too_big_message_is_not_sent_again() -> eyre::Result<()> {
 
         // Removes the session from the broker
         TestClient::connect_with(&options)?.disconnect()
+    })
+}
+
+/// The client and the broker continue from the same state, with nothing lost or duplicated.
+#[test]
+#[ignore = "requires the MQTT broker"]
+fn reconnects_with_the_session() -> eyre::Result<()> {
+    const BATCH: u8 = 10;
+
+    timed(|| {
+        let to_client = unique_topic("reconnect-in");
+        let from_client = unique_topic("reconnect-out");
+        let proxy = Proxy::start()?;
+        let options = TestClient::builder("reconnect");
+        let persistent = options.clone().persistent_session().proxy(&proxy);
+
+        let mut other = TestClient::connect("reconnect-other")?;
+        other.subscribe(&[(&from_client, RequestedQos::ExactlyOnce)])?;
+        let mut client = TestClient::connect_with(&persistent)?;
+        client.subscribe(&[(&to_client, RequestedQos::ExactlyOnce)])?;
+
+        for round in 0..5 {
+            let mut last = None;
+            for i in 0..2 * BATCH {
+                if i == BATCH {
+                    // While the broker is acknowledging the first ones
+                    proxy.cut();
+                    while client.recv_event().is_ok() {}
+                    other.publish(&to_client, &[round], Qos::ExactlyOnce)?;
+                }
+
+                let pkid = client.connection().reserve_pkid()?;
+                let payload = [round, i];
+                let publish = PublishBuilder::new(&from_client, &payload)
+                    .qos(PublishQos::ExactlyOnce { pkid, dup: false });
+                client.connection().publish(publish)?;
+                last = Some(pkid);
+            }
+
+            client.reconnect(&persistent)?;
+            assert!(client.session_present());
+
+            // The packets are sent in order, so the last one queued is acknowledged last
+            let mut received = false;
+            let mut acked = false;
+            while !received || !acked {
+                match client.recv_event()? {
+                    Event::Message(message) => {
+                        assert!(!received, "received twice");
+                        assert_eq!(message, Message::new(&to_client, [round], Qos::ExactlyOnce));
+                        received = true;
+                    }
+                    Event::PubComp(pkid) => acked |= Some(pkid) == last,
+                    Event::PubRec(_) | Event::PubRel(_) | Event::PingResp => {}
+                    event => bail!("unexpected {event:?}"),
+                }
+            }
+
+            for i in 0..2 * BATCH {
+                assert_eq!(
+                    other.recv_message()?,
+                    Message::new(&from_client, [round, i], Qos::ExactlyOnce)
+                );
+            }
+        }
+
+        client.disconnect()?;
+        other.disconnect()?;
+
+        // Removes the session from the broker
+        TestClient::connect_with(&options)?.disconnect()
+    })
+}
+
+/// The broker loses the subscriptions with a clean session, the application subscribes again.
+#[test]
+#[ignore = "requires the MQTT broker"]
+fn reconnects_with_a_clean_session() -> eyre::Result<()> {
+    timed(|| {
+        let topic = unique_topic("reconnect-clean");
+        let proxy = Proxy::start()?;
+        let options = TestClient::builder("reconnect-clean").proxy(&proxy);
+        let filter = [(topic.as_str(), RequestedQos::AtLeastOnce)];
+
+        let mut publisher = TestClient::connect("reconnect-publisher")?;
+        let mut client = TestClient::connect_with(&options)?;
+        client.subscribe(&filter)?;
+
+        proxy.cut();
+        assert!(client.recv_event().is_err());
+        client.reconnect(&options)?;
+        assert!(!client.session_present());
+
+        publisher.publish(&topic, b"lost", Qos::AtLeastOnce)?;
+        client.subscribe(&filter)?;
+        publisher.publish(&topic, b"received", Qos::AtLeastOnce)?;
+        assert_eq!(
+            client.recv_message()?,
+            Message::new(topic.as_str(), "received", Qos::AtLeastOnce)
+        );
+
+        client.disconnect()?;
+        publisher.disconnect()
     })
 }

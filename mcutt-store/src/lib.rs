@@ -63,6 +63,16 @@ pub trait Store {
     /// If the packet identifier is not in use, or the store failed.
     fn set(&mut self, pkid: NonZero<u16>, entry: Entry) -> Result<(), Error>;
 
+    /// Changes an [`Entry::Queued`] to an [`Entry::Publish`], moving it last in the order of
+    /// [`Store::unacked`].
+    ///
+    /// It's called before the PUBLISH is sent for the first time.
+    ///
+    /// # Errors
+    ///
+    /// If the entry is not queued, or the store failed.
+    fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error>;
+
     /// Removes an entry, the packet identifier can be reserved again.
     ///
     /// It does nothing if the identifier is not in use.
@@ -82,9 +92,9 @@ pub trait Store {
         F: FnMut(EntryState) -> bool;
 
     /// Returns the identifiers of the PUBLISH and PUBREL packets not acknowledged, in the order they
-    /// were sent.
+    /// were sent or [queued](Entry::Queued).
     ///
-    /// It's the order to send them again on a new connection [MQTT-4.6.0-1].
+    /// It's the order to send them on a new connection [MQTT-4.6.0-1].
     ///
     /// # Errors
     ///
@@ -146,6 +156,8 @@ pub trait Store {
 pub enum Entry {
     /// Reserved by the application, no packet was sent.
     Reserved,
+    /// PUBLISH accepted while there was no connection, it was never sent.
+    Queued(StoredPublish),
     /// PUBLISH sent and not acknowledged by a PUBACK or PUBREC.
     Publish(StoredPublish),
     /// PUBREL sent and not acknowledged by a PUBCOMP.
@@ -165,6 +177,7 @@ impl Entry {
     pub fn state(&self) -> EntryState {
         match self {
             Entry::Reserved => EntryState::Reserved,
+            Entry::Queued(_) => EntryState::Queued,
             Entry::Publish(publish) => match publish.qos {
                 StoredQos::AtLeastOnce => EntryState::PubAck,
                 StoredQos::ExactlyOnce => EntryState::PubRec,
@@ -181,6 +194,8 @@ impl Entry {
 pub enum EntryState {
     /// The packet to be sent.
     Reserved,
+    /// A connection, for a PUBLISH that was never sent.
+    Queued,
     /// PUBACK, for a PUBLISH with QoS 1.
     PubAck,
     /// PUBREC, for a PUBLISH with QoS 2.
@@ -194,12 +209,12 @@ pub enum EntryState {
 }
 
 impl EntryState {
-    /// Returns `true` for a PUBLISH or PUBREL, that must be sent again on a new connection.
+    /// Returns `true` for a PUBLISH or PUBREL, that must be sent on a new connection.
     #[must_use]
     pub fn is_unacked(self) -> bool {
         matches!(
             self,
-            EntryState::PubAck | EntryState::PubRec | EntryState::PubComp
+            EntryState::Queued | EntryState::PubAck | EntryState::PubRec | EntryState::PubComp
         )
     }
 }
@@ -244,14 +259,15 @@ impl StoredPublish {
         })
     }
 
-    /// Returns the packet to send the PUBLISH again, with the DUP flag [MQTT-3.3.1-1].
+    /// Returns the packet to send the PUBLISH.
     ///
-    /// The packet identifier must be the original one [MQTT-4.4.0-1].
+    /// The DUP flag must be set only if it was already sent [MQTT-3.3.1-1], with the original packet
+    /// identifier [MQTT-4.4.0-1].
     #[must_use]
-    pub fn builder(&self, pkid: NonZero<u16>) -> PublishBuilder<'_> {
+    pub fn builder(&self, pkid: NonZero<u16>, dup: bool) -> PublishBuilder<'_> {
         let qos = match self.qos {
-            StoredQos::AtLeastOnce => PublishQos::AtLeastOnce { pkid, dup: true },
-            StoredQos::ExactlyOnce => PublishQos::ExactlyOnce { pkid, dup: true },
+            StoredQos::AtLeastOnce => PublishQos::AtLeastOnce { pkid, dup },
+            StoredQos::ExactlyOnce => PublishQos::ExactlyOnce { pkid, dup },
         };
 
         let publish = PublishBuilder::new(&self.topic, &self.payload).qos(qos);
@@ -289,7 +305,8 @@ mod tests {
             for publish in [publish, publish.retain()] {
                 let stored = StoredPublish::new(&publish).unwrap();
 
-                assert_eq!(stored.builder(pkid), publish.qos(again));
+                assert_eq!(stored.builder(pkid, false), publish);
+                assert_eq!(stored.builder(pkid, true), publish.qos(again));
             }
         }
     }

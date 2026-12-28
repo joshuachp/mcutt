@@ -11,8 +11,8 @@ use mcutt_tokio::mcutt_store::MemoryStore;
 use mcutt_tokio::{Connection, Receiver, Sender};
 
 use crate::{
-    CONNECT_TIMEOUT, Event, Message, TEST_TIMEOUT, TestClientBuilder, broker_addr, expected_acks,
-    publish_qos, subscribe_filters,
+    CONNECT_TIMEOUT, Event, Message, TEST_TIMEOUT, TestClientBuilder, expected_acks, publish_qos,
+    subscribe_filters,
 };
 
 /// Runs a test, failing if it takes more than 30 seconds.
@@ -52,7 +52,7 @@ impl TestClient {
         options: &TestClientBuilder,
         store: MemoryStore,
     ) -> eyre::Result<Self> {
-        let addr = broker_addr();
+        let addr = options.addr();
 
         let mut connection =
             Connection::create_with_options(addr.as_str(), CONNECT_TIMEOUT, store, options.limits)
@@ -74,6 +74,19 @@ impl TestClient {
     /// Connects a client with the default options.
     pub async fn connect(name: &str) -> eyre::Result<Self> {
         Self::connect_with(&Self::builder(name)).await
+    }
+
+    /// Connects again after the connection was lost, with the same store.
+    pub async fn reconnect(&mut self, options: &TestClientBuilder) -> eyre::Result<()> {
+        let connack = self
+            .connection
+            .reconnect(options.addr().as_str(), CONNECT_TIMEOUT, options.packet()?)
+            .await?
+            .error_for_code()?;
+
+        self.session_present = connack.session_present();
+
+        Ok(())
     }
 
     /// Returns whether the broker had a session for the client.

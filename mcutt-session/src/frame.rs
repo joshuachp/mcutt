@@ -292,6 +292,14 @@ impl FrameBuffer {
         }
     }
 
+    /// Discards all the bytes read, to use the buffer for a new connection.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.frame = None;
+        self.filled = 0;
+        self.discard = None;
+    }
+
     /// Moves the bytes left to the start of the buffer.
     fn backshift(&mut self) {
         self.buf.copy_within(self.pos..self.filled, 0);
@@ -307,6 +315,23 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn reset_discards_a_partial_packet() {
+        const PINGRESP: [u8; 2] = [0xD0, 0];
+
+        // The start of a small packet, and of a PUBLISH that is too big
+        for partial in [&[0x40, 2, 0][..], &[0x30, 100, 0, 1, b'a', 1]] {
+            let mut buffer = FrameBuffer::with_capacity(16).unwrap();
+            buffer.unfilled().unwrap().unwrap()[..partial.len()].copy_from_slice(partial);
+            buffer.advance(partial.len());
+            assert!(buffer.unfilled().unwrap().is_some());
+
+            buffer.reset();
+
+            assert_eq!(read_all(&mut buffer, &PINGRESP, 16), [PINGRESP]);
+        }
+    }
 
     /// Reads all the packets, with at most `chunk` bytes for each read.
     fn read_all(buffer: &mut FrameBuffer, mut input: &[u8], chunk: usize) -> Vec<Vec<u8>> {

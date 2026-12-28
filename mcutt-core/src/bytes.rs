@@ -15,6 +15,8 @@ pub enum ErrorKind {
     MaxInflight,
     /// The packet is bigger than the maximum size.
     PacketTooBig,
+    /// The connection is closed.
+    Closed,
     #[cfg(feature = "std")]
     /// Std io error
     StdIo(std::io::ErrorKind),
@@ -29,6 +31,7 @@ impl core::fmt::Display for ErrorKind {
             ErrorKind::Overflow => write!(f, "overflowed"),
             ErrorKind::MaxInflight => write!(f, "too many packets in flight"),
             ErrorKind::PacketTooBig => write!(f, "packet is too big"),
+            ErrorKind::Closed => write!(f, "closed"),
             #[cfg(feature = "std")]
             ErrorKind::StdIo(kind) => write!(f, "{kind}"),
         }

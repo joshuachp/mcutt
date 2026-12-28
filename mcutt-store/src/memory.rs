@@ -110,6 +110,26 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        let seq = self.next_seq();
+
+        match self.slab.get_mut(index_from_pkid(pkid)) {
+            Some(item) if item.entry.state() == EntryState::Queued => {
+                // The placeholder is always replaced
+                if let Entry::Queued(publish) = core::mem::replace(&mut item.entry, Entry::Reserved)
+                {
+                    *item = Item {
+                        seq,
+                        entry: Entry::Publish(publish),
+                    };
+                }
+
+                Ok(())
+            }
+            _ => Err(Error::new(ErrorKind::Invalid, "PUBLISH not queued")),
+        }
+    }
+
     fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
         self.slab.remove(index_from_pkid(pkid));
 
@@ -188,13 +208,17 @@ mod tests {
 
     use super::*;
 
-    fn publish() -> Entry {
-        Entry::Publish(StoredPublish {
+    fn stored() -> StoredPublish {
+        StoredPublish {
             topic: "a/b".into(),
             payload: b"payload".to_vec(),
             qos: StoredQos::ExactlyOnce,
             retain: false,
-        })
+        }
+    }
+
+    fn publish() -> Entry {
+        Entry::Publish(stored())
     }
 
     #[test]
@@ -255,6 +279,27 @@ mod tests {
 
         store.set(pkids[3], Entry::PubRel).unwrap();
         assert_eq!(store.unacked().unwrap(), [pkids[1], pkids[0], pkids[3]]);
+    }
+
+    #[test]
+    fn mark_sent_only_if_queued() {
+        let mut store = MemoryStore::new();
+        let [first, second] = std::array::from_fn(|_| store.reserve().unwrap());
+
+        // Unknown, reserved and already sent
+        assert!(store.mark_sent(NonZero::<u16>::MAX).is_err());
+        assert!(store.mark_sent(first).is_err());
+        assert_eq!(store.state(first).unwrap(), Some(EntryState::Reserved));
+
+        store.set(first, Entry::Queued(stored())).unwrap();
+        store.set(second, Entry::Queued(stored())).unwrap();
+        assert_eq!(store.state(first).unwrap(), Some(EntryState::Queued));
+        assert_eq!(store.unacked().unwrap(), [first, second]);
+
+        store.mark_sent(first).unwrap();
+        assert_eq!(store.get(first).unwrap().as_deref(), Some(&publish()));
+        assert_eq!(store.unacked().unwrap(), [second, first]);
+        assert!(store.mark_sent(first).is_err());
     }
 
     #[test]

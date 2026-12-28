@@ -94,6 +94,26 @@ impl MockBroker {
     }
 }
 
+impl MockBroker {
+    /// Accepts a client from another thread and sends the bytes after its CONNECT.
+    ///
+    /// Used with a client that waits for the CONNACK. It returns the CONNECT too.
+    pub fn accept_later(&self, connack: Vec<u8>) -> std::thread::JoinHandle<(MockPeer, RawPacket)> {
+        let broker = Self {
+            listener: self.listener.try_clone().expect("clone listener"),
+        };
+
+        std::thread::spawn(move || {
+            let mut peer = broker.accept();
+            let connect = peer.expect_packet("CONNECT");
+            assert_eq!(connect.packet_type(), 1, "first packet must be CONNECT");
+            peer.send(&connack);
+
+            (peer, connect)
+        })
+    }
+}
+
 /// Server side of a client connection.
 pub struct MockPeer {
     stream: TcpStream,

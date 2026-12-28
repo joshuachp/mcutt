@@ -38,7 +38,8 @@ impl Options {
     /// A PUBLISH is in flight until the PUBACK for QoS 1, and the PUBCOMP for QoS 2. Use
     /// `NonZero::<u16>::MAX` to disable the limit, since there can't be more packet identifiers.
     ///
-    /// The packets sent again on a new connection are never limited, but they are counted.
+    /// The packets sent again on a new connection are never limited, but they are counted. So are the
+    /// ones published while the connection is lost, that are stored until the client reconnects.
     #[must_use]
     pub const fn max_inflight(mut self, max: NonZero<u16>) -> Self {
         self.max_inflight = max;
