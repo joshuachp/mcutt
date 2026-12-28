@@ -1,23 +1,79 @@
 //! Client for the tests of `mcutt-sync`.
 
 use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 
-use eyre::{WrapErr, bail, ensure};
+use eyre::{WrapErr, bail, ensure, eyre};
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::subscribe::ack::SubAckCode;
 use mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_sync::mcutt_store::MemoryStore;
-use mcutt_sync::{Connection, Receiver, Sender};
+use mcutt_sync::{Connection, Receiver, Sender, ShutdownStream, Socket, TlsStream};
 
 use crate::{
     CONNECT_TIMEOUT, Event, Message, TEST_TIMEOUT, TestClientBuilder, expected_acks, publish_qos,
     subscribe_filters,
 };
 
-/// Connection type of the sync client.
-pub type SyncConnection = Connection<mio::net::TcpStream>;
+/// Socket for the connections of the tests.
+pub trait TestSocket: Socket {
+    /// Opens the connection with the options.
+    fn open_connection(
+        options: &TestClientBuilder,
+        store: MemoryStore,
+    ) -> eyre::Result<Connection<Self>>
+    where
+        Self: Sized;
+}
+
+impl TestSocket for mio::net::TcpStream {
+    fn open_connection(
+        options: &TestClientBuilder,
+        store: MemoryStore,
+    ) -> eyre::Result<Connection<Self>> {
+        ensure!(
+            options.tls.is_none(),
+            "use TlsTestClient to connect with TLS"
+        );
+
+        let connection = Connection::create_with_options(
+            options.addr().as_str(),
+            CONNECT_TIMEOUT,
+            store,
+            options.limits,
+        )?;
+
+        Ok(connection)
+    }
+}
+
+impl TestSocket for TlsStream {
+    fn open_connection(
+        options: &TestClientBuilder,
+        store: MemoryStore,
+    ) -> eyre::Result<Connection<Self>> {
+        let connection = Connection::create_tls_with_options(
+            options.addr().as_str(),
+            CONNECT_TIMEOUT,
+            options
+                .tls
+                .clone()
+                .ok_or_else(|| eyre!("missing TLS settings"))?,
+            store,
+            options.limits,
+        )?;
+
+        Ok(connection)
+    }
+}
+
+/// Client connected to the broker without TLS.
+pub type TestClient = GenericTestClient<mio::net::TcpStream>;
+
+/// Client connected to the broker with TLS.
+pub type TlsTestClient = GenericTestClient<TlsStream>;
 
 /// Runs a test in a separate thread, failing if it takes more than 30 seconds.
 pub fn timed<F>(f: F) -> eyre::Result<()>
@@ -43,8 +99,8 @@ where
 
 /// Client connected to the broker.
 #[derive(Debug)]
-pub struct TestClient {
-    connection: SyncConnection,
+pub struct GenericTestClient<S> {
+    connection: Connection<S>,
     session_present: bool,
     /// Messages received while waiting for another packet.
     messages: VecDeque<Message>,
@@ -57,6 +113,17 @@ impl TestClient {
         TestClientBuilder::new(name)
     }
 
+    /// Connects a client with the default options.
+    pub fn connect(name: &str) -> eyre::Result<Self> {
+        Self::connect_with(&Self::builder(name))
+    }
+}
+
+impl<S> GenericTestClient<S>
+where
+    S: TestSocket + Read + ShutdownStream,
+    for<'a> &'a S: Write,
+{
     /// Connects to the broker with the options, it can be called many times to reconnect with the
     /// same client id.
     pub fn connect_with(options: &TestClientBuilder) -> eyre::Result<Self> {
@@ -70,9 +137,8 @@ impl TestClient {
     ) -> eyre::Result<Self> {
         let addr = options.addr();
 
-        let mut connection =
-            Connection::create_with_options(addr.as_str(), CONNECT_TIMEOUT, store, options.limits)
-                .wrap_err_with(|| format!("couldn't open a connection to the broker {addr}"))?;
+        let mut connection = S::open_connection(options, store)
+            .wrap_err_with(|| format!("couldn't open a connection to the broker {addr}"))?;
 
         let connack = connection.connect(options.packet()?)?.error_for_code()?;
 
@@ -81,11 +147,6 @@ impl TestClient {
             session_present: connack.session_present(),
             messages: VecDeque::new(),
         })
-    }
-
-    /// Connects a client with the default options.
-    pub fn connect(name: &str) -> eyre::Result<Self> {
-        Self::connect_with(&Self::builder(name))
     }
 
     /// Connects again after the connection was lost, with the same store.
@@ -107,7 +168,7 @@ impl TestClient {
     }
 
     /// Returns the underlying connection, to send a packet without waiting for the response.
-    pub fn connection(&mut self) -> &mut SyncConnection {
+    pub fn connection(&mut self) -> &mut Connection<S> {
         &mut self.connection
     }
 
@@ -122,7 +183,7 @@ impl TestClient {
         Ok(event)
     }
 
-    /// Receives the next response, storing the messages for [`TestClient::recv_message`].
+    /// Receives the next response, storing the messages for [`GenericTestClient::recv_message`].
     fn recv_response(&mut self) -> eyre::Result<Event> {
         loop {
             match self.recv_event()? {

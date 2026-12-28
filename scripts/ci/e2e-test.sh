@@ -17,6 +17,25 @@ fi
 # shellcheck source=scripts/ci/compose.sh
 source "$(dirname "${BASH_SOURCE[0]}")/compose.sh"
 
+# Create a certificate authority only for the broker, it's trusted only by the tests
+certs="$(dirname "${BASH_SOURCE[0]}")/../../assets/broker/certs"
+mkdir -p "$certs"
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 30 \
+    -subj "/CN=mcutt e2e CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "$certs/ca.key" -out "$certs/ca.crt"
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 30 \
+    -CA "$certs/ca.crt" -CAkey "$certs/ca.key" \
+    -subj "/CN=localhost" \
+    -addext "basicConstraints=critical,CA:FALSE" \
+    -addext "keyUsage=critical,digitalSignature" \
+    -addext "extendedKeyUsage=serverAuth" \
+    -addext "subjectAltName=DNS:localhost" \
+    -keyout "$certs/server.key" -out "$certs/server.crt"
+
 # Wait for the health check of the broker
 compose up --build --detach --wait --wait-timeout 60
 

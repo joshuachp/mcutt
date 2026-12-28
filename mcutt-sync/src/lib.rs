@@ -1,9 +1,11 @@
 //! Sync client implementation using the standard library [`TcpStream`].
+//!
+//! With the `rustls` feature the connection can use TLS, see `Connection::create_tls`.
 
 #![warn(missing_docs, missing_debug_implementations)]
 
 use std::borrow::Borrow;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -37,10 +39,22 @@ pub use mcutt_core;
 pub use mcutt_packets;
 pub use mcutt_session::{Backoff, Options};
 pub use mcutt_store;
+#[cfg(feature = "rustls")]
+pub use rustls;
+
+#[cfg(feature = "rustls")]
+pub use self::tls::TlsStream;
+#[cfg(feature = "rustls")]
+pub use mcutt_session::tls::Tls;
 
 mod semaphore;
 mod sys;
+#[cfg(feature = "rustls")]
+mod tls;
 mod writer;
+
+/// Size of the buffer to write a packet, a bigger payload is not copied.
+const WRITE_BUFFER: usize = 1024;
 
 /// Sends packet to the broker.
 ///
@@ -182,23 +196,72 @@ impl ShutdownStream for mio::net::TcpStream {
     }
 }
 
+mod sealed {
+    //! The trait can't be implemented outside of the crate.
+
+    use std::io;
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    /// How to open the socket.
+    pub trait Open: Sized {
+        /// Settings to open the socket, they are used again to reconnect.
+        type Config;
+
+        /// Returns the settings the socket was opened with.
+        fn config(&self) -> Self::Config;
+
+        /// Starts to use a blocking socket, returning the non blocking writer and reader.
+        ///
+        /// It's an error if it's not completed before the deadline, there is none if it's too far to
+        /// be represented.
+        fn open(
+            socket: TcpStream,
+            deadline: Option<Instant>,
+            config: &Self::Config,
+        ) -> io::Result<(Self, Self)>;
+    }
+}
+
+/// A socket opened by the [`Connection`], that can be replaced by [`Connection::reconnect`].
+pub trait Socket: sealed::Open + Read + ShutdownStream + mio::event::Source {}
+
+impl sealed::Open for mio::net::TcpStream {
+    type Config = ();
+
+    fn config(&self) {}
+
+    fn open(
+        writer: TcpStream,
+        _deadline: Option<Instant>,
+        (): &(),
+    ) -> std::io::Result<(Self, Self)> {
+        writer.set_nonblocking(true)?;
+
+        let reader = writer.try_clone().map(Self::from_std)?;
+
+        Ok((Self::from_std(writer), reader))
+    }
+}
+
+impl Socket for mio::net::TcpStream {}
+
 /// Opens the socket trying the addresses in order, returning the writer and the reader.
 // TODO: use non blocking connect
-fn connect_socket(
+fn connect_socket<S>(
     addr: impl ToSocketAddrs,
     timeout: Duration,
-) -> Result<(mio::net::TcpStream, mio::net::TcpStream), Error> {
+    config: &S::Config,
+) -> Result<(S, S), Error>
+where
+    S: Socket,
+{
     let open = |addr| -> std::io::Result<_> {
-        let writer = TcpStream::connect_timeout(&addr, timeout)?;
+        let deadline = Instant::now().checked_add(timeout);
+        let socket = TcpStream::connect_timeout(&addr, timeout)?;
+        socket.set_nodelay(true)?;
 
-        writer.set_nodelay(true)?;
-        writer.set_nonblocking(true)?;
-        writer.set_read_timeout(Some(timeout))?;
-        writer.set_write_timeout(Some(timeout))?;
-
-        let reader = writer.try_clone().map(mio::net::TcpStream::from_std)?;
-
-        Ok((mio::net::TcpStream::from_std(writer), reader))
+        S::open(socket, deadline, config)
     };
 
     let addrs = addr
@@ -287,10 +350,94 @@ where
         store: T,
         options: Options,
     ) -> Result<Self, Error> {
+        Self::open(addr, timeout, store, options, &())
+    }
+}
+
+#[cfg(feature = "rustls")]
+impl Connection<TlsStream> {
+    /// Creates a new connection from a socket using TLS, with an empty [`MemoryStore`].
+    ///
+    /// It uses the default [`Options`], see [`Connection::create_tls_with_options`] to change them.
+    ///
+    /// The [`ClientConfig`](rustls::ClientConfig) needs a crypto provider, one must be enabled in the
+    /// features of `rustls` by the application.
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    ///
+    /// use mcutt_sync::rustls::ClientConfig;
+    /// use mcutt_sync::{Connection, Tls};
+    /// use rustls_platform_verifier::ConfigVerifierExt;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = Arc::new(ClientConfig::with_platform_verifier()?);
+    /// let tls = Tls::new(config, "broker.example.com".try_into()?);
+    ///
+    /// let connection =
+    ///     Connection::create_tls("broker.example.com:8883", Duration::from_secs(10), tls)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// See [`Connection::create_tls_with_options`].
+    pub fn create_tls(
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        tls: Tls,
+    ) -> Result<Self, Error> {
+        Self::create_tls_with_options(addr, timeout, tls, MemoryStore::new(), Options::new())
+    }
+}
+
+#[cfg(feature = "rustls")]
+impl<T> Connection<TlsStream, T>
+where
+    T: Store,
+{
+    /// Creates a new connection from a socket using TLS, with the packets sent on the previous ones
+    /// and the limits for the packets.
+    ///
+    /// It's like [`Connection::create_with_options`], but it also completes the TLS handshake. The
+    /// timeout is for both opening the socket and the handshake, for each one of the addresses.
+    ///
+    /// The settings are used again by [`Connection::reconnect`].
+    ///
+    /// # Errors
+    ///
+    /// With [`InvalidData`](std::io::ErrorKind::InvalidData) if the handshake fails, for example if
+    /// the certificate of the Server is not valid. The reason is logged.
+    pub fn create_tls_with_options(
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        tls: Tls,
+        store: T,
+        options: Options,
+    ) -> Result<Self, Error> {
+        Self::open(addr, timeout, store, options, &tls)
+    }
+}
+
+impl<S, T> Connection<S, T>
+where
+    S: Socket,
+    for<'a> &'a S: Write,
+    T: Store,
+{
+    fn open(
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        store: T,
+        options: Options,
+        config: &S::Config,
+    ) -> Result<Self, Error> {
         let buf = FrameBuffer::with_capacity(options.get_max_receive_size())
             .ok_or(Error::new(ErrorKind::Invalid, "max receive size"))?;
 
-        let (mut writer, reader) = connect_socket(addr, timeout)?;
+        let (mut writer, reader) = connect_socket::<S>(addr, timeout, config)?;
 
         let wait = WriteWait::new(&mut writer, timeout)
             .map_err(|error| Error::from_io(&error, "while registering the writer"))?;
@@ -782,13 +929,18 @@ where
         W: ShutdownStream,
     {
         let stream = self.stream();
-        let mut writer = BlockingWriter::new(&*stream, wait);
+        // The fields of the packet are written one by one, each would be a different TLS record
+        let mut writer =
+            BufWriter::with_capacity(WRITE_BUFFER, BlockingWriter::new(&*stream, wait));
 
         let res = P::write_sync(&mut writer, value).and_then(|_| {
             writer
                 .flush()
                 .map_err(|error| Error::from_io(&error, "while flushing the writer"))
         });
+
+        // Discards the bytes left after an error, or they would be written when it's dropped
+        let _ = writer.into_parts();
 
         self.close_on_write_err(res)?;
 
@@ -1237,8 +1389,10 @@ impl<R, T> ReaderHalf<R, T> {
     }
 }
 
-impl<T> ReaderHalf<mio::net::TcpStream, T>
+impl<R, T> ReaderHalf<R, T>
 where
+    R: Socket,
+    for<'a> &'a R: Write,
     T: Store,
 {
     /// Opens a new Network Connection after the previous one was lost.
@@ -1256,7 +1410,7 @@ where
     /// must subscribe again.
     ///
     /// The timeout is for each one of the addresses, for the CONNACK and for sending the packets as
-    /// in [`Connection::create`].
+    /// in [`Connection::create`]. With TLS the settings are the same of the previous connection.
     ///
     /// # Errors
     ///
@@ -1275,7 +1429,7 @@ where
         self.shared.state().ensure_lost()?;
         self.shared.check_connect(&connect)?;
 
-        let (mut writer, reader) = connect_socket(addr, timeout)?;
+        let (mut writer, reader) = connect_socket::<R>(addr, timeout, &self.inner.config())?;
         let wait = WriteWait::new(&mut writer, timeout)
             .map_err(|error| Error::from_io(&error, "while registering the writer"))?;
 
@@ -1287,7 +1441,7 @@ where
     }
 
     /// Discards the state of the previous socket, and registers the new one.
-    fn replace_socket(&mut self, reader: mio::net::TcpStream) -> Result<(), Error> {
+    fn replace_socket(&mut self, reader: R) -> Result<(), Error> {
         // Explicitly, since the writer could still have the same socket open
         if let Err(error) = self.poll.registry().deregister(&mut self.inner) {
             debug!(%error, "couldn't deregister the previous socket");

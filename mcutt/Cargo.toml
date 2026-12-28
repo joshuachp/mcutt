@@ -10,6 +10,9 @@ repository.workspace = true
 rust-version.workspace = true
 description = "mcutt is a simple and transport agnostic MQTT v3.1 client library"
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = ["sync"]
 # Enable the std and deps alloc features
@@ -20,6 +23,8 @@ std = ["alloc", "mcutt-core/std", "mcutt-packets/std"]
 sync = ["std", "dep:mcutt-sync"]
 # Enables the async client using the tokio sockets
 tokio = ["std", "dep:mcutt-tokio"]
+# Enables the TLS connections of the clients, using rustls
+rustls = ["mcutt-sync?/rustls", "mcutt-tokio?/rustls"]
 
 [dependencies]
 mcutt-core = { workspace = true }

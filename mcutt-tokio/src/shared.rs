@@ -4,7 +4,6 @@
 //! is dropped while it's writing, the bytes left stay in the queue and are written before the next
 //! packet.
 
-use std::net::Shutdown;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mcutt_core::bytes::{Encode, Error, ErrorKind};
@@ -17,11 +16,11 @@ use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::publish::{Publish, Response};
 use mcutt_session::{Liveness, Options, Resend, Session, State, closed_error, write_chunk};
 use mcutt_store::Store;
-use socket2::SockRef;
-use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
+
+use crate::stream::{Stream, Written};
 
 /// Capacity of the queue that is kept after all the bytes are written.
 const KEEP_CAPACITY: usize = 64 * 1024;
@@ -130,7 +129,7 @@ impl Status {
 #[derive(Debug)]
 pub(crate) struct Output<T> {
     /// Replaced together with the queue, so the bytes are never written to another connection.
-    stream: Arc<TcpStream>,
+    stream: Arc<Stream>,
     pub(crate) queue: Queue,
     pub(crate) session: Session<T>,
     /// A packet was sent since the last keep alive tick.
@@ -144,10 +143,15 @@ pub(crate) struct Output<T> {
 impl<T> Output<T> {
     /// Shuts down the socket, waking up the tasks waiting on it.
     fn shutdown(&self) {
-        if let Err(error) = SockRef::from(&*self.stream).shutdown(Shutdown::Both) {
+        if let Err(error) = self.stream.shutdown() {
             // The connection could already be closed by the peer
             debug!(%error, "couldn't shutdown the socket");
         }
+    }
+
+    /// Returns whether all the bytes were written to the socket.
+    pub(crate) fn is_written(&self) -> bool {
+        self.queue.unwritten() == 0 && !self.stream.has_pending()
     }
 
     /// Encodes the next packet of the previous connection to send again, if the queue is empty.
@@ -188,6 +192,8 @@ impl<T> Output<T> {
 
     /// Encodes a PINGREQ if it's needed after a tick of the keep alive.
     pub(crate) fn tick(&mut self) -> Result<(), Error> {
+        let written = self.is_written();
+
         let Some(liveness) = &mut self.liveness else {
             return Ok(());
         };
@@ -200,7 +206,7 @@ impl<T> Output<T> {
 
         // Otherwise there are already bytes to write. The Server must read them, or the connection is
         // dead like without an answer.
-        if self.queue.unwritten() == 0 {
+        if written {
             debug!("sending PINGREQ");
 
             self.queue.push::<PingReq, _>(&())?;
@@ -231,7 +237,7 @@ pub(crate) struct Shared<T> {
 
 impl<T> Shared<T> {
     pub(crate) fn new(
-        stream: Arc<TcpStream>,
+        stream: Arc<Stream>,
         session: Session<T>,
         options: Options,
         reader: watch::Receiver<()>,
@@ -349,7 +355,7 @@ impl<T> Shared<T>
 where
     T: Store,
 {
-    /// Writes the queue without waiting, returning the bytes left.
+    /// Writes the queue without waiting, returning whether there is nothing left.
     ///
     /// When it's empty, it continues with the next packet to send again. So all of them are written
     /// before the ones that wait for the queue to be drained.
@@ -358,7 +364,7 @@ where
     /// left could be written immediately if the socket is still writable.
     ///
     /// The connection is lost on error, since a packet could be partially written.
-    fn write(&self, output: &mut Output<T>) -> Result<usize, Error> {
+    fn write(&self, output: &mut Output<T>) -> Result<bool, Error> {
         self.try_write_queue(output).inspect_err(|err| {
             warn!(%err, "closing the connection on error");
 
@@ -367,27 +373,27 @@ where
         })
     }
 
-    fn try_write_queue(&self, output: &mut Output<T>) -> Result<usize, Error> {
+    fn try_write_queue(&self, output: &mut Output<T>) -> Result<bool, Error> {
         output.fill()?;
 
-        let queue = &mut output.queue;
-
-        if queue.unwritten() == 0 {
-            return Ok(0);
+        if output.is_written() {
+            return Ok(true);
         }
 
+        let queue = &mut output.queue;
+        // It's empty if there are only bytes already encrypted
         let chunk = write_chunk(&queue.buf[queue.written..]);
 
         match output.stream.try_write(chunk) {
-            Ok(0) => {
-                return Err(Error::new(
-                    ErrorKind::StdIo(std::io::ErrorKind::WriteZero),
-                    "while writing",
-                ));
-            }
-            Ok(written) => {
-                queue.advance(written);
-                output.sent = true;
+            Ok(Written {
+                accepted,
+                progress,
+                blocked,
+            }) => {
+                if accepted > 0 {
+                    queue.advance(accepted);
+                    output.sent = true;
+                }
 
                 // The Server is probably reading if the socket was full. Otherwise the bytes are just
                 // buffered by the operating system, also if the connection is dead.
@@ -395,18 +401,17 @@ where
                 // The buffers of the system can also accept more bytes for a while without the Server
                 // reading, for example on Windows. It only delays the detection of a dead connection,
                 // since they are limited.
-                if std::mem::take(&mut output.blocked) {
+                if std::mem::replace(&mut output.blocked, blocked) && progress {
                     output.progress();
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => output.blocked = true,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(Error::from_io(&error, "while writing")),
         }
 
         output.fill()?;
 
-        Ok(output.queue.unwritten())
+        Ok(output.is_written())
     }
 
     /// Writes the queue without waiting, the bytes left will be written later.
@@ -437,7 +442,7 @@ where
                 let mut output = self.output()?;
                 self.status().ensure_open(epoch)?;
 
-                if self.write(&mut output)? == 0 {
+                if self.write(&mut output)? {
                     return Ok(());
                 }
 
@@ -499,7 +504,7 @@ where
     pub(crate) fn start_connect(
         &self,
         expected: State,
-        stream: Option<Arc<TcpStream>>,
+        stream: Option<Arc<Stream>>,
         connect: &ConnectBuilder<'_>,
     ) -> Result<u64, Error> {
         // Nothing is changed if it's not valid

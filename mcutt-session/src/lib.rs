@@ -1,12 +1,15 @@
 //! State of an MQTT connection, shared by the mcutt clients.
 //!
-//! Nothing in this crate does I/O. The clients read and write the socket, and use these types to
-//! split the bytes in packets, assign the packet identifiers and respond to the Server.
+//! Nothing in this crate opens a socket or waits for it. The clients read and write the socket, and
+//! use these types to split the bytes in packets, assign the packet identifiers and respond to the
+//! Server.
 
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "rustls")]
+extern crate std;
 
 use alloc::collections::VecDeque;
 use core::num::NonZero;
@@ -26,6 +29,8 @@ pub mod frame;
 mod incoming;
 mod liveness;
 mod options;
+#[cfg(feature = "rustls")]
+pub mod tls;
 
 use self::frame::SkippedPublish;
 use self::incoming::PendingAck;
