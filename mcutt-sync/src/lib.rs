@@ -1,5 +1,7 @@
 //! Sync client implementation using the standard library [`TcpStream`].
 
+#![warn(missing_docs, missing_debug_implementations)]
+
 use std::borrow::Borrow;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -31,7 +33,12 @@ use mcutt_packets::v3::subscribe::builder::SubscribeBuilder;
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 
-use crate::sys::Timer;
+use self::sys::Timer;
+
+pub use mcutt_core;
+pub use mcutt_packets;
+
+mod sys;
 
 /// Sends packet to the broker.
 ///

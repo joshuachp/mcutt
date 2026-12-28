@@ -25,7 +25,7 @@ listPackage() {
 }
 
 pkgsFiles=$(
-    for crate in mcutt-core mcutt-packets mcutt; do
+    for crate in mcutt-core mcutt-packets mcutt-sync mcutt; do
         listPackage "$crate"
     done |
         sort -i |

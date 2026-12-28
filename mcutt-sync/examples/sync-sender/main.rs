@@ -1,10 +1,10 @@
 use std::time::Duration;
 use std::time::Instant;
 
-use mcutt::mcutt_packets::v3::connect::KeepAlive;
-use mcutt::mcutt_packets::v3::connect::builder::ConnectBuilder;
-use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt::sync::Connection;
+use mcutt_sync::Connection;
+use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
+use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
+use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use tracing::debug;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};

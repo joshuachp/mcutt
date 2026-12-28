@@ -3,9 +3,9 @@
 #[macro_use]
 mod common;
 
-use mcutt::mcutt_packets::v3::packet::Packet;
-use mcutt::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt::sync::Receiver;
+use mcutt_sync::Receiver;
+use mcutt_sync::mcutt_packets::v3::packet::Packet;
+use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 

@@ -3,9 +3,9 @@
 #[macro_use]
 mod common;
 
-use mcutt::mcutt_packets::v3::packet::Packet;
-use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt::sync::Receiver;
+use mcutt_sync::Receiver;
+use mcutt_sync::mcutt_packets::v3::packet::Packet;
+use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 
 use self::common::*;
 

@@ -2,4 +2,4 @@
 mosquitto = "mosquitto"
 
 [files]
-extend-exclude = ["mcutt/docs/mqtt-v3.1.1-os.md"]
+extend-exclude = ["mcutt-sync/docs/mqtt-v3.1.1-os.md"]

@@ -3,8 +3,8 @@
 #[macro_use]
 mod common;
 
-use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt::sync::Sender;
+use mcutt_sync::Sender;
+use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use pretty_assertions::assert_eq;
 
 use self::common::*;

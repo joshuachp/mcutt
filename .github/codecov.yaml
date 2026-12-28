@@ -16,10 +16,10 @@ coverage:
 
 # Test files aren't important for coverage
 ignore:
-  - "mcutt/tests"
+  - "mcutt-sync/tests"
   - "mcutt-core/src/test_utils.rs"
   - "e2e-test"
-  - "mcutt/benches"
+  - "mcutt-sync/benches"
 
 # Make comments less noisy
 comment:
@@ -62,6 +62,15 @@ component_management:
       paths:
         - mcutt-packets/src/**
         - mcutt-packets/src/*
+      statuses: # the core component has its own statuses
+        - type: project
+          target: auto
+        - type: patch
+    - component_id: "mcutt-sync"
+      name: "mcutt-sync"
+      paths:
+        - mcutt-sync/src/**
+        - mcutt-sync/src/*
       statuses: # the core component has its own statuses
         - type: project
           target: auto

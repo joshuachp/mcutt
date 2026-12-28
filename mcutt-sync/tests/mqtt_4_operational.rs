@@ -5,13 +5,13 @@ mod common;
 
 use std::time::Duration;
 
-use mcutt::mcutt_packets::v3::packet::Packet;
-use mcutt::mcutt_packets::v3::publish::PublishAck;
-use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
-use mcutt::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt::mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
-use mcutt::sync::{Receiver, Sender};
+use mcutt_sync::mcutt_packets::v3::packet::Packet;
+use mcutt_sync::mcutt_packets::v3::publish::PublishAck;
+use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
+use mcutt_sync::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt_sync::mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
+use mcutt_sync::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -647,7 +647,7 @@ fn mqtt_4_8_0_1_protocol_violation_closes_connection(#[case] bytes: Vec<u8>) {
 /// [MQTT-4.8.0-2] On a Transient Error the Client MUST close the Network Connection.
 ///
 /// The packet is bigger than the client read buffer (8 KiB, see `Reader::with_capacity` in
-/// `src/sync.rs`), so it can't be processed. Update the size if the buffer grows.
+/// `src/lib.rs`), so it can't be processed. Update the size if the buffer grows.
 #[test]
 fn mqtt_4_8_0_2_transient_error_closes_connection() {
     assert_rejected_and_closed(publish_qos0("a/b", &vec![0x42; 16 * 1024]));

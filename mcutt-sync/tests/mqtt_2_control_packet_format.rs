@@ -6,14 +6,14 @@ mod common;
 use std::num::NonZero;
 use std::time::Duration;
 
-use mcutt::mcutt_packets::v3::connect::KeepAlive;
-use mcutt::mcutt_packets::v3::connect::builder::ConnectBuilder;
-use mcutt::mcutt_packets::v3::packet::Packet;
-use mcutt::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
-use mcutt::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt::mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
-use mcutt::sync::{Receiver, Sender};
+use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
+use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
+use mcutt_sync::mcutt_packets::v3::packet::Packet;
+use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+use mcutt_sync::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt_sync::mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
+use mcutt_sync::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 

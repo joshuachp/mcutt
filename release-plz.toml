@@ -36,6 +36,13 @@ git_tag_enable = true
 changelog_update = true
 changelog_path = "./mcutt-packets/CHANGELOG.md"
 
+[[package]]
+name = "mcutt-sync"
+git_tag_name = "mcutt-sync-v{{ version }}"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "./mcutt-sync/CHANGELOG.md"
+
 [changelog]
 trim = false
 protect_breaking_commits = true

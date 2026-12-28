@@ -1,5 +1,5 @@
 [workspace]
-members = ["mcutt", "mcutt-core", "mcutt-packets"]
+members = ["mcutt", "mcutt-core", "mcutt-packets", "mcutt-sync"]
 # Default of the edition 2024, but it must be explicit in a virtual workspace
 resolver = "3"
 
@@ -24,6 +24,7 @@ eyre = "0.6.12"
 insta = "1.46.1"
 mcutt-core = { version = "0.1.0-init1", path = "mcutt-core", default-features = false }
 mcutt-packets = { version = "0.1.0-init1", path = "mcutt-packets", default-features = false }
+mcutt-sync = { version = "0.1.0-init1", path = "mcutt-sync" }
 memchr = { version = "2.7.6", default-features = false }
 mio = "1.1.1"
 nix = "0.32.0"

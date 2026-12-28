@@ -2,10 +2,10 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use mcutt::mcutt_packets::v3::connect::KeepAlive;
-use mcutt::mcutt_packets::v3::connect::builder::ConnectBuilder;
-use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt::sync::Connection;
+use mcutt_sync::Connection;
+use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
+use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
+use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 
 fn connect() -> eyre::Result<Connection<mio::net::TcpStream>> {
     let mut connection = Connection::create("127.0.0.1:1883", Duration::from_secs(10))?;

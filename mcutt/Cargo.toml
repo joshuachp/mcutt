@@ -15,35 +15,11 @@ default = ["sync"]
 # Enable the std and deps alloc features
 alloc = ["mcutt-core/alloc", "mcutt-packets/alloc"]
 # Enable the std system features
-std = ["alloc", "mcutt-core/std", "mcutt-packets/std", "tracing?/std"]
+std = ["alloc", "mcutt-core/std", "mcutt-packets/std"]
 # Enables the std sync client using the std lib sockets
-sync = ["std", "dep:mio", "dep:nix", "dep:tracing", "dep:windows-sys"]
+sync = ["std", "dep:mcutt-sync"]
 
 [dependencies]
 mcutt-core = { workspace = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
-mio = { workspace = true, optional = true, features = ["os-poll", "net", "os-ext"] }
-tracing = { workspace = true, optional = true, features = ["attributes"] }
-
-[target.'cfg(unix)'.dependencies]
-nix = { workspace = true, optional = true, features = ["event", "time"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_System_Threading",
-] }
-
-[dev-dependencies]
-color-eyre = { workspace = true }
-criterion = { workspace = true }
-eyre = { workspace = true }
-pretty_assertions = { workspace = true }
-rstest = { workspace = true }
-tracing-error = { workspace = true }
-tracing-subscriber = { workspace = true }
-
-[[bench]]
-name = "publish"
-harness = false
+mcutt-sync = { workspace = true, optional = true }

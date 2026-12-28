@@ -5,13 +5,13 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use mcutt::mcutt_packets::v3::Qos;
-use mcutt::mcutt_packets::v3::connect::KeepAlive;
-use mcutt::mcutt_packets::v3::connect::builder::ConnectBuilder;
-use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
-use mcutt::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt::sync::{Receiver, Sender};
+use mcutt_sync::mcutt_packets::v3::Qos;
+use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
+use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
+use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
+use mcutt_sync::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt_sync::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 

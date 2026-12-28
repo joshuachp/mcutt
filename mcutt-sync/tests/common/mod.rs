@@ -1,6 +1,6 @@
 //! Shared harness for the MQTT v3.1.1 normative statement tests.
 //!
-//! The tests are black-box: they only use the public API of `mcutt` and talk to it through a mock
+//! The tests are black-box: they only use the public API of `mcutt-sync` and talk to it through a mock
 //! broker over a loopback TCP socket. Every packet the client sends is decoded here, independently
 //! from the crate internals.
 
@@ -12,10 +12,10 @@ use std::num::NonZero;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mcutt::mcutt_packets::v3::connect::builder::ConnectBuilder;
-use mcutt::mcutt_packets::v3::publish::PublishAck;
-use mcutt::mcutt_packets::v3::publish::builder::PublishQos;
-use mcutt::sync::{Connection, Receiver};
+use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
+use mcutt_sync::mcutt_packets::v3::publish::PublishAck;
+use mcutt_sync::mcutt_packets::v3::publish::builder::PublishQos;
+use mcutt_sync::{Connection, Receiver};
 
 /// Declares ignored tests for statements that only apply to an MQTT Server.
 ///
@@ -349,8 +349,8 @@ pub fn assert_rejected_and_closed(bytes: Vec<u8>) {
 
 /// Receives a PUBLISH, returning its topic and payload.
 pub fn recv_publish(client: &mut Client) -> (String, Vec<u8>, Option<PublishAck>) {
-    use mcutt::mcutt_packets::v3::packet::Packet;
-    use mcutt::sync::Receiver;
+    use mcutt_sync::Receiver;
+    use mcutt_sync::mcutt_packets::v3::packet::Packet;
 
     let pkt = client.recv().expect("recv PUBLISH");
 
@@ -363,7 +363,7 @@ pub fn recv_publish(client: &mut Client) -> (String, Vec<u8>, Option<PublishAck>
 
 /// Acknowledges a received PUBLISH as the application, if it has QoS 1 or 2.
 pub fn ack_publish(client: &Client, ack: Option<PublishAck>) {
-    use mcutt::sync::Sender;
+    use mcutt_sync::Sender;
 
     if let Some(ack) = ack {
         client.ack(ack).expect("ack PUBLISH");
@@ -662,7 +662,7 @@ pub fn pingresp() -> Vec<u8> {
 /// Sentinel topic used to unblock the client when checking for an absence of deliveries.
 pub const SENTINEL: &str = "mcutt/sentinel";
 
-/// Owned summary of a packet surfaced by [`Receiver::recv`](mcutt::sync::Receiver::recv).
+/// Owned summary of a packet surfaced by [`Receiver::recv`](mcutt_sync::Receiver::recv).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Received {
     Publish { topic: String, payload: Vec<u8> },
@@ -671,8 +671,8 @@ pub enum Received {
 
 /// Calls `recv` until the sentinel PUBLISH is received, returning what was surfaced before it.
 pub fn recv_until_sentinel(client: &mut Client) -> Vec<Received> {
-    use mcutt::mcutt_packets::v3::packet::Packet;
-    use mcutt::sync::Receiver;
+    use mcutt_sync::Receiver;
+    use mcutt_sync::mcutt_packets::v3::packet::Packet;
 
     let mut out = Vec::new();
 

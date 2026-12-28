@@ -3,9 +3,9 @@
 #[macro_use]
 mod common;
 
-use mcutt::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
-use mcutt::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt::sync::Sender;
+use mcutt_sync::Sender;
+use mcutt_sync::mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
+use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use pretty_assertions::assert_eq;
 
 use self::common::*;
@@ -127,7 +127,7 @@ fn mqtt_3_8_3_4_requested_qos_byte() {
 #[case::reserved(0x7F)]
 #[case::failure_bits(0x81)]
 fn mqtt_3_9_3_2_received_reserved_return_code_closes_connection(#[case] code: u8) {
-    use mcutt::sync::Receiver;
+    use mcutt_sync::Receiver;
 
     timed(move || {
         let (_broker, mut client, mut peer) = default_client();

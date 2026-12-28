@@ -5,8 +5,5 @@
 
 pub use mcutt_core;
 pub use mcutt_packets;
-
 #[cfg(feature = "sync")]
-pub mod sync;
-#[cfg(feature = "sync")]
-mod sys;
+pub use mcutt_sync;

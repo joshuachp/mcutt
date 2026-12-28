@@ -474,19 +474,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 name = "mcutt"
 version = "0.1.0-init1"
 dependencies = [
- "color-eyre",
- "criterion",
- "eyre",
  "mcutt-core",
  "mcutt-packets",
- "mio",
- "nix",
- "pretty_assertions",
- "rstest",
- "tracing",
- "tracing-error",
- "tracing-subscriber",
- "windows-sys 0.61.2",
+ "mcutt-sync",
 ]
 
 [[package]]
@@ -509,6 +499,25 @@ dependencies = [
  "rstest",
  "zerocopy",
  "zerocopy-derive",
+]
+
+[[package]]
+name = "mcutt-sync"
+version = "0.1.0-init1"
+dependencies = [
+ "color-eyre",
+ "criterion",
+ "eyre",
+ "mcutt-core",
+ "mcutt-packets",
+ "mio",
+ "nix",
+ "pretty_assertions",
+ "rstest",
+ "tracing",
+ "tracing-error",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

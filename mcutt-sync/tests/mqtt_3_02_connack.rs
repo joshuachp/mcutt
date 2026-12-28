@@ -19,7 +19,7 @@ fn mqtt_3_2_0_1_client_rejects_non_connack_first() {
         peer.send(&publish_qos0("a/b", b"payload"));
 
         let builder =
-            mcutt::mcutt_packets::v3::connect::builder::ConnectBuilder::create("mcutt-test")
+            mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder::create("mcutt-test")
                 .unwrap()
                 .clean_session();
         let res = client.connect(builder);
@@ -44,7 +44,7 @@ fn mqtt_3_2_2_4_client_rejects_session_present_on_error() {
         peer.send(&connack(true, 0x05));
 
         let builder =
-            mcutt::mcutt_packets::v3::connect::builder::ConnectBuilder::create("mcutt-test")
+            mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder::create("mcutt-test")
                 .unwrap()
                 .clean_session();
         let res = client.connect(builder);
