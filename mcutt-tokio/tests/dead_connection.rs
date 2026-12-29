@@ -241,9 +241,18 @@ fn blocked_publish_is_woken_up() {
             writer.publish(PublishBuilder::new("a/b", &payload)).await
         });
 
+        // Windows can accept more bytes for a while even if the peer never reads, and it looks like
+        // the server is alive
+        let max = if cfg!(windows) {
+            Duration::from_secs(8)
+        } else {
+            LONG
+        };
+
         let start = Instant::now();
         assert_eq!(recv_err(&mut reader).await, TIMED_OUT);
-        assert!(start.elapsed() < LONG);
+        let elapsed = start.elapsed();
+        assert!(elapsed < max, "{elapsed:?}");
         assert!(publish.await.unwrap().is_err());
     });
 }

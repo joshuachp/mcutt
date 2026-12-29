@@ -15,7 +15,7 @@ use mcutt_packets::v3::disconnect::Disconnect;
 use mcutt_packets::v3::ping::PingReq;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::publish::{Publish, Response};
-use mcutt_session::{Liveness, Options, Resend, Session, State, closed_error};
+use mcutt_session::{Liveness, Options, Resend, Session, State, closed_error, write_chunk};
 use mcutt_store::Store;
 use socket2::SockRef;
 use tokio::net::TcpStream;
@@ -376,7 +376,9 @@ where
             return Ok(0);
         }
 
-        match output.stream.try_write(&queue.buf[queue.written..]) {
+        let chunk = write_chunk(&queue.buf[queue.written..]);
+
+        match output.stream.try_write(chunk) {
             Ok(0) => {
                 return Err(Error::new(
                     ErrorKind::StdIo(std::io::ErrorKind::WriteZero),
@@ -387,8 +389,12 @@ where
                 queue.advance(written);
                 output.sent = true;
 
-                // The Server is reading only if the socket was full. Otherwise the bytes are just
+                // The Server is probably reading if the socket was full. Otherwise the bytes are just
                 // buffered by the operating system, also if the connection is dead.
+                //
+                // The buffers of the system can also accept more bytes for a while without the Server
+                // reading, for example on Windows. It only delays the detection of a dead connection,
+                // since they are limited.
                 if std::mem::take(&mut output.blocked) {
                     output.progress();
                 }

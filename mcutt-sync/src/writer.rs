@@ -3,6 +3,8 @@
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
+use mcutt_session::write_chunk;
+
 /// Waits for a socket to be writable.
 #[derive(Debug)]
 pub(crate) struct WriteWait {
@@ -79,7 +81,7 @@ where
     for<'w> &'w W: Write,
 {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.retry(|mut inner| inner.write(buf))
+        self.retry(|mut inner| inner.write(write_chunk(buf)))
     }
 
     fn flush(&mut self) -> io::Result<()> {

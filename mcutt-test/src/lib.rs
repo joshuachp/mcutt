@@ -320,6 +320,8 @@ impl MockPeer {
     }
 
     /// Reads and discards some bytes at a time from another thread, until they are the total.
+    ///
+    /// The interval is an average: if a sleep is too long, the next reads don't wait.
     pub fn read_slowly(
         mut self,
         total: usize,
@@ -329,12 +331,14 @@ impl MockPeer {
         std::thread::spawn(move || {
             let mut buf = vec![0; chunk];
             let mut read = 0;
+            let mut next = Instant::now();
 
             while read < total {
                 let len = chunk.min(total - read);
                 self.stream.read_exact(&mut buf[..len]).expect("read bytes");
                 read += len;
-                std::thread::sleep(interval);
+                next += interval;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
             }
 
             self
