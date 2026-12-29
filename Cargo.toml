@@ -24,7 +24,7 @@ keywords = ["mqtt", "iot", "networking"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/joshuachp/mcutt"
-rust-version = "1.88"
+rust-version = "1.89"
 version = "0.2.0"
 
 [workspace.dependencies]
@@ -46,9 +46,11 @@ percent-encoding = { version = "2.3.2", default-features = false }
 pretty_assertions = "1.4.1"
 rcgen = { version = "0.14.12", default-features = false }
 rstest = "0.29.1"
+rusqlite = { version = "0.44.0", default-features = false }
 rustls = { version = "0.23.49", default-features = false }
 rustls-platform-verifier = "0.7.1"
 socket2 = "0.6.1"
+tempfile = "3.23.0"
 tokio = "1.48.0"
 tokio-rustls = { version = "0.26.6", default-features = false }
 tracing = { version = "0.1.41", default-features = false }

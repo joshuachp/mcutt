@@ -1,15 +1,29 @@
 //! Storage of the packets sent and waiting for an acknowledgement.
 //!
 //! A [`Store`] assigns the packet identifiers and keeps the packets until the Server acknowledges
-//! them, so they can be sent again on a new connection. [`MemoryStore`] is the default one.
+//! them, so they can be sent again on a new connection. [`MemoryStore`] is the default one, and
+//! `SqliteStore` also keeps the packets when the application restarts.
 //!
 //! It's the Session state of the Client: the PUBLISH and PUBREL packets sent, and the PUBLISH packets
 //! with QoS 2 received, that are not completely acknowledged.
+//!
+//! # Feature flags
+//!
+//! - `sqlite`: Enables `SqliteStore`, that uses an SQLite database. It needs the standard library, and
+//!   links the SQLite of the system by default, version 3.45.3 or later.
+//! - `vendored`: Compiles the native libraries from source, instead of using the ones of the system. It
+//!   needs a C compiler.
+//! - `bindgen`: Generates the bindings of the native libraries while building. It needs `libclang`.
+//!
+//! The `vendored` and `bindgen` features are for the dependencies enabled by the other features. They
+//! do nothing by themselves.
 
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "sqlite")]
+extern crate std;
 
 use alloc::borrow::Cow;
 use alloc::string::String;
@@ -20,10 +34,16 @@ use mcutt_core::bytes::Error;
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 
+#[cfg(test)]
+mod conformance;
 mod memory;
 mod pkid_set;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 
 pub use self::memory::MemoryStore;
+#[cfg(feature = "sqlite")]
+pub use self::sqlite::{SqliteError, SqliteStore};
 
 /// Stores the packets sent until they are acknowledged.
 ///

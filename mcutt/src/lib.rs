@@ -20,7 +20,7 @@
 //! required, or it doesn't compile:
 //!
 //! - The store that keeps the packets until they are acknowledged. With a `MemoryStore` they are lost
-//!   when the application exits.
+//!   when the application exits, with an [`SqliteStore`](#persistence) they are not.
 //! - If the client uses [TLS](#tls), with `tls_config` or `without_tls`.
 //!
 //! The settings are kept by the client. When the connection is lost, call `connect` again: the messages
@@ -200,12 +200,45 @@
 //! The certificate of the broker must be valid for the host of the URL. An `mqtts` URL is an error for a
 //! client created with `without_tls`. An `mqtt` URL is **never encrypted**, even with `tls_config`.
 //!
+//! # Persistence
+//!
+//! With the `sqlite` feature, the messages with QoS 1 and 2 can be stored in an SQLite database. They are
+//! sent again after the application restarts, if it uses the same file and client id:
+//!
+//! ```
+//! # #[cfg(all(feature = "sync", feature = "sqlite"))]
+//! # {
+//! use mcutt::mcutt_store::SqliteStore;
+//! use mcutt::mcutt_sync::Client;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let dir = tempfile::tempdir()?;
+//! # let path = dir.path().join("client-id.db");
+//! let client = Client::builder("client-id")
+//!     .store(SqliteStore::open(path)?)
+//!     .without_tls()
+//!     .build()?;
+//! # Ok(())
+//! # }
+//! # main().unwrap();
+//! # }
+//! ```
+//!
+//! The packet identifiers that were reserved, but not used to publish, are free after a restart. The last
+//! messages could be lost if the system loses power, see the documentation of `SqliteStore` to avoid it.
+//!
 //! # Feature flags
 //!
 //! - `sync` _(default)_: Enables the sync client, using the [mio](https://docs.rs/mio) sockets.
 //! - `tokio`: Enables the async client, using the tokio sockets.
 //! - `rustls`: Enables the TLS connections of the clients. It needs `sync` or `tokio`.
-//! - `std`: Enables the features that need the standard library. It's enabled by both clients.
+//! - `sqlite`: Enables the store that uses an SQLite database. It links the SQLite of the system by
+//!   default.
+//! - `vendored`: Compiles the native libraries from source, instead of using the ones of the system. It
+//!   needs a C compiler, and does nothing if no native library is enabled.
+//! - `bindgen`: Generates the bindings of the native libraries while building. It needs `libclang`, and
+//!   does nothing if no native library is enabled.
+//! - `std`: Enables the features that need the standard library. It's enabled by both clients and `sqlite`.
 //! - `alloc`: Enables the types that need an allocator, and the store of the packets. It's enabled by
 //!   `std`.
 //!

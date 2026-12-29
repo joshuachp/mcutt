@@ -11,7 +11,7 @@ use mcutt_sync::mcutt_core::bytes::Error;
 use mcutt_sync::mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_sync::mcutt_packets::v3::publish::PublishAck;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_sync::mcutt_store::MemoryStore;
+use mcutt_sync::mcutt_store::{MemoryStore, Store};
 use mcutt_sync::{BrokerUrl, ClientBuilder, NeedsStore, Options, Receiver, Sender, TlsChosen};
 
 pub use mcutt_test::*;
@@ -72,10 +72,10 @@ pub fn connected(builder: Builder) -> (MockBroker, Client, MockPeer, RawPacket) 
     connected_with(builder.store(MemoryStore::new()), false)
 }
 
-fn connected_with(
-    builder: ClientBuilder<MemoryStore, TlsChosen>,
+fn connected_with<T: Store + Send>(
+    builder: ClientBuilder<T, TlsChosen>,
     session_present: bool,
-) -> (MockBroker, Client, MockPeer, RawPacket) {
+) -> (MockBroker, mcutt_sync::Client<T>, MockPeer, RawPacket) {
     let broker = MockBroker::new();
     let accept = broker.accept_later(connack(session_present, 0));
 
@@ -114,16 +114,19 @@ pub fn default_client() -> (MockBroker, Client, MockPeer) {
 pub const CLIENT_ID: &str = "mcutt-test";
 
 /// Connects a new client with the store of a previous one, without a clean session.
-pub fn resume(store: MemoryStore, session_present: bool) -> (MockBroker, Client, MockPeer) {
+pub fn resume<T: Store + Send>(
+    store: T,
+    session_present: bool,
+) -> (MockBroker, mcutt_sync::Client<T>, MockPeer) {
     connect_with_store(store, builder(), session_present)
 }
 
 /// Connects a new client with the store of a previous one.
-pub fn connect_with_store(
-    store: MemoryStore,
+pub fn connect_with_store<T: Store + Send>(
+    store: T,
     builder: Builder,
     session_present: bool,
-) -> (MockBroker, Client, MockPeer) {
+) -> (MockBroker, mcutt_sync::Client<T>, MockPeer) {
     let (broker, client, peer, _connect) = connected_with(builder.store(store), session_present);
 
     (broker, client, peer)

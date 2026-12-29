@@ -10,9 +10,23 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Storage of the MQTT packets waiting for an acknowledgement, for the mcutt clients"
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Enable the store that uses an SQLite database, it needs the std
+sqlite = ["dep:rusqlite", "dep:tracing", "mcutt-core/std", "mcutt-packets/std"]
+# Compile the native libraries of the enabled dependencies, instead of using the ones of the system
+vendored = ["rusqlite?/bundled"]
+# Generate the bindings of the native libraries of the enabled dependencies, it needs libclang
+bindgen = ["rusqlite?/buildtime_bindgen"]
+
 [dependencies]
 mcutt-core = { workspace = true, features = ["alloc"] }
 mcutt-packets = { workspace = true, features = ["alloc", "mqtt_3_1_1"] }
+rusqlite = { workspace = true, optional = true, features = ["cache"] }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

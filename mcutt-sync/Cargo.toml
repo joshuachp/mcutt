@@ -41,11 +41,14 @@ windows-sys = { workspace = true, features = [
 color-eyre = { workspace = true }
 criterion = { workspace = true }
 eyre = { workspace = true }
+mcutt-store = { workspace = true, features = ["sqlite", "vendored"] }
 mcutt-test = { path = "../mcutt-test", features = ["broker"] }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
+rusqlite = { workspace = true }
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-platform-verifier = { workspace = true }
+tempfile = { workspace = true }
 tracing-error = { workspace = true }
 tracing-subscriber = { workspace = true }
 
@@ -55,6 +58,10 @@ harness = false
 
 [[bench]]
 name = "receive"
+harness = false
+
+[[bench]]
+name = "store"
 harness = false
 
 [[bench]]

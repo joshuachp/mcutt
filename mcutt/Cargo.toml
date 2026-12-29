@@ -25,6 +25,12 @@ sync = ["std", "dep:mcutt-sync"]
 tokio = ["std", "dep:mcutt-tokio"]
 # Enables the TLS connections of the clients, using rustls
 rustls = ["mcutt-sync?/rustls", "mcutt-tokio?/rustls"]
+# Enables the store that uses an SQLite database
+sqlite = ["std", "mcutt-store/sqlite"]
+# Compiles the native libraries of the enabled dependencies, instead of using the ones of the system
+vendored = ["mcutt-store?/vendored"]
+# Generates the bindings of the native libraries of the enabled dependencies, it needs libclang
+bindgen = ["mcutt-store?/bindgen"]
 
 [dependencies]
 mcutt-core = { workspace = true }
@@ -37,4 +43,5 @@ mcutt-tokio = { workspace = true, optional = true }
 [dev-dependencies]
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-platform-verifier = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

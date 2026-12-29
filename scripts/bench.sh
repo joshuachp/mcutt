@@ -15,4 +15,4 @@ trap 'echo "Exit status $? at line $LINENO from: $BASH_COMMAND"' ERR
 # The targets are explicit, since the test harness of the libraries doesn't accept the arguments of
 # criterion
 cargo bench --locked -p mcutt-sync -p mcutt-tokio --features mcutt-sync/rustls,mcutt-tokio/rustls \
-    --bench publish --bench receive --bench tls -- "$@"
+    --bench publish --bench receive --bench store --bench tls -- "$@"

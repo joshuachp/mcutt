@@ -204,133 +204,19 @@ impl Store for MemoryStore {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use crate::{StoredPublish, StoredQos};
-
     use super::*;
 
-    fn stored() -> StoredPublish {
-        StoredPublish {
-            topic: "a/b".into(),
-            payload: b"payload".to_vec(),
-            qos: StoredQos::ExactlyOnce,
-            retain: false,
-        }
-    }
-
-    fn publish() -> Entry {
-        Entry::Publish(stored())
-    }
+    crate::conformance::store_tests!(MemoryStore::new);
 
     #[test]
-    fn reserved_until_removed() {
+    fn reuses_the_first_free_identifier() {
         let mut store = MemoryStore::new();
 
         let first = store.reserve().unwrap();
         assert_eq!(first.get(), 1);
-        assert_eq!(store.state(first).unwrap(), Some(EntryState::Reserved));
-
-        let second = store.reserve().unwrap();
-        assert_ne!(first, second);
+        store.reserve().unwrap();
 
         store.remove(first).unwrap();
-        assert_eq!(store.state(first).unwrap(), None);
         assert_eq!(store.reserve().unwrap(), first);
-    }
-
-    #[test]
-    fn set_replaces_the_entry() {
-        let mut store = MemoryStore::new();
-        let pkid = store.reserve().unwrap();
-
-        store.set(pkid, publish()).unwrap();
-        assert_eq!(store.state(pkid).unwrap(), Some(EntryState::PubRec));
-        assert_eq!(store.get(pkid).unwrap().as_deref(), Some(&publish()));
-
-        store.remove(pkid).unwrap();
-        let err = store.set(pkid, publish()).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Invalid);
-    }
-
-    #[test]
-    fn errors_when_all_the_identifiers_are_in_use() {
-        let mut store = MemoryStore::new();
-
-        for i in 1..=u16::MAX {
-            assert_eq!(store.reserve().unwrap().get(), i);
-        }
-
-        let err = store.reserve().unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::OutOfRange);
-    }
-
-    #[test]
-    fn unacked_in_the_order_sent() {
-        let mut store = MemoryStore::new();
-
-        let pkids: [_; 5] = std::array::from_fn(|_| store.reserve().unwrap());
-
-        store.set(pkids[3], publish()).unwrap();
-        store.set(pkids[1], publish()).unwrap();
-        store.set(pkids[0], publish()).unwrap();
-        store.set(pkids[4], Entry::Subscribe).unwrap();
-
-        // pkids[2] is only reserved
-        assert_eq!(store.unacked().unwrap(), [pkids[3], pkids[1], pkids[0]]);
-
-        store.set(pkids[3], Entry::PubRel).unwrap();
-        assert_eq!(store.unacked().unwrap(), [pkids[1], pkids[0], pkids[3]]);
-    }
-
-    #[test]
-    fn mark_sent_only_if_queued() {
-        let mut store = MemoryStore::new();
-        let [first, second] = std::array::from_fn(|_| store.reserve().unwrap());
-
-        // Unknown, reserved and already sent
-        assert!(store.mark_sent(NonZero::<u16>::MAX).is_err());
-        assert!(store.mark_sent(first).is_err());
-        assert_eq!(store.state(first).unwrap(), Some(EntryState::Reserved));
-
-        store.set(first, Entry::Queued(stored())).unwrap();
-        store.set(second, Entry::Queued(stored())).unwrap();
-        assert_eq!(store.state(first).unwrap(), Some(EntryState::Queued));
-        assert_eq!(store.unacked().unwrap(), [first, second]);
-
-        store.mark_sent(first).unwrap();
-        assert_eq!(store.get(first).unwrap().as_deref(), Some(&publish()));
-        assert_eq!(store.unacked().unwrap(), [second, first]);
-        assert!(store.mark_sent(first).is_err());
-    }
-
-    #[test]
-    fn received_and_session() {
-        let mut store = MemoryStore::new();
-        let pkid = store.reserve().unwrap();
-
-        assert!(!store.is_received(pkid).unwrap());
-        store.insert_received(pkid).unwrap();
-        assert!(store.is_received(pkid).unwrap());
-        store.clear_received().unwrap();
-        assert!(!store.is_received(pkid).unwrap());
-
-        assert_eq!(store.session().unwrap(), None);
-        store.set_session(Some("id")).unwrap();
-        assert_eq!(store.session().unwrap().as_deref(), Some("id"));
-        store.set_session(None).unwrap();
-        assert_eq!(store.session().unwrap(), None);
-    }
-
-    #[test]
-    fn retain_removes_the_others() {
-        let mut store = MemoryStore::new();
-
-        let reserved = store.reserve().unwrap();
-        let sent = store.reserve().unwrap();
-        store.set(sent, publish()).unwrap();
-
-        store.retain(|state| state == EntryState::Reserved).unwrap();
-
-        assert_eq!(store.state(reserved).unwrap(), Some(EntryState::Reserved));
-        assert_eq!(store.state(sent).unwrap(), None);
     }
 }

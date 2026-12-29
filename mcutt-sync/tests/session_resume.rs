@@ -8,7 +8,9 @@ use std::time::Duration;
 use mcutt_sync::mcutt_core::bytes::ErrorKind;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_sync::mcutt_store::{Entry, EntryState, MemoryStore, Store, StoredPublish, StoredQos};
+use mcutt_sync::mcutt_store::{
+    Entry, EntryState, MemoryStore, SqliteStore, Store, StoredPublish, StoredQos,
+};
 use mcutt_sync::{Options, Receiver, Sender};
 use pretty_assertions::assert_eq;
 
@@ -434,5 +436,38 @@ fn send_times_out_if_the_peer_does_not_read() {
         // Closed, since the packet was partially written
         let res = client.publish(PublishBuilder::new("a/b", b""));
         assert!(!res.unwrap_err().is_io());
+    });
+}
+
+/// The packets in a database are sent again after the application restarts.
+#[test]
+fn resend_after_a_restart_with_sqlite() {
+    timed(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcutt.db");
+
+        let store = SqliteStore::open(&path).unwrap();
+        let (_broker, mut client, mut peer) = resume(store, false);
+
+        let first = send_publish(&client, b"first", qos1);
+        let released = send_publish(&client, b"released", qos2);
+        let second = send_publish(&client, b"second", qos2);
+        peer.send(&pubrec(released.get()));
+        assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+
+        // Without closing the connection or returning the store
+        drop(client);
+
+        let store = SqliteStore::open(&path).unwrap();
+        let (_broker, mut client, mut peer) = resume(store, true);
+
+        assert_eq!(peer.expect_packet("PUBREL").pkid(), released.get());
+        assert_resent(&mut peer, first, 1, b"first");
+        assert_resent(&mut peer, second, 2, b"second");
+
+        peer.send(&puback(first.get()));
+        assert!(matches!(client.recv().unwrap(), Packet::PubAck(_)));
+
+        assert_eq!(client.into_store().unacked().unwrap(), [second, released]);
     });
 }
