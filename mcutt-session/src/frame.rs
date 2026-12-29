@@ -1,6 +1,8 @@
 //! Splits the bytes received in packets.
 
+#[cfg(feature = "alloc")]
 use alloc::boxed::Box;
+#[cfg(feature = "alloc")]
 use alloc::vec;
 
 use core::num::NonZero;
@@ -146,9 +148,11 @@ impl Discard {
 /// with [`FrameBuffer::consume`].
 ///
 /// A PUBLISH bigger than the buffer is discarded while it's received, using the same space.
+///
+/// The type parameter is where the bytes are stored, like a boxed slice or an array.
 #[derive(Debug)]
-pub struct FrameBuffer {
-    buf: Box<[u8]>,
+pub struct FrameBuffer<B> {
+    buf: B,
     /// Start of the current frame.
     pos: usize,
     /// Length of the current frame, if known.
@@ -159,27 +163,50 @@ pub struct FrameBuffer {
     discard: Option<Discard>,
 }
 
-impl FrameBuffer {
-    /// Bytes to read for the longest fixed header.
-    const MIN: usize = 1 + RemainingLengthSlice::MAX_BYTES;
+/// Bytes to read for the longest fixed header.
+const MIN: usize = 1 + RemainingLengthSlice::MAX_BYTES;
 
-    /// Creates a buffer, the capacity is the size of the biggest packet that can be received.
+#[cfg(feature = "alloc")]
+impl FrameBuffer<Box<[u8]>> {
+    /// Allocates a buffer, the capacity is the size of the biggest packet that can be received.
     ///
     /// Returns [`None`] if it can't store a fixed header.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Option<Self> {
-        if capacity < Self::MIN {
+        if capacity < MIN {
+            return None;
+        }
+
+        // TODO: Box::new_uninit_slice
+        Self::new(vec![0; capacity].into_boxed_slice())
+    }
+}
+
+impl<B> FrameBuffer<B>
+where
+    B: AsRef<[u8]> + AsMut<[u8]>,
+{
+    /// Uses a buffer, its length is the size of the biggest packet that can be received.
+    ///
+    /// Returns [`None`] if it can't store a fixed header.
+    #[must_use]
+    pub fn new(buf: B) -> Option<Self> {
+        if buf.as_ref().len() < MIN {
             return None;
         }
 
         Some(Self {
-            // TODO: Box::new_uninit_slice
-            buf: vec![0; capacity].into_boxed_slice(),
+            buf,
             pos: 0,
             frame: None,
             filled: 0,
             discard: None,
         })
+    }
+
+    /// Returns the size of the biggest packet that can be received.
+    fn capacity(&self) -> usize {
+        self.buf.as_ref().len()
     }
 
     /// Returns the free space to read into, or [`None`] if the current packet is complete.
@@ -193,9 +220,10 @@ impl FrameBuffer {
     /// PUBLISH.
     pub fn unfilled(&mut self) -> Result<Option<&mut [u8]>, Error> {
         if self.frame.is_none() && self.discard.is_none() {
+            let capacity = self.capacity();
             self.frame = FixedHeaderSlice::next_frame(self.bytes())?;
 
-            if let Some(size) = self.frame.take_if(|size| *size > self.buf.len()) {
+            if let Some(size) = self.frame.take_if(|size| *size > capacity) {
                 let (discard, header) = Discard::new(self.bytes(), size)?;
 
                 self.discard = Some(discard);
@@ -204,7 +232,7 @@ impl FrameBuffer {
         }
 
         if let Some(discard) = &mut self.discard {
-            self.pos += discard.feed(&self.buf[self.pos..self.filled])?;
+            self.pos += discard.feed(&self.buf.as_ref()[self.pos..self.filled])?;
 
             if discard.is_complete() {
                 return Ok(None);
@@ -214,12 +242,12 @@ impl FrameBuffer {
             self.pos = 0;
             self.filled = 0;
 
-            return Ok(Some(&mut self.buf));
+            return Ok(Some(self.buf.as_mut()));
         }
 
         let needed = match self.frame {
             Some(frame) => frame,
-            None => Self::MIN,
+            None => MIN,
         };
 
         if self.filled - self.pos >= needed {
@@ -232,16 +260,16 @@ impl FrameBuffer {
 
         // The bytes left are moved only when needed, so at most once for each time the buffer is
         // filled. An empty buffer always starts from the beginning.
-        if self.pos == self.filled || self.pos + needed > self.buf.len() {
+        if self.pos == self.filled || self.pos + needed > self.capacity() {
             self.backshift();
         }
 
-        Ok(Some(&mut self.buf[self.filled..]))
+        Ok(Some(&mut self.buf.as_mut()[self.filled..]))
     }
 
     /// Marks the bytes as read into the [`FrameBuffer::unfilled`] slice.
     pub fn advance(&mut self, read: usize) {
-        self.filled = self.filled.saturating_add(read).min(self.buf.len());
+        self.filled = self.filled.saturating_add(read).min(self.capacity());
     }
 
     /// Returns the current packet, after [`FrameBuffer::unfilled`] returned [`None`].
@@ -274,7 +302,7 @@ impl FrameBuffer {
             .frame
             .map_or(self.filled, |frame| self.filled.min(self.pos + frame));
 
-        &self.buf[self.pos..end]
+        &self.buf.as_ref()[self.pos..end]
     }
 
     /// Releases the current packet, to read the next one.
@@ -302,13 +330,13 @@ impl FrameBuffer {
 
     /// Moves the bytes left to the start of the buffer.
     fn backshift(&mut self) {
-        self.buf.copy_within(self.pos..self.filled, 0);
+        self.buf.as_mut().copy_within(self.pos..self.filled, 0);
         self.filled -= self.pos;
         self.pos = 0;
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use std::vec::Vec;
 
@@ -334,7 +362,11 @@ mod tests {
     }
 
     /// Reads all the packets, with at most `chunk` bytes for each read.
-    fn read_all(buffer: &mut FrameBuffer, mut input: &[u8], chunk: usize) -> Vec<Vec<u8>> {
+    fn read_all(
+        buffer: &mut FrameBuffer<Box<[u8]>>,
+        mut input: &[u8],
+        chunk: usize,
+    ) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
 
         loop {
@@ -454,6 +486,8 @@ mod tests {
 
     #[test]
     fn capacity_for_the_fixed_header() {
+        assert!(FrameBuffer::new([0; 4]).is_none());
+        assert!(FrameBuffer::new([0; 5]).is_some());
         assert!(FrameBuffer::with_capacity(4).is_none());
         assert!(FrameBuffer::with_capacity(5).is_some());
     }

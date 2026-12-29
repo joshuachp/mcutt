@@ -9,7 +9,7 @@ use mcutt_sync::mcutt_core::bytes::ErrorKind;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_sync::mcutt_store::{
-    Entry, EntryState, MemoryStore, SqliteStore, Store, StoredPublish, StoredQos,
+    EntryRef, EntryState, MemoryStore, PublishRef, SqliteStore, Store, StoredQos,
 };
 use mcutt_sync::{Options, Receiver, Sender};
 use pretty_assertions::assert_eq;
@@ -38,17 +38,18 @@ fn assert_resent(peer: &mut MockPeer, pkid: NonZero<u16>, qos: u8, payload: &[u8
 fn big_store() -> (MemoryStore, Vec<NonZero<u16>>) {
     let mut store = MemoryStore::new();
     store.set_session(Some(CLIENT_ID)).unwrap();
+    let payload = vec![0x42; BIG];
 
     let pkids = (0..BIG_COUNT)
         .map(|_| {
             let pkid = store.reserve().unwrap();
-            let publish = StoredPublish {
-                topic: "a/b".to_string(),
-                payload: vec![0x42; BIG],
+            let publish = PublishRef {
+                topic: "a/b",
+                payload: &payload,
                 qos: StoredQos::AtLeastOnce,
                 retain: false,
             };
-            store.set(pkid, Entry::Publish(publish)).unwrap();
+            store.set(pkid, EntryRef::Publish(publish)).unwrap();
 
             pkid
         })
@@ -108,7 +109,7 @@ fn mqtt_4_4_0_1_resend_on_reconnect() {
         peer.send(&pubcomp(second.get()));
         assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
 
-        assert_eq!(client.into_store().unacked().unwrap(), []);
+        assert_eq!(unacked(&client.into_store()), []);
     });
 }
 
@@ -195,8 +196,8 @@ fn mqtt_3_1_2_4_client_stores_session() {
         client.disconnect().unwrap();
 
         let store = client.into_store();
-        assert_eq!(store.session().unwrap().as_deref(), Some(CLIENT_ID));
-        assert_eq!(store.unacked().unwrap(), [pkid]);
+        assert!(store.session(|id| id == Some(CLIENT_ID)).unwrap());
+        assert_eq!(unacked(&store), [pkid]);
     });
 }
 
@@ -242,10 +243,10 @@ fn mqtt_3_1_3_2_client_id_identifies_session() {
         let (_broker, client, _peer) = resume(MemoryStore::new(), false);
         let pkid = send_publish(&client, b"payload", qos1);
         let store = client.into_store();
-        assert_eq!(store.unacked().unwrap(), [pkid]);
+        assert_eq!(unacked(&store), [pkid]);
         let other = builder_for("other");
         let (_broker, client, _peer) = connect_with_store(store, other.clean_session(), false);
-        assert_eq!(client.into_store().unacked().unwrap(), []);
+        assert_eq!(unacked(&client.into_store()), []);
     });
 }
 
@@ -468,6 +469,6 @@ fn resend_after_a_restart_with_sqlite() {
         peer.send(&puback(first.get()));
         assert!(matches!(client.recv().unwrap(), Packet::PubAck(_)));
 
-        assert_eq!(client.into_store().unacked().unwrap(), [second, released]);
+        assert_eq!(unacked(&client.into_store()), [second, released]);
     });
 }

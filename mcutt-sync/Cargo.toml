@@ -20,8 +20,8 @@ rustls = ["dep:rustls", "mcutt-session/rustls"]
 [dependencies]
 mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
-mcutt-session = { workspace = true }
-mcutt-store = { workspace = true }
+mcutt-session = { workspace = true, features = ["alloc", "tracing"] }
+mcutt-store = { workspace = true, features = ["alloc"] }
 mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
 rustls = { workspace = true, optional = true, features = ["std"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
@@ -36,6 +36,9 @@ windows-sys = { workspace = true, features = [
   "Win32_Security",
   "Win32_System_Threading",
 ] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["pthread", "signal"] }
 
 [dev-dependencies]
 color-eyre = { workspace = true }

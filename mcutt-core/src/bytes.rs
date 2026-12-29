@@ -82,12 +82,80 @@ impl Error {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{} {}", self.kind, self.msg,)
+    }
+}
+
+/// Destination of an encoded value.
+///
+/// With the `std` feature it's implemented by every [`std::io::Write`].
+pub trait WriteBytes {
+    /// Writes all the bytes, the context is the message of the error.
+    ///
+    /// # Errors
+    ///
+    /// If only some of the bytes, or none, could be written.
+    fn write_bytes(&mut self, bytes: &[u8], context: &'static str) -> Result<(), Error>;
+}
+
+#[cfg(feature = "std")]
+impl<W> WriteBytes for W
+where
+    W: std::io::Write + ?Sized,
+{
+    fn write_bytes(&mut self, bytes: &[u8], context: &'static str) -> Result<(), Error> {
+        self.write_all(bytes)
+            .map_err(|error| Error::from_io(&error, context))
+    }
+}
+
+/// Discards the bytes, to only check that a value is valid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sink;
+
+impl WriteBytes for Sink {
+    fn write_bytes(&mut self, _bytes: &[u8], _context: &'static str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Writes into a slice, without allocating.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    written: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+    /// Writes from the start of the buffer.
+    #[must_use]
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, written: 0 }
+    }
+
+    /// Returns how many bytes were written.
+    #[must_use]
+    pub fn written(&self) -> usize {
+        self.written
+    }
+}
+
+impl WriteBytes for SliceWriter<'_> {
+    /// It's an error with [`ErrorKind::NotEnoughSpace`] if the bytes don't fit, and none is written.
+    fn write_bytes(&mut self, bytes: &[u8], context: &'static str) -> Result<(), Error> {
+        self.buf
+            .get_mut(self.written..)
+            .and_then(|buf| buf.get_mut(..bytes.len()))
+            .ok_or(Error::new(ErrorKind::NotEnoughSpace, context))?
+            .copy_from_slice(bytes);
+
+        self.written += bytes.len();
+
+        Ok(())
     }
 }
 
@@ -122,10 +190,9 @@ where
     /// Writes the value into the buffer.
     ///
     /// It will return the number of bytes written.
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &V) -> Result<usize, Error>
     where
-        W: std::io::Write;
+        W: WriteBytes;
 }
 
 /// Decodes a value from bytes
@@ -148,5 +215,28 @@ pub trait Decode<'a>: Parsed {
         }
 
         Ok(this)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn slice_writer_writes_only_what_fits() {
+        let mut buf = [0; 4];
+        let mut writer = SliceWriter::new(&mut buf);
+
+        writer.write_bytes(&[1, 2, 3], "test").unwrap();
+        let err = writer.write_bytes(&[4, 5], "test").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotEnoughSpace);
+        assert_eq!(writer.written(), 3);
+
+        writer.write_bytes(&[4], "test").unwrap();
+        writer.write_bytes(&[], "test").unwrap();
+        assert_eq!(writer.written(), 4);
+        assert_eq!(buf, [1, 2, 3, 4]);
     }
 }

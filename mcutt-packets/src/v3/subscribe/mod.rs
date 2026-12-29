@@ -3,14 +3,13 @@
 use core::fmt::Display;
 
 use crate::v3::common::fixed::ControlPacketType;
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 use self::builder::SubscribeBuilder;
 use self::iter::{RawSubscribeCursor, SubscriberCursor};
 use self::topic::TopicFilter;
 
 use super::common::fixed::FixedHeaderSlice;
-#[cfg(feature = "std")]
 use super::common::fixed::builder::FixedHeaderBuilder;
 use super::common::packet_id::PacketId;
 
@@ -108,10 +107,9 @@ impl<'a> Encode<SubscribeBuilder<'a>> for Subscribe<'a> {
         })
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &SubscribeBuilder<'a>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         Self::validate_value(value)?;
 

@@ -4,16 +4,13 @@ use core::fmt::Display;
 use core::num::NonZero;
 
 use crate::v3::common::fixed::{ControlPacketType, TypeFlags};
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 use self::builder::PublishBuilder;
 
 use super::Qos;
 use super::common::fixed::FixedHeaderSlice;
-#[cfg(feature = "std")]
-#[cfg(feature = "std")]
 use super::common::fixed::builder::FixedHeaderBuilder;
-#[cfg(feature = "std")]
 use super::common::message::Buff;
 use super::common::packet_id::PacketId;
 use super::common::string::MqttStr;
@@ -123,10 +120,9 @@ impl Encode<PublishAck> for PublishAck {
         PacketId::encode_len(&value.pkid())
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &PublishAck) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         match value {
             PublishAck::PubAck(pkid) => ack::PubAck::write_sync(writer, pkid),
@@ -177,10 +173,9 @@ impl Encode<Response> for Response {
         PacketId::encode_len(&value.pkid())
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &Response) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         match value {
             Response::PubAck(pkid) => ack::PubAck::write_sync(writer, pkid),
@@ -243,10 +238,9 @@ impl<'a> Encode<PublishBuilder<'a>> for Publish<'a> {
             .ok_or(Error::new(ErrorKind::Overflow, "PUBLISH encode len"))
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &PublishBuilder<'a>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         Self::validate_value(value)?;
 
@@ -263,9 +257,7 @@ impl<'a> Encode<PublishBuilder<'a>> for Publish<'a> {
             written += PacketId::write_sync(writer, pkid)?;
         }
 
-        writer
-            .write_all(value.payload)
-            .map_err(|error| Error::from_io(&error, "while writing PUBLISH payload"))?;
+        writer.write_bytes(value.payload, "while writing PUBLISH payload")?;
 
         Ok(written + value.payload.len())
     }

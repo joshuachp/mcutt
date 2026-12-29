@@ -16,14 +16,22 @@ all-features = true
 [features]
 default = ["sync"]
 # Enable the std and deps alloc features
-alloc = ["mcutt-core/alloc", "mcutt-packets/alloc", "dep:mcutt-store"]
+alloc = ["mcutt-core/alloc", "mcutt-packets/alloc", "dep:mcutt-store", "mcutt-store/alloc"]
 # Enable the std system features
 std = ["alloc", "mcutt-core/std", "mcutt-packets/std"]
 # Enables the std sync client using the mio sockets
 sync = ["std", "dep:mcutt-sync"]
 # Enables the async client using the tokio sockets
 tokio = ["std", "dep:mcutt-tokio"]
-# Enables the TLS connections of the clients, using rustls
+# Enables the async client for embedded systems, that never allocates
+embedded = ["dep:mcutt-embedded"]
+# Enables the connector of the embedded client for the TCP sockets of embassy-net
+embassy-net = ["embedded", "mcutt-embedded/embassy-net"]
+# Enables the connector of the embedded client for TLS, using embedded-tls
+embedded-tls = ["embassy-net", "mcutt-embedded/embedded-tls"]
+# Logs with the log crate in the embedded client, the other ones use tracing
+log = ["mcutt-embedded?/log"]
+# Enables the TLS connections of the sync and tokio clients, using rustls
 rustls = ["mcutt-sync?/rustls", "mcutt-tokio?/rustls"]
 # Enables the store that uses an SQLite database
 sqlite = ["std", "mcutt-store/sqlite"]
@@ -34,6 +42,7 @@ bindgen = ["mcutt-store?/bindgen"]
 
 [dependencies]
 mcutt-core = { workspace = true }
+mcutt-embedded = { workspace = true, optional = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 mcutt-store = { workspace = true, optional = true }
 mcutt-sync = { workspace = true, optional = true }

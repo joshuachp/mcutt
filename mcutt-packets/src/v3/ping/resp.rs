@@ -2,10 +2,9 @@
 
 use core::fmt::Display;
 
-#[cfg(feature = "std")]
 use crate::v3::common::fixed::builder::FixedHeaderBuilder;
 use crate::v3::common::fixed::{ControlPacketType, FixedHeaderArray};
-use mcutt_core::bytes::{Decode, Encode, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Input, Parsed, WriteBytes};
 
 /// The PINGRESP Packet is sent by the Server to the Client in response to a PINGREQ Packet.
 ///
@@ -38,10 +37,9 @@ impl Encode<()> for PingResp {
         Ok(0)
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, _value: &()) -> Result<usize, mcutt_core::bytes::Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         FixedHeaderBuilder::new(ControlPacketType::PingResp).write_sync(writer)
     }

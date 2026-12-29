@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, date_time_ymd,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, date_time_ymd,
 };
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -74,8 +74,7 @@ impl ServerTls {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let authority =
-            CertifiedIssuer::self_signed(params, KeyPair::generate().expect("key of the CA"))
-                .expect("certificate of the CA");
+            CertifiedIssuer::self_signed(params, generate_key()).expect("certificate of the CA");
 
         let mut params = certificate_params(names);
         params
@@ -84,7 +83,7 @@ impl ServerTls {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
-        let key = KeyPair::generate().expect("key of the broker");
+        let key = generate_key();
         let certificate = params
             .signed_by(&key, &authority)
             .expect("certificate of the broker");
@@ -110,10 +109,20 @@ impl ServerTls {
         client_config(Some(self.authority.clone()))
     }
 
+    /// Returns the DER certificate of the authority, for the clients that don't use rustls.
+    pub fn authority(&self) -> &[u8] {
+        &self.authority
+    }
+
     /// Returns the server side of a new connection.
     pub fn connection(&self) -> ServerConnection {
         ServerConnection::new(Arc::clone(&self.config)).expect("TLS configuration")
     }
+}
+
+/// Returns a key of the type supported by all the clients.
+fn generate_key() -> KeyPair {
+    KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key of the certificate")
 }
 
 /// Returns the parameters for a certificate with a short validity.

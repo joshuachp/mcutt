@@ -30,6 +30,13 @@ changelog_update = true
 changelog_path = "./mcutt-core/CHANGELOG.md"
 
 [[package]]
+name = "mcutt-embedded"
+git_tag_name = "mcutt-embedded-v{{ version }}"
+git_tag_enable = true
+changelog_update = true
+changelog_path = "./mcutt-embedded/CHANGELOG.md"
+
+[[package]]
 name = "mcutt-packets"
 git_tag_name = "mcutt-packets-v{{ version }}"
 git_tag_enable = true

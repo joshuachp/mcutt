@@ -4,7 +4,7 @@ use core::fmt::{Debug, Display};
 
 use zerocopy::{network_endian::U16, *};
 
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 use super::message::Buff;
 
@@ -106,10 +106,9 @@ impl Encode<str> for MqttStr {
             .ok_or(Error::new(ErrorKind::Overflow, "string length"))
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &str) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         Self::validate_value(value)?;
 

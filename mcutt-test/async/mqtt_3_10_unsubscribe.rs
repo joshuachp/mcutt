@@ -1,11 +1,9 @@
 //! Section 3.10: UNSUBSCRIBE.
 
-mod common;
-
-use mcutt_tokio::Sender;
+use crate::client::Sender;
 use pretty_assertions::assert_eq;
 
-use self::common::*;
+use crate::common::*;
 
 /// [MQTT-3.10.1-1] The UNSUBSCRIBE fixed header flags MUST be 0,0,1,0.
 #[test]

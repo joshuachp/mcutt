@@ -2,7 +2,159 @@
 //!
 //! The [`Client`] is created by a [builder](Client::builder), and connects to an `mqtt://` or
 //! `mqtts://` [URL](BrokerUrl). The second one uses TLS, it needs the `rustls` feature.
+//!
+//! No thread is spawned by the client: the packets are read, and the PINGREQ for the keep alive are
+//! sent, only by [`Receiver::recv`]. This is also needed to detect that the Server doesn't answer
+//! anymore. So the application must always call it, also if it only sends messages.
+//!
+//! # Example
+//!
+//! Subscribes to a topic, then prints and acknowledges the messages:
+//!
+//! ```no_run
+//! use mcutt_sync::mcutt_packets::v3::packet::Packet;
+//! use mcutt_sync::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
+//! use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
+//! use mcutt_sync::{BrokerUrl, Client, MemoryStore, Receiver, Sender};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let broker: BrokerUrl = "mqtt://broker.example.com".parse()?;
+//!
+//!     let mut client = Client::builder("client-id")
+//!         .store(MemoryStore::new())
+//!         .without_tls()
+//!         .build()?;
+//!
+//!     let connack = client.connect(&broker)?.error_for_code()?;
+//!
+//!     // Otherwise the broker still has the subscriptions
+//!     if !connack.session_present() {
+//!         client.subscribe(&[SubscribeFilter {
+//!             topic: "sensors/temperature",
+//!             qos: RequestedQos::AtLeastOnce,
+//!         }])?;
+//!     }
+//!
+//!     loop {
+//!         let ack = match client.recv()? {
+//!             Packet::Publish(publish) => {
+//!                 println!("{}: {:?}", publish.topic(), publish.payload());
+//!
+//!                 publish.ack()
+//!             }
+//!             _ => None,
+//!         };
+//!
+//!         // Acknowledge the message once it's processed
+//!         if let Some(ack) = ack {
+//!             client.ack(ack)?;
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! # Sending and receiving
+//!
+//! The client can be used from a single thread, or [split](Client::split) to send and receive from different
+//! ones. The [`WriterHalf`] can be cloned, to send from many threads.
+//!
+//! A message with QoS 1 or 2 needs a packet identifier, see [`Sender`] for how it's used:
+//!
+//! ```no_run
+//! # use mcutt_sync::mcutt_core::bytes::Error;
+//! use mcutt_sync::mcutt_packets::v3::packet::Packet;
+//! use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+//! use mcutt_sync::{Client, Receiver, Sender};
+//!
+//! # fn example(client: Client) -> Result<(), Error> {
+//! let (mut reader, writer) = client.split();
+//!
+//! let receiver = std::thread::spawn(move || -> Result<(), Error> {
+//!     loop {
+//!         // Also receives the acknowledgements of the messages sent
+//!         if let Packet::PubAck(puback) = reader.recv()? {
+//!             println!("{puback}");
+//!         }
+//!     }
+//! });
+//!
+//! let pkid = writer.reserve_pkid()?;
+//! let qos = PublishQos::AtLeastOnce { pkid, dup: false };
+//! writer.publish(PublishBuilder::new("sensors/temperature", b"21.5").qos(qos))?;
+//! # let _ = receiver;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Reconnection
+//!
+//! The client never reconnects by itself. When [`Receiver::recv`] fails because the connection is lost,
+//! call [`Client::connect`] again, or [`ReaderHalf::connect`] if it's split. The [`Backoff`] calculates how
+//! long to wait between the attempts:
+//!
+//! ```no_run
+//! use std::hash::{BuildHasher, Hasher, RandomState};
+//! use std::time::Duration;
+//!
+//! use mcutt_sync::mcutt_core::bytes::Error;
+//! use mcutt_sync::mcutt_packets::v3::connect::ack::ConnAck;
+//! use mcutt_sync::{Backoff, BrokerUrl, Client};
+//!
+//! /// Subscribes if there is no session, then receives until the connection is lost.
+//! fn receive(client: &mut Client, connack: ConnAck) -> Result<(), Error> {
+//!     // Like in the first example
+//! #   let _ = (client, connack);
+//! #   Ok(())
+//! }
+//!
+//! /// It doesn't need to be secure.
+//! fn random() -> u32 {
+//!     RandomState::new().build_hasher().finish() as u32
+//! }
+//!
+//! fn run(mut client: Client, broker: BrokerUrl) {
+//!     let mut backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
+//!
+//!     loop {
+//!         let res = client.connect(&broker).and_then(|connack| connack.error_for_code());
+//!
+//!         match res {
+//!             Ok(connack) => {
+//!                 backoff.reset();
+//!
+//!                 if let Err(err) = receive(&mut client, connack) {
+//!                     eprintln!("connection lost: {err}");
+//!                 }
+//!             }
+//!             Err(err) => eprintln!("couldn't connect: {err}"),
+//!         }
+//!
+//!         std::thread::sleep(backoff.next_delay(random()));
+//!     }
+//! }
+//! ```
+//!
+//! In the meantime the messages with QoS 1 and 2 are kept in the store. They are sent after the
+//! reconnection, with the ones not acknowledged before it, unless the client uses a
+//! [clean session](ClientBuilder::clean_session). The subscriptions are not stored by the client: subscribe
+//! again if the Server doesn't have the session.
+//!
+//! # Limits
+//!
+//! The [`Options`] limit the messages in flight and the size of the packets. By default they are:
+//!
+//! - 64 messages with QoS 1 or 2 sent and not acknowledged, see [`Options::max_inflight`].
+//! - 256 KiB for each packet, see [`Options::max_receive_size`] and [`Options::max_send_size`]. A bigger
+//!   message received is acknowledged and skipped.
+//!
+//! # Feature flags
+//!
+//! - `rustls`: Enables the TLS connections, using [rustls](https://docs.rs/rustls). The application must
+//!   choose the crypto provider.
+//!
+//! The store that uses an SQLite database is enabled by the `sqlite` feature of [`mcutt_store`].
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs, missing_debug_implementations)]
 
 use std::borrow::Borrow;
@@ -29,7 +181,9 @@ use mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_session::frame::{Frame, FrameBuffer};
-use mcutt_session::{Liveness, Resend, Session, State, Status, Transport, closed_error};
+use mcutt_session::{
+    AllocSession as Session, Liveness, Resend, State, Status, Transport, closed_error,
+};
 use mcutt_store::Store;
 
 use self::builder::Config;
@@ -113,8 +267,8 @@ pub trait Sender {
     /// and the identifier is still reserved.
     ///
     /// If there are already [`Options::max_inflight`] PUBLISH with QoS 1 or 2 not acknowledged, the
-    /// [`WriterHalf`] waits for the next PUBACK or PUBCOMP, in the order of the calls. If
-    /// many can be sent at the same time, the order is guaranteed only for the ones of the same thread. They are
+    /// [`WriterHalf`] waits for the next PUBACK or PUBCOMP, in the order of the calls. If many can be
+    /// sent at the same time, the order is guaranteed only for the ones of the same thread. They are
     /// received by [`Receiver::recv`], so it must be called from another thread. It's an error if the
     /// [`ReaderHalf`] is dropped, or if the connection is closed.
     ///
@@ -764,7 +918,7 @@ impl<T> Shared<T> {
         let mut session = lock(&self.session)?;
 
         self.inflight
-            .release_many(session.connected(connect, connack)?);
+            .release_many(session.connected(connect, connack)?.discarded);
 
         while session.resend(|packet| match packet {
             Resend::Publish(publish) => self.write_packet::<Publish, _>(&publish),
@@ -954,7 +1108,7 @@ pub struct ReaderHalf<T = MemoryStore> {
     timer: Timer,
     /// Detects a dead connection, if the keep alive is enabled.
     liveness: Option<Liveness<Instant>>,
-    buf: FrameBuffer,
+    buf: FrameBuffer<Box<[u8]>>,
     /// Empty until the first connection.
     inner: Option<Stream>,
     config: Arc<Config>,
@@ -968,7 +1122,7 @@ impl<T> ReaderHalf<T> {
     const TIMER: mio::Token = mio::Token(1);
 
     fn create(
-        buf: FrameBuffer,
+        buf: FrameBuffer<Box<[u8]>>,
         config: Config,
         tls: TlsChosen,
         shared: Arc<Shared<T>>,
@@ -1127,9 +1281,12 @@ impl<T> ReaderHalf<T> {
             // Only after reading, the answer could already be in the socket
             let wait = self.time_left(deadline)?;
 
-            self.poll
-                .poll(&mut self.events, Some(wait))
-                .map_err(|error| Error::from_io(&error, "while polling"))?;
+            match self.poll.poll(&mut self.events, Some(wait)) {
+                Ok(()) => {}
+                // By a signal, the socket is checked again
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(Error::from_io(&error, "while polling")),
+            }
         }
 
         Ok(())

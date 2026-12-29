@@ -280,7 +280,7 @@ fn split_into_store() {
         assert!(writer.clone().into_store().is_none());
         assert!(writer.into_store().is_none());
         let store = reader.into_store().unwrap();
-        assert_eq!(store.unacked().unwrap(), [pkid]);
+        assert_eq!(unacked(&store), [pkid]);
     });
 }
 

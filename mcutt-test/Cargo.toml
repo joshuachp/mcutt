@@ -12,6 +12,7 @@ description = "Mock MQTT broker and helpers for the tests of the mcutt crates"
 # Mock MQTT broker, optionally with TLS
 broker = [
   "dep:mcutt-packets",
+  "dep:mcutt-store",
   "dep:rcgen",
   "dep:rustls",
   "dep:rustls-platform-verifier",
@@ -19,6 +20,7 @@ broker = [
 
 [dependencies]
 mcutt-packets = { workspace = true, optional = true, features = ["std", "mqtt_3_1_1"] }
+mcutt-store = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true, features = ["aws_lc_rs"] }
 rustls = { workspace = true, optional = true, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { workspace = true, optional = true }

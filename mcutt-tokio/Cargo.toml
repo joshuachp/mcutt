@@ -20,8 +20,8 @@ rustls = ["dep:rustls", "dep:tokio-rustls", "mcutt-session/rustls"]
 [dependencies]
 mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
-mcutt-session = { workspace = true }
-mcutt-store = { workspace = true }
+mcutt-session = { workspace = true, features = ["alloc", "tracing"] }
+mcutt-store = { workspace = true, features = ["alloc"] }
 rustls = { workspace = true, optional = true, features = ["std"] }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }

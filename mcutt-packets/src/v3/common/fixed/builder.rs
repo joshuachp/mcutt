@@ -1,5 +1,4 @@
-#[cfg(feature = "std")]
-use mcutt_core::bytes::{Encode, Error, ErrorKind};
+use mcutt_core::bytes::{Encode, Error, ErrorKind, WriteBytes};
 
 use super::{ControlPacketType, TypeFlags};
 
@@ -10,7 +9,6 @@ pub(crate) struct FixedHeaderBuilder {
     pub(crate) remaining_length: u32,
 }
 
-#[cfg(feature = "std")]
 impl FixedHeaderBuilder {
     pub(crate) fn new(packet_type: ControlPacketType) -> Self {
         let flags = Self::default_flags(packet_type);
@@ -37,7 +35,7 @@ impl FixedHeaderBuilder {
 
     pub(crate) fn write_sync<W>(self, writer: &mut W) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         super::FixedHeaderSlice::write_sync(writer, &self)
     }

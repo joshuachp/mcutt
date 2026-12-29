@@ -2,11 +2,10 @@
 
 use core::fmt::Display;
 
-#[cfg(feature = "std")]
 use crate::v3::common::message::Buff;
 use crate::v3::common::string::MqttStr;
 use crate::v3::common::topic::validate_topic_filter;
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 use zerocopy::*;
 
@@ -79,19 +78,16 @@ impl<'a> Encode<SubscribeFilter<'a>> for TopicFilter<'a> {
         })
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(
         writer: &mut W,
         value: &SubscribeFilter<'a>,
     ) -> Result<usize, mcutt_core::bytes::Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         // The filters are validated by the SUBSCRIBE before anything is written
         let topic = Buff::write_sync(writer, value.topic.as_bytes())?;
-        writer
-            .write_all(value.qos.as_bytes())
-            .map_err(|error| Error::from_io(&error, "while writing SUBSCRIBE topic filter"))?;
+        writer.write_bytes(value.qos.as_bytes(), "while writing SUBSCRIBE topic filter")?;
 
         Ok(topic + size_of::<RequestedQos>())
     }

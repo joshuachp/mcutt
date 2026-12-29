@@ -1,6 +1,5 @@
 //! Store that keeps the packets in an SQLite database.
 
-use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Transaction, TransactionBe
 use tracing::{error, warn};
 
 use crate::pkid_set::PkidSet;
-use crate::{Entry, EntryState, Store, StoredPublish, StoredQos};
+use crate::{EntryRef, EntryState, PublishRef, Store, StoredQos};
 
 /// Changes to the schema, the `user_version` of the database is how many were applied.
 const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
@@ -198,7 +197,7 @@ impl SqliteStore {
         pkid: NonZero<u16>,
         seq: i64,
         kind: u8,
-        publish: Option<&StoredPublish>,
+        publish: Option<PublishRef<'_>>,
     ) -> rusqlite::Result<usize> {
         self.execute(
             "INSERT OR REPLACE INTO packets (pkid, seq, kind, qos, retain, topic, payload) \
@@ -212,8 +211,8 @@ impl SqliteStore {
                     StoredQos::ExactlyOnce => 2,
                 }),
                 publish.map(|publish| publish.retain),
-                publish.map(|publish| publish.topic.as_str()),
-                publish.map(|publish| publish.payload.as_slice()),
+                publish.map(|publish| publish.topic),
+                publish.map(|publish| publish.payload),
             ],
         )
     }
@@ -232,22 +231,27 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Reads a PUBLISH.
-    fn read_publish(&self, pkid: NonZero<u16>) -> Result<StoredPublish, Error> {
+    /// Reads a PUBLISH, calling the closure with it.
+    fn read_publish<F, R>(&self, pkid: NonZero<u16>, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(PublishRef<'_>) -> R,
+    {
         self.conn
             .prepare_cached("SELECT qos, retain, topic, payload FROM packets WHERE pkid = ?1")
             .and_then(|mut statement| {
                 statement.query_row([pkid.get()], |row| {
-                    Ok(StoredPublish {
+                    let publish = PublishRef {
                         // Checked by the schema
                         qos: match row.get::<_, u8>(0)? {
                             1 => StoredQos::AtLeastOnce,
                             _ => StoredQos::ExactlyOnce,
                         },
                         retain: row.get(1)?,
-                        topic: row.get(2)?,
-                        payload: row.get(3)?,
-                    })
+                        topic: row.get_ref(2)?.as_str()?,
+                        payload: row.get_ref(3)?.as_blob()?,
+                    };
+
+                    Ok(f(publish))
                 })
             })
             .map_err(failed("couldn't read a packet"))
@@ -362,36 +366,44 @@ impl Store for SqliteStore {
         Ok(self.slots.get(&pkid).map(|slot| slot.state))
     }
 
-    fn get(&self, pkid: NonZero<u16>) -> Result<Option<Cow<'_, Entry>>, Error> {
-        let Some(slot) = self.slots.get(&pkid) else {
-            return Ok(None);
+    fn get<F, R>(&self, pkid: NonZero<u16>, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(Option<EntryRef<'_>>) -> R,
+    {
+        let entry = match self.slots.get(&pkid).map(|slot| slot.state) {
+            None => None,
+            Some(EntryState::Reserved) => Some(EntryRef::Reserved),
+            Some(EntryState::Queued) => {
+                return self.read_publish(pkid, |publish| f(Some(EntryRef::Queued(publish))));
+            }
+            Some(EntryState::PubAck | EntryState::PubRec) => {
+                return self.read_publish(pkid, |publish| f(Some(EntryRef::Publish(publish))));
+            }
+            Some(EntryState::PubComp) => Some(EntryRef::PubRel),
+            Some(EntryState::SubAck) => Some(EntryRef::Subscribe),
+            Some(EntryState::UnsubAck) => Some(EntryRef::Unsubscribe),
         };
 
-        let entry = match slot.state {
-            EntryState::Reserved => Entry::Reserved,
-            EntryState::Queued => Entry::Queued(self.read_publish(pkid)?),
-            EntryState::PubAck | EntryState::PubRec => Entry::Publish(self.read_publish(pkid)?),
-            EntryState::PubComp => Entry::PubRel,
-            EntryState::SubAck => Entry::Subscribe,
-            EntryState::UnsubAck => Entry::Unsubscribe,
-        };
-
-        Ok(Some(Cow::Owned(entry)))
+        Ok(f(entry))
     }
 
-    fn set(&mut self, pkid: NonZero<u16>, entry: Entry) -> Result<(), Error> {
+    fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error> {
         if !self.slots.contains_key(&pkid) {
             return Err(Error::new(ErrorKind::Invalid, "packet identifier not used"));
         }
 
         let seq = self.next_seq;
 
-        match &entry {
-            Entry::Queued(publish) => self.write(pkid, seq, KIND_QUEUED, Some(publish)).map(drop),
-            Entry::Publish(publish) => self.write(pkid, seq, KIND_PUBLISH, Some(publish)).map(drop),
-            Entry::PubRel => self.write(pkid, seq, KIND_PUBREL, None).map(drop),
+        match entry {
+            EntryRef::Queued(publish) => {
+                self.write(pkid, seq, KIND_QUEUED, Some(publish)).map(drop)
+            }
+            EntryRef::Publish(publish) => {
+                self.write(pkid, seq, KIND_PUBLISH, Some(publish)).map(drop)
+            }
+            EntryRef::PubRel => self.write(pkid, seq, KIND_PUBREL, None).map(drop),
             // Not needed on another connection
-            Entry::Reserved | Entry::Subscribe | Entry::Unsubscribe => self.delete(pkid),
+            EntryRef::Reserved | EntryRef::Subscribe | EntryRef::Unsubscribe => self.delete(pkid),
         }
         .map_err(failed("couldn't write a packet"))?;
 
@@ -459,7 +471,10 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    fn unacked(&self) -> Result<Vec<NonZero<u16>>, Error> {
+    fn unacked<F>(&self, mut f: F) -> Result<(), Error>
+    where
+        F: FnMut(NonZero<u16>) -> Result<(), Error>,
+    {
         let mut unacked: Vec<_> = self
             .slots
             .iter()
@@ -469,11 +484,18 @@ impl Store for SqliteStore {
 
         unacked.sort_unstable();
 
-        Ok(unacked.into_iter().map(|(_, pkid)| pkid).collect())
+        for (_, pkid) in unacked {
+            f(pkid)?;
+        }
+
+        Ok(())
     }
 
-    fn session(&self) -> Result<Option<Cow<'_, str>>, Error> {
-        Ok(self.session.as_deref().map(Cow::Borrowed))
+    fn session<F, R>(&self, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(Option<&str>) -> R,
+    {
+        Ok(f(self.session.as_deref()))
     }
 
     fn set_session(&mut self, client_id: Option<&str>) -> Result<(), Error> {
@@ -554,11 +576,15 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
 
+    use crate::conformance::{entry, session, unacked};
+    use crate::{Entry, StoredPublish};
+
     use super::*;
 
-    crate::conformance::store_tests!(|| {
-        SqliteStore::from_connection(Connection::open_in_memory().unwrap()).unwrap()
-    });
+    crate::conformance::store_tests!(
+        || { SqliteStore::from_connection(Connection::open_in_memory().unwrap()).unwrap() },
+        u16::MAX
+    );
 
     fn database() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -595,12 +621,12 @@ mod tests {
         // Not in the order of the identifiers
         stored.reverse();
         for (pkid, entry) in &stored {
-            store.set(*pkid, entry.clone()).unwrap();
+            store.set(*pkid, entry.as_entry_ref()).unwrap();
         }
 
         let reserved = store.reserve().unwrap();
         let subscribe = store.reserve().unwrap();
-        store.set(subscribe, Entry::Subscribe).unwrap();
+        store.set(subscribe, EntryRef::Subscribe).unwrap();
 
         let received = [1, 64, u16::MAX].map(|pkid| NonZero::new(pkid).unwrap());
         for pkid in received {
@@ -613,10 +639,10 @@ mod tests {
         let mut store = SqliteStore::open(&path).unwrap();
 
         let pkids: Vec<_> = stored.iter().map(|(pkid, _)| *pkid).collect();
-        assert_eq!(store.unacked().unwrap(), pkids);
+        assert_eq!(unacked(&store), pkids);
         for (pkid, entry) in &stored {
             assert_eq!(store.state(*pkid).unwrap(), Some(entry.state()));
-            assert_eq!(store.get(*pkid).unwrap().as_deref(), Some(entry));
+            assert_eq!(self::entry(&store, *pkid).as_ref(), Some(entry));
         }
 
         assert_eq!(store.state(reserved).unwrap(), None);
@@ -625,14 +651,14 @@ mod tests {
             received.map(|pkid| store.is_received(pkid).unwrap()),
             [true, false, true]
         );
-        assert_eq!(store.session().unwrap().as_deref(), Some("id"));
+        assert_eq!(session(&store).as_deref(), Some("id"));
 
         // The new packets are after the stored ones
         let new = store.reserve().unwrap();
         assert!(!pkids.contains(&new));
-        store.set(new, Entry::PubRel).unwrap();
-        assert_eq!(store.unacked().unwrap().last(), Some(&new));
-        assert_eq!(store.unacked().unwrap().len(), pkids.len() + 1);
+        store.set(new, EntryRef::PubRel).unwrap();
+        assert_eq!(unacked(&store).last(), Some(&new));
+        assert_eq!(unacked(&store).len(), pkids.len() + 1);
     }
 
     #[test]
@@ -643,12 +669,12 @@ mod tests {
         let pkids: [_; 5] = core::array::from_fn(|_| store.reserve().unwrap());
         for pkid in pkids {
             let queued = Entry::Queued(publish(StoredQos::ExactlyOnce, false, b"payload"));
-            store.set(pkid, queued).unwrap();
+            store.set(pkid, queued.as_entry_ref()).unwrap();
         }
         store.mark_sent(pkids[0]).unwrap();
         store.remove(pkids[1]).unwrap();
-        store.set(pkids[2], Entry::Reserved).unwrap();
-        store.set(pkids[3], Entry::PubRel).unwrap();
+        store.set(pkids[2], EntryRef::Reserved).unwrap();
+        store.set(pkids[3], EntryRef::PubRel).unwrap();
         store.retain(|state| state != EntryState::PubComp).unwrap();
         store.insert_received(pkids[0]).unwrap();
         store.clear_received().unwrap();
@@ -658,10 +684,10 @@ mod tests {
         drop(store);
         let store = SqliteStore::open(&path).unwrap();
 
-        assert_eq!(store.unacked().unwrap(), [pkids[4], pkids[0]]);
+        assert_eq!(unacked(&store), [pkids[4], pkids[0]]);
         assert_eq!(store.state(pkids[0]).unwrap(), Some(EntryState::PubRec));
         assert!(!store.is_received(pkids[0]).unwrap());
-        assert_eq!(store.session().unwrap(), None);
+        assert_eq!(session(&store), None);
     }
 
     #[test]
@@ -745,17 +771,17 @@ mod tests {
         let queued = Entry::Queued(publish(StoredQos::AtLeastOnce, false, b"payload"));
 
         let [first, second, reserved] = core::array::from_fn(|_| store.reserve().unwrap());
-        store.set(first, queued.clone()).unwrap();
-        store.set(second, queued.clone()).unwrap();
+        store.set(first, queued.as_entry_ref()).unwrap();
+        store.set(second, queued.as_entry_ref()).unwrap();
         store.insert_received(first).unwrap();
         store.set_session(Some("id")).unwrap();
 
         store.conn.pragma_update(None, "query_only", true).unwrap();
 
         for res in [
-            store.set(first, Entry::PubRel),
-            store.set(first, Entry::Reserved),
-            store.set(reserved, queued.clone()),
+            store.set(first, EntryRef::PubRel),
+            store.set(first, EntryRef::Reserved),
+            store.set(reserved, queued.as_entry_ref()),
             store.mark_sent(first),
             store.remove(first),
             store.retain(|_| false),
@@ -769,12 +795,12 @@ mod tests {
             assert!(!err.is_io());
         }
 
-        assert_eq!(store.unacked().unwrap(), [first, second]);
-        assert_eq!(store.get(first).unwrap().as_deref(), Some(&queued));
+        assert_eq!(unacked(&store), [first, second]);
+        assert_eq!(entry(&store, first).as_ref(), Some(&queued));
         assert_eq!(store.state(reserved).unwrap(), Some(EntryState::Reserved));
         assert!(store.is_received(first).unwrap());
         assert!(!store.is_received(second).unwrap());
-        assert_eq!(store.session().unwrap().as_deref(), Some("id"));
+        assert_eq!(session(&store).as_deref(), Some("id"));
     }
 
     /// The changes are written only when the statement completes, so it can also fail at the end.
@@ -785,8 +811,8 @@ mod tests {
         let queued = Entry::Queued(publish(StoredQos::AtLeastOnce, false, b"payload"));
 
         let [first, second] = core::array::from_fn(|_| store.reserve().unwrap());
-        store.set(first, queued.clone()).unwrap();
-        store.set(second, queued.clone()).unwrap();
+        store.set(first, queued.as_entry_ref()).unwrap();
+        store.set(second, queued.as_entry_ref()).unwrap();
 
         // The deferred foreign key is checked by the commit
         store
@@ -812,7 +838,7 @@ mod tests {
             assert_eq!(res.unwrap_err().kind(), ErrorKind::Store);
         }
 
-        assert_eq!(store.unacked().unwrap(), [first, second]);
-        assert_eq!(store.get(first).unwrap().as_deref(), Some(&queued));
+        assert_eq!(unacked(&store), [first, second]);
+        assert_eq!(entry(&store, first).as_ref(), Some(&queued));
     }
 }

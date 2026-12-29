@@ -1,15 +1,13 @@
 //! Section 3.3: PUBLISH, and 3.6: PUBREL.
 
-mod common;
-
-use mcutt_tokio::Receiver;
-use mcutt_tokio::Sender;
-use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+use crate::client::Receiver;
+use crate::client::Sender;
+use crate::client::mcutt_packets::v3::packet::Packet;
+use crate::client::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
-use self::common::*;
+use crate::common::*;
 
 /// [MQTT-3.3.1-1] The DUP flag MUST be set to 1 when re-delivering a PUBLISH.
 #[rstest]

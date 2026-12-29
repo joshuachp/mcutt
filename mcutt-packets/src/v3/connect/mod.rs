@@ -5,7 +5,7 @@ use core::{fmt::Debug, num::TryFromIntError, ops::RangeInclusive, time::Duration
 use bitflags::bitflags;
 use zerocopy::{network_endian::U16, *};
 
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 use self::builder::{ConnectBuilder, Will};
 
@@ -158,10 +158,9 @@ impl<'c> Encode<ConnectBuilder<'c>> for Connect<'c> {
         len.ok_or(Error::new(ErrorKind::Overflow, "CONNECT encode len"))
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &ConnectBuilder<'c>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         use super::common::fixed::builder::FixedHeaderBuilder;
 
@@ -299,16 +298,13 @@ impl<'a> Encode<ConnectBuilder<'a>> for ConnectHeader {
         Ok(size_of::<Self>())
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &ConnectBuilder<'a>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         let this = Self::validate_value(value)?;
 
-        writer
-            .write_all(this.as_bytes())
-            .map_err(|error| Error::from_io(&error, "writing CONNECT header"))?;
+        writer.write_bytes(this.as_bytes(), "writing CONNECT header")?;
 
         Ok(size_of::<Self>())
     }
@@ -439,10 +435,9 @@ impl<'a> Encode<Will<'a>> for WillMsg<'a> {
         Ok(topic + message)
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(buf: &mut W, value: &Will<'a>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         let topic = MqttStr::write_sync(buf, value.topic)?;
         let msg = Buff::write_sync(buf, value.message)?;
@@ -528,10 +523,9 @@ impl<'c> Encode<str> for ClientId<'c> {
         MqttStr::encode_len(value)
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(buf: &mut W, value: &str) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         Self::validate_value(value)?;
 

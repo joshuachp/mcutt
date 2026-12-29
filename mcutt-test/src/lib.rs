@@ -9,9 +9,13 @@
 mod broker;
 pub mod snapshot;
 #[cfg(feature = "broker")]
+mod store;
+#[cfg(feature = "broker")]
 mod stream;
 #[cfg(feature = "broker")]
 pub mod tls;
 
 #[cfg(feature = "broker")]
 pub use self::broker::*;
+#[cfg(feature = "broker")]
+pub use self::store::unacked;

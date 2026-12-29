@@ -18,7 +18,7 @@ Most applications should use the [`mcutt`][mcutt] crate instead of this one.
 - Parsing of the `mqtt://` and `mqtts://` URLs
 - Limits, detection of dead connections and backoff
 - State of the TLS sessions, with the `rustls` feature
-- `no_std` with an allocator, without the `rustls` feature
+- `no_std` without the `rustls` feature, the allocator is optional
 
 See the [main README][support] for the supported versions of the protocol.
 

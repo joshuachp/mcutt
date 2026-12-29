@@ -1,19 +1,17 @@
 //! Section 4: Operational behavior.
 
-mod common;
-
 use std::time::Duration;
 
-use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::PublishAck;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
-use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_tokio::{Receiver, Sender};
+use crate::client::mcutt_packets::v3::packet::Packet;
+use crate::client::mcutt_packets::v3::publish::PublishAck;
+use crate::client::mcutt_packets::v3::publish::builder::PublishBuilder;
+use crate::client::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
+use crate::client::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use crate::client::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
-use self::common::*;
+use crate::common::*;
 
 /// Delay before the sentinel, so it arrives after the client polled the socket again.
 const DELAY: Duration = Duration::from_millis(50);
@@ -404,7 +402,7 @@ fn mqtt_4_6_0_4_pubrel_order() {
 
         for id in [1, 2] {
             let pkid = send_publish(&client, b"payload", qos2).await;
-            assert_eq!(pkid, common::pkid(id));
+            assert_eq!(pkid, crate::common::pkid(id));
             peer.expect_packet("PUBLISH");
         }
 

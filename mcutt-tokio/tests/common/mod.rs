@@ -39,6 +39,15 @@ where
 /// Client type used in the tests.
 pub type Client = mcutt_tokio::Client;
 
+/// Client with a connection, for the tests shared with the other async clients.
+pub type Connected = Client;
+
+/// Checks that the client closed the connection by itself, it's dropped only after it.
+pub fn assert_closed(client: Connected, peer: &mut MockPeer) {
+    peer.assert_closed();
+    drop(client);
+}
+
 /// Returns the URL of the broker.
 pub fn url(broker: &MockBroker) -> BrokerUrl {
     broker.url().parse().expect("valid URL")

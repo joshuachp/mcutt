@@ -1,13 +1,11 @@
 //! Section 3.8: SUBSCRIBE, and 3.9: SUBACK.
 
-mod common;
-
-use mcutt_tokio::Sender;
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
-use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use crate::client::Sender;
+use crate::client::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
+use crate::client::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use pretty_assertions::assert_eq;
 
-use self::common::*;
+use crate::common::*;
 
 /// [MQTT-3.8.1-1] The SUBSCRIBE fixed header flags MUST be 0,0,1,0.
 #[test]
@@ -129,7 +127,7 @@ fn mqtt_3_8_3_4_requested_qos_byte() {
 #[case::reserved(0x7F)]
 #[case::failure_bits(0x81)]
 fn mqtt_3_9_3_2_received_reserved_return_code_closes_connection(#[case] code: u8) {
-    use mcutt_tokio::Receiver;
+    use crate::client::Receiver;
 
     timed(move || async move {
         let (_broker, mut client, mut peer) = default_client().await;
@@ -149,6 +147,6 @@ fn mqtt_3_9_3_2_received_reserved_return_code_closes_connection(#[case] code: u8
             client.recv().await.is_err(),
             "SUBACK return code {code:#04x} must be rejected"
         );
-        peer.assert_closed();
+        assert_closed(client, &mut peer);
     });
 }

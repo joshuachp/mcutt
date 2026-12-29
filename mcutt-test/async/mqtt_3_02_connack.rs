@@ -3,9 +3,7 @@
 //! All the statements of this section are requirements for the Server. The Client checks the
 //! ones it can observe and closes the connection on a violation [MQTT-4.8.0-1].
 
-mod common;
-
-use self::common::*;
+use crate::common::*;
 
 /// [MQTT-3.2.0-1] The first packet from the Server MUST be a CONNACK, otherwise the Client
 /// MUST close the Network Connection.

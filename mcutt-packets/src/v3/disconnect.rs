@@ -1,9 +1,8 @@
 //! Handle the DISCONNECT Packet.
 
 use crate::v3::common::fixed::{ControlPacketType, FixedHeaderArray};
-use mcutt_core::bytes::{Decode, Encode, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Input, Parsed, WriteBytes};
 
-#[cfg(feature = "std")]
 use super::common::fixed::builder::FixedHeaderBuilder;
 
 /// The DISCONNECT Packet is the final Control Packet sent from the Client to the Server.
@@ -31,10 +30,9 @@ impl Encode<()> for Disconnect {
         Ok(0)
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, _value: &()) -> Result<usize, mcutt_core::bytes::Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         FixedHeaderBuilder::new(ControlPacketType::Disconnect).write_sync(writer)
     }

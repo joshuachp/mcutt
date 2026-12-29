@@ -3,6 +3,7 @@ members = [
   "e2e",
   "mcutt",
   "mcutt-core",
+  "mcutt-embedded",
   "mcutt-packets",
   "mcutt-session",
   "mcutt-store",
@@ -24,16 +25,26 @@ keywords = ["mqtt", "iot", "networking"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/joshuachp/mcutt"
-rust-version = "1.89"
+rust-version = "1.91"
 version = "0.2.0"
 
 [workspace.dependencies]
 bitflags = "2.10.0"
 color-eyre = "0.6.5"
 criterion = "0.8.2"
+critical-section = "1.2.0"
+embassy-futures = "0.1.2"
+embassy-net = { version = "0.9.1", default-features = false }
+embassy-sync = "0.8.0"
+embassy-time = "0.5.1"
+embedded-io-async = "0.7.0"
+embedded-tls = { version = "0.19.0", default-features = false }
 eyre = "0.6.12"
+heapless = "0.9.1"
 insta = "1.46.1"
+log = "0.4.29"
 mcutt-core = { version = "0.2.0", path = "mcutt-core", default-features = false }
+mcutt-embedded = { version = "0.2.0", path = "mcutt-embedded" }
 mcutt-packets = { version = "0.2.0", path = "mcutt-packets", default-features = false }
 mcutt-session = { version = "0.2.0", path = "mcutt-session" }
 mcutt-store = { version = "0.2.0", path = "mcutt-store" }
@@ -44,12 +55,16 @@ mio = "1.1.1"
 nix = "0.32.0"
 percent-encoding = { version = "2.3.2", default-features = false }
 pretty_assertions = "1.4.1"
+# The version of embedded-tls
+rand_core = "0.6.4"
 rcgen = { version = "0.14.12", default-features = false }
 rstest = "0.29.1"
 rusqlite = { version = "0.44.0", default-features = false }
 rustls = { version = "0.23.49", default-features = false }
 rustls-platform-verifier = "0.7.1"
 socket2 = "0.6.1"
+# The version of embassy-net
+smoltcp = { version = "0.13.0", default-features = false }
 tempfile = "3.23.0"
 tokio = "1.48.0"
 tokio-rustls = { version = "0.26.6", default-features = false }

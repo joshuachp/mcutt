@@ -16,7 +16,8 @@ It's also available from the [`mcutt`][mcutt] crate, with the `tokio` feature.
 - QoS 0, 1 and 2, the application acknowledges the messages after processing them
 - Can be split to send and receive from different tasks
 - Persistent sessions, the messages not acknowledged are sent again after a reconnection
-- Pluggable store for the messages not acknowledged, with one in memory included
+- Pluggable store for the messages not acknowledged, in memory or in an SQLite database with the
+  `sqlite` feature of [mcutt-store](https://docs.rs/mcutt-store)
 - Keep alive, and detection of dead connections
 - Explicit reconnection, with a helper for the backoff
 - TLS using [rustls](https://docs.rs/rustls), with the `rustls` feature
@@ -29,6 +30,7 @@ See the [main README][support] for the supported versions of the protocol.
 ## Links
 
 - [Documentation of this crate][docs]
+- [Examples](https://github.com/joshuachp/mcutt/tree/main/mcutt-tokio/examples)
 - [Documentation of `mcutt`](https://docs.rs/mcutt/latest/mcutt/)
 - [Repository][mcutt]
 
