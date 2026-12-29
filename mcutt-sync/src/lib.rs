@@ -1,4 +1,4 @@
-//! Sync client implementation using the standard library [`TcpStream`].
+//! Sync client implementation using the [`mio`] [`TcpStream`](mio::net::TcpStream).
 //!
 //! The [`Client`] is created by a [builder](Client::builder), and connects to an `mqtt://` or
 //! `mqtts://` [URL](BrokerUrl). The second one uses TLS, it needs the `rustls` feature.

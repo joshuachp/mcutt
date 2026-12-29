@@ -1,11 +1,11 @@
 [package]
 name = "mcutt-tokio"
-version = "0.1.0-init1"
+version.workspace = true
 categories.workspace = true
 edition.workspace = true
 keywords.workspace = true
 license.workspace = true
-readme.workspace = true
+readme = "README.md"
 repository.workspace = true
 rust-version.workspace = true
 description = "Async MQTT client of the mcutt library, using the tokio sockets"
