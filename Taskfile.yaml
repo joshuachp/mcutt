@@ -174,3 +174,8 @@ tasks:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Run the e2e-test"
     cmd: ./scripts/ci/e2e-test.sh
+
+  bench:
+    if: '[[ "$IS_CRATE" = "true" ]]'
+    desc: "Run the benchmarks, the arguments after `--` are passed to criterion (not run in the CI)"
+    cmd: ./scripts/bench.sh {{ .CLI_ARGS }}

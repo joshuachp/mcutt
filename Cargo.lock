@@ -924,6 +924,8 @@ name = "mcutt-tokio"
 version = "0.2.0"
 dependencies = [
  "color-eyre",
+ "criterion",
+ "eyre",
  "mcutt-core",
  "mcutt-packets",
  "mcutt-session",

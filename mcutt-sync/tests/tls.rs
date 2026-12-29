@@ -237,6 +237,21 @@ fn halves_are_used_by_many_threads() {
     });
 }
 
+/// The broker must not hang if the client stops receiving, or neither can send.
+#[test]
+fn peer_reads_while_its_writes_are_blocked() {
+    timed(|| {
+        let (_broker, client, mut peer) = client();
+
+        peer.send_repeatedly(publish_qos0("c/d", &[0x42; 16 * 1024]), Duration::ZERO);
+        // Until the buffers of the socket are full
+        std::thread::sleep(Duration::from_millis(500));
+
+        client.publish(PublishBuilder::new("a/b", b"sent")).unwrap();
+        assert_eq!(peer.expect_packet("PUBLISH").publish().payload, b"sent");
+    });
+}
+
 #[test]
 fn keys_can_be_changed() {
     timed(|| {

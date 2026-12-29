@@ -161,7 +161,7 @@ impl Drop for Wait {
 }
 
 /// Called by the thread pool at each tick of the timer.
-unsafe extern "system" fn on_tick(context: *mut c_void, _timed_out: bool) {
+unsafe extern "system" fn on_tick(context: *mut c_void, _timed_out: u8) {
     // SAFETY: the context is the pointer to the `Shared` passed when registering the wait, which is
     // kept alive until the wait is unregistered.
     let shared = unsafe { &*context.cast::<Shared>() };
