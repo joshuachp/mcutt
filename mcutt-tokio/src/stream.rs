@@ -5,18 +5,11 @@ use std::net::{Shutdown, SocketAddr};
 #[cfg(feature = "rustls")]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use mcutt_session::Transport;
 #[cfg(feature = "rustls")]
 use mcutt_session::tls::{Tls, TlsSession};
 use socket2::SockRef;
 use tokio::net::TcpStream;
-
-/// Settings to open the socket, they are used again to reconnect.
-#[derive(Debug, Clone)]
-pub(crate) enum Transport {
-    Tcp,
-    #[cfg(feature = "rustls")]
-    Tls(Tls),
-}
 
 /// Result of a write that didn't fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,26 +35,21 @@ pub(crate) enum Stream {
 
 impl Stream {
     /// Opens the socket, with the TLS handshake.
-    pub(crate) async fn connect(addr: SocketAddr, transport: &Transport) -> io::Result<Self> {
+    pub(crate) async fn connect(
+        addr: SocketAddr,
+        #[cfg_attr(not(feature = "rustls"), expect(unused_variables))] transport: &Transport,
+    ) -> io::Result<Self> {
         let socket = TcpStream::connect(addr).await?;
         socket.set_nodelay(true)?;
 
-        match transport {
-            Transport::Tcp => Ok(Self::Tcp(socket)),
-            #[cfg(feature = "rustls")]
-            Transport::Tls(tls) => TlsStream::handshake(socket, tls)
+        #[cfg(feature = "rustls")]
+        if let Some(tls) = transport.tls() {
+            return TlsStream::handshake(socket, tls)
                 .await
-                .map(|stream| Self::Tls(Box::new(stream))),
+                .map(|stream| Self::Tls(Box::new(stream)));
         }
-    }
 
-    /// Returns the settings to open the same socket.
-    pub(crate) fn transport(&self) -> Transport {
-        match self {
-            Self::Tcp(_) => Transport::Tcp,
-            #[cfg(feature = "rustls")]
-            Self::Tls(stream) => Transport::Tls(stream.tls.clone()),
-        }
+        Ok(Self::Tcp(socket))
     }
 
     fn socket(&self) -> &TcpStream {
@@ -171,7 +159,6 @@ pub(crate) struct TlsStream {
     socket: TcpStream,
     /// Never locked while waiting for the socket.
     session: Mutex<TlsSession>,
-    tls: Tls,
 }
 
 #[cfg(feature = "rustls")]
@@ -186,7 +173,6 @@ impl TlsStream {
         Ok(Self {
             socket,
             session: Mutex::new(TlsSession::new(conn)?),
-            tls: tls.clone(),
         })
     }
 

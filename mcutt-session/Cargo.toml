@@ -21,10 +21,12 @@ rustls = ["dep:rustls", "mcutt-packets/std"]
 mcutt-core = { workspace = true, features = ["alloc"] }
 mcutt-packets = { workspace = true, features = ["alloc", "mqtt_3_1_1"] }
 mcutt-store = { workspace = true }
+percent-encoding = { workspace = true, features = ["alloc"] }
 rustls = { workspace = true, optional = true, features = ["std"] }
 tracing = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 mcutt-packets = { workspace = true, features = ["std"] }
-mcutt-test = { path = "../mcutt-test" }
+mcutt-test = { path = "../mcutt-test", features = ["broker"] }
 pretty_assertions = { workspace = true }

@@ -7,12 +7,13 @@
 
 use std::num::NonZero;
 
-use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
+use mcutt_tokio::mcutt_core::bytes::Error;
+use mcutt_tokio::mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::PublishAck;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::mcutt_store::MemoryStore;
-use mcutt_tokio::{Connection, Options, Receiver, Sender};
+use mcutt_tokio::{BrokerUrl, ClientBuilder, NeedsStore, Options, Receiver, Sender, TlsChosen};
 
 pub use mcutt_test::*;
 
@@ -35,51 +36,73 @@ where
     })
 }
 
-/// Client connection type used in the tests.
-pub type Client = Connection;
+/// Client type used in the tests.
+pub type Client = mcutt_tokio::Client;
 
-/// Opens a client connection to the broker.
-pub trait BrokerClient {
-    /// Creates a client connected at the TCP level, without sending the CONNECT.
-    fn client(&self) -> impl Future<Output = (Client, MockPeer)> + Send;
+/// Returns the URL of the broker.
+pub fn url(broker: &MockBroker) -> BrokerUrl {
+    broker.url().parse().expect("valid URL")
 }
 
-impl BrokerClient for MockBroker {
-    async fn client(&self) -> (Client, MockPeer) {
-        let client = Connection::create(self.addr(), CONN_TIMEOUT)
-            .await
-            .expect("client connection");
-        let peer = self.accept();
+/// Builder without a store, most of the tests use a new one.
+pub type Builder = ClientBuilder<NeedsStore, TlsChosen>;
 
-        (client, peer)
-    }
+/// Returns a builder with the default client id.
+pub fn builder() -> Builder {
+    builder_for(CLIENT_ID)
+}
+
+/// Returns a builder with another client id.
+pub fn builder_for(client_id: &str) -> Builder {
+    Client::builder(client_id)
+        .without_tls()
+        .timeout(CONN_TIMEOUT)
 }
 
 /// Connects a new client to a new broker and returns the CONNECT that was sent.
 ///
 /// The broker answers with a successful CONNACK.
-pub async fn connected(builder: ConnectBuilder<'_>) -> (MockBroker, Client, MockPeer, RawPacket) {
+pub async fn connected(builder: Builder) -> (MockBroker, Client, MockPeer, RawPacket) {
+    connected_with(builder.store(MemoryStore::new()), false).await
+}
+
+async fn connected_with(
+    builder: ClientBuilder<MemoryStore, TlsChosen>,
+    session_present: bool,
+) -> (MockBroker, Client, MockPeer, RawPacket) {
     let broker = MockBroker::new();
-    let (mut client, mut peer) = broker.client().await;
+    let accept = broker.accept_later(connack(session_present, 0));
 
-    // Write the CONNACK before the CONNECT is sent, the bytes will wait in the socket buffer.
-    peer.send(&connack(false, 0));
+    let mut client = builder.build().expect("valid settings");
+    client.connect(&url(&broker)).await.expect("client connect");
 
-    client.connect(builder).await.expect("client connect");
-
-    let connect = peer.expect_packet("CONNECT");
-    assert_eq!(connect.packet_type(), 1, "first packet must be CONNECT");
+    let (peer, connect) = accept.join().expect("broker thread");
 
     (broker, client, peer, connect)
 }
 
+/// Connects a new client, the broker sends the bytes instead of the CONNACK.
+///
+/// It returns the result of the connection.
+pub async fn connect_answered(
+    builder: Builder,
+    answer: Vec<u8>,
+) -> (Result<ConnAck, Error>, MockPeer) {
+    let broker = MockBroker::new();
+    let accept = broker.accept_later(answer);
+
+    let mut client = builder
+        .store(MemoryStore::new())
+        .build()
+        .expect("valid settings");
+    let res = client.connect(&url(&broker)).await;
+
+    (res, accept.join().expect("broker thread").0)
+}
+
 /// Connects a default client with a valid client id and a clean session.
 pub async fn default_client() -> (MockBroker, Client, MockPeer) {
-    let builder = ConnectBuilder::create(CLIENT_ID)
-        .expect("valid client id")
-        .clean_session();
-
-    let (broker, client, peer, _connect) = connected(builder).await;
+    let (broker, client, peer, _connect) = connected(builder().clean_session()).await;
 
     (broker, client, peer)
 }
@@ -89,47 +112,27 @@ pub const CLIENT_ID: &str = "mcutt-test";
 
 /// Connects a new client with the store of a previous one, without a clean session.
 pub async fn resume(store: MemoryStore, session_present: bool) -> (MockBroker, Client, MockPeer) {
-    let connect = ConnectBuilder::create(CLIENT_ID).expect("valid client id");
-
-    connect_with_store(store, connect, session_present).await
+    connect_with_store(store, builder(), session_present).await
 }
 
 /// Connects a new client with the store of a previous one.
 pub async fn connect_with_store(
     store: MemoryStore,
-    connect: ConnectBuilder<'_>,
+    builder: Builder,
     session_present: bool,
 ) -> (MockBroker, Client, MockPeer) {
-    connect_with_options(store, connect, session_present, Options::new()).await
-}
-
-/// Connects a new client with the store of a previous one and the limits.
-pub async fn connect_with_options(
-    store: MemoryStore,
-    connect: ConnectBuilder<'_>,
-    session_present: bool,
-    options: Options,
-) -> (MockBroker, Client, MockPeer) {
-    let broker = MockBroker::new();
-    let mut client = Connection::create_with_options(broker.addr(), CONN_TIMEOUT, store, options)
-        .await
-        .expect("client connection");
-    let mut peer = broker.accept();
-
-    peer.send(&connack(session_present, 0));
-    client.connect(connect).await.expect("client connect");
-    peer.expect_packet("CONNECT");
+    let (broker, client, peer, _connect) =
+        connected_with(builder.store(store), session_present).await;
 
     (broker, client, peer)
 }
 
 /// Connects a client with the limits, a new store and a clean session.
 pub async fn client_with(options: Options) -> (MockBroker, Client, MockPeer) {
-    let connect = ConnectBuilder::create(CLIENT_ID)
-        .expect("valid client id")
-        .clean_session();
+    let builder = builder().clean_session().options(options);
+    let (broker, client, peer, _connect) = connected(builder).await;
 
-    connect_with_options(MemoryStore::new(), connect, false, options).await
+    (broker, client, peer)
 }
 
 /// The broker sends the bytes: the client MUST reject them and close the Network Connection.
@@ -148,14 +151,14 @@ pub fn assert_rejected_and_closed(bytes: Vec<u8>) {
 }
 
 /// Reserves a packet identifier and publishes to `a/b` with it.
-pub async fn send_publish(
-    client: &Client,
+pub async fn send_publish<S: Sender + Sync>(
+    sender: &S,
     payload: &[u8],
     qos: fn(NonZero<u16>) -> PublishQos,
 ) -> NonZero<u16> {
-    let pkid = client.reserve_pkid().expect("free pkid");
+    let pkid = sender.reserve_pkid().expect("free pkid");
 
-    client
+    sender
         .publish(PublishBuilder::new("a/b", payload).qos(qos(pkid)))
         .await
         .expect("send PUBLISH");

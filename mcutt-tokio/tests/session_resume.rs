@@ -5,11 +5,11 @@ mod common;
 use std::num::NonZero;
 use std::time::Duration;
 
-use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
+use mcutt_tokio::mcutt_core::bytes::ErrorKind;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_tokio::mcutt_store::{Entry, EntryState, MemoryStore, Store, StoredPublish, StoredQos};
-use mcutt_tokio::{Connection, Receiver, Sender};
+use mcutt_tokio::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 
 use self::common::*;
@@ -206,7 +206,7 @@ fn mqtt_3_1_2_4_client_stores_session() {
 #[test]
 fn mqtt_3_1_2_6_client_discards_session() {
     timed(|| async {
-        let clean = ConnectBuilder::create(CLIENT_ID).unwrap().clean_session();
+        let clean = builder().clean_session();
 
         let (_broker, client, _peer) = resume(MemoryStore::new(), false).await;
         let sent = send_publish(&client, b"persistent", qos1).await;
@@ -232,22 +232,20 @@ fn mqtt_3_1_2_6_client_discards_session() {
 fn mqtt_3_1_3_2_client_id_identifies_session() {
     timed(|| async {
         let (_broker, client, _peer) = resume(MemoryStore::new(), false).await;
+        send_publish(&client, b"payload", qos1).await;
+
+        let err = builder_for("other")
+            .store(client.into_store())
+            .build()
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+
+        // It can be discarded explicitly
+        let (_broker, client, _peer) = resume(MemoryStore::new(), false).await;
         let pkid = send_publish(&client, b"payload", qos1).await;
-
-        let broker = MockBroker::new();
-        let store = client.into_store();
-        let mut client = Connection::create_with_store(broker.addr(), CONN_TIMEOUT, store)
-            .await
-            .unwrap();
-        let mut peer = broker.accept();
-
-        let other = ConnectBuilder::create("other").unwrap();
-        let res = client.connect(other).await;
-        peer.assert_rejected(res, "the store is of another client");
-
-        // Nothing is lost, and it can be discarded explicitly
         let store = client.into_store();
         assert_eq!(store.unacked().unwrap(), [pkid]);
+        let other = builder_for("other");
         let (_broker, client, _peer) =
             connect_with_store(store, other.clean_session(), false).await;
         assert_eq!(client.into_store().unacked().unwrap(), []);
@@ -259,14 +257,9 @@ fn mqtt_3_1_3_2_client_id_identifies_session() {
 #[test]
 fn mqtt_3_2_2_1_client_rejects_session_present_with_clean_session() {
     timed(|| async {
-        let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client().await;
-        peer.send(&connack(true, 0));
+        let (res, mut peer) = connect_answered(builder().clean_session(), connack(true, 0)).await;
 
-        let clean = ConnectBuilder::create(CLIENT_ID).unwrap().clean_session();
-        assert!(client.connect(clean).await.is_err());
-
-        peer.expect_packet("CONNECT");
+        assert!(res.is_err());
         peer.assert_closed();
     });
 }

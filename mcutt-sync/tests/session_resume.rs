@@ -5,11 +5,11 @@ mod common;
 use std::num::NonZero;
 use std::time::Duration;
 
-use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
+use mcutt_sync::mcutt_core::bytes::ErrorKind;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_sync::mcutt_store::{Entry, EntryState, MemoryStore, Store, StoredPublish, StoredQos};
-use mcutt_sync::{Connection, Options, Receiver, Sender};
+use mcutt_sync::{Options, Receiver, Sender};
 use pretty_assertions::assert_eq;
 
 use self::common::*;
@@ -203,7 +203,7 @@ fn mqtt_3_1_2_4_client_stores_session() {
 #[test]
 fn mqtt_3_1_2_6_client_discards_session() {
     timed(|| {
-        let clean = ConnectBuilder::create(CLIENT_ID).unwrap().clean_session();
+        let clean = builder().clean_session();
 
         let (_broker, client, _peer) = resume(MemoryStore::new(), false);
         let sent = send_publish(&client, b"persistent", qos1);
@@ -228,20 +228,20 @@ fn mqtt_3_1_2_6_client_discards_session() {
 fn mqtt_3_1_3_2_client_id_identifies_session() {
     timed(|| {
         let (_broker, client, _peer) = resume(MemoryStore::new(), false);
+        send_publish(&client, b"payload", qos1);
+
+        let err = builder_for("other")
+            .store(client.into_store())
+            .build()
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+
+        // It can be discarded explicitly
+        let (_broker, client, _peer) = resume(MemoryStore::new(), false);
         let pkid = send_publish(&client, b"payload", qos1);
-
-        let broker = MockBroker::new();
-        let store = client.into_store();
-        let mut client = Connection::create_with_store(broker.addr(), CONN_TIMEOUT, store).unwrap();
-        let mut peer = broker.accept();
-
-        let other = ConnectBuilder::create("other").unwrap();
-        let res = client.connect(other);
-        peer.assert_rejected(res, "the store is of another client");
-
-        // Nothing is lost, and it can be discarded explicitly
         let store = client.into_store();
         assert_eq!(store.unacked().unwrap(), [pkid]);
+        let other = builder_for("other");
         let (_broker, client, _peer) = connect_with_store(store, other.clean_session(), false);
         assert_eq!(client.into_store().unacked().unwrap(), []);
     });
@@ -252,14 +252,9 @@ fn mqtt_3_1_3_2_client_id_identifies_session() {
 #[test]
 fn mqtt_3_2_2_1_client_rejects_session_present_with_clean_session() {
     timed(|| {
-        let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client();
-        peer.send(&connack(true, 0));
+        let (res, mut peer) = connect_answered(builder().clean_session(), connack(true, 0));
 
-        let clean = ConnectBuilder::create(CLIENT_ID).unwrap().clean_session();
-        assert!(client.connect(clean).is_err());
-
-        peer.expect_packet("CONNECT");
+        assert!(res.is_err());
         peer.assert_closed();
     });
 }
@@ -363,19 +358,19 @@ fn sends_again_many_big_packets() {
         let (store, pkids) = big_store();
 
         let broker = MockBroker::new();
-        let mut client = Connection::create_with_store(broker.addr(), CONN_TIMEOUT, store).unwrap();
-        let mut peer = broker.accept();
-        peer.send(&connack(true, 0));
+        let accept = broker.accept_later(connack(true, 0));
 
-        let reader = read_later(peer, move |peer| {
-            peer.expect_packet("CONNECT");
-            assert_big_resent(peer, &pkids);
+        let reader = std::thread::spawn(move || {
+            let (mut peer, _) = accept.join().unwrap();
+            // After the socket buffers are full
+            std::thread::sleep(Duration::from_millis(200));
+
+            assert_big_resent(&mut peer, &pkids);
             assert_eq!(peer.expect_packet("PUBLISH").publish().topic, b"next");
         });
 
-        client
-            .connect(ConnectBuilder::create(CLIENT_ID).unwrap())
-            .unwrap();
+        let mut client = builder().store(store).build().unwrap();
+        client.connect(&url(&broker)).unwrap();
         client
             .publish(PublishBuilder::new("next", b"payload"))
             .unwrap();
@@ -426,19 +421,11 @@ fn many_threads_do_not_interleave() {
 #[test]
 fn send_times_out_if_the_peer_does_not_read() {
     timed(|| {
-        let broker = MockBroker::new();
-        let mut client = Connection::create_with_options(
-            broker.addr(),
-            Duration::from_millis(200),
-            MemoryStore::new(),
-            Options::new().max_send_size(2 * BIG * BIG_COUNT),
-        )
-        .unwrap();
-        let mut peer = broker.accept();
-        peer.send(&connack(false, 0));
-        client
-            .connect(ConnectBuilder::create(CLIENT_ID).unwrap())
-            .unwrap();
+        let builder = builder()
+            .timeout(Duration::from_millis(200))
+            .options(Options::new().max_send_size(2 * BIG * BIG_COUNT));
+        // The peer never reads
+        let (_broker, client, _peer, _) = connected(builder);
 
         let payload = vec![0x42; BIG * BIG_COUNT];
         let res = client.publish(PublishBuilder::new("a/b", &payload));

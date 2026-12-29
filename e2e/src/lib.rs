@@ -2,27 +2,27 @@
 //!
 //! The broker is started by `scripts/ci/e2e-test.sh`. The address can be changed with the
 //! `MCUTT_E2E_BROKER` environment variable, and `MCUTT_E2E_BROKER_TLS` for the one using TLS. Its
-//! certificate must be valid for `localhost`, and signed by the authority in the PEM file
+//! certificate must be valid for the host, or `localhost` with a proxy, and signed by the authority in the PEM file
 //! `MCUTT_E2E_CA`.
 
 #![warn(missing_docs, missing_debug_implementations)]
 
 use std::num::NonZero;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eyre::bail;
 use mcutt_packets::mcutt_core::bytes::Error;
 use mcutt_packets::v3::Qos;
-use mcutt_packets::v3::connect::KeepAlive;
-use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::packet::Packet;
 use mcutt_packets::v3::publish::PublishAck;
 use mcutt_packets::v3::publish::builder::PublishQos;
 use mcutt_packets::v3::subscribe::ack::SubAckCode;
 use mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_tokio::{Options, Tls};
+use mcutt_tokio::{BrokerUrl, Options};
+use rustls::ClientConfig;
 
 mod proxy;
 pub mod sync;
@@ -33,7 +33,7 @@ pub use self::proxy::Proxy;
 pub use self::tls::{tls, untrusted_tls};
 
 const DEFAULT_BROKER: &str = "127.0.0.1:1883";
-const DEFAULT_BROKER_TLS: &str = "127.0.0.1:8883";
+const DEFAULT_BROKER_TLS: &str = "localhost:8883";
 /// Timeout to open the connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for a whole test, a `recv` blocks until a packet is received.
@@ -118,7 +118,7 @@ struct Will {
 pub struct TestClientBuilder {
     /// Address to connect to, instead of the one of the broker.
     addr: Option<String>,
-    tls: Option<Tls>,
+    tls: Option<Arc<ClientConfig>>,
     limits: Options,
     client_id: String,
     clean_session: bool,
@@ -148,20 +148,21 @@ impl TestClientBuilder {
         self
     }
 
-    /// Returns the address to connect to.
-    fn addr(&self) -> String {
-        self.addr.clone().unwrap_or_else(|| {
-            if self.tls.is_some() {
-                broker_tls_addr()
-            } else {
-                broker_addr()
-            }
-        })
+    /// Returns the URL to connect to.
+    fn url(&self) -> eyre::Result<BrokerUrl> {
+        let (scheme, broker) = if self.tls.is_some() {
+            ("mqtts", broker_tls_addr())
+        } else {
+            ("mqtt", broker_addr())
+        };
+        let addr = self.addr.as_ref().unwrap_or(&broker);
+
+        Ok(format!("{scheme}://{addr}").parse()?)
     }
 
     /// Uses TLS, see [`tls`].
     #[must_use]
-    pub fn tls(mut self, tls: Tls) -> Self {
+    pub fn tls(mut self, tls: Arc<ClientConfig>) -> Self {
         self.tls = Some(tls);
         self
     }
@@ -203,26 +204,6 @@ impl TestClientBuilder {
     pub fn limits(mut self, limits: Options) -> Self {
         self.limits = limits;
         self
-    }
-
-    /// Returns the CONNECT with the options.
-    fn packet(&self) -> eyre::Result<ConnectBuilder<'_>> {
-        let mut connect = if self.client_id.is_empty() {
-            ConnectBuilder::with_empty_client_id()
-        } else {
-            ConnectBuilder::create(&self.client_id)?
-        }
-        .keepalive(KeepAlive::from(self.keep_alive));
-
-        if self.clean_session {
-            connect = connect.clean_session();
-        }
-
-        if let Some(will) = &self.will {
-            connect.will(&will.topic, &will.payload, will.qos, false);
-        }
-
-        Ok(connect)
     }
 }
 

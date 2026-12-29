@@ -8,19 +8,14 @@ use rcgen::{
     KeyUsagePurpose, date_time_ymd,
 };
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{
     ClientConfig, DEFAULT_VERSIONS, ServerConfig, ServerConnection, SupportedProtocolVersion,
 };
 use rustls_platform_verifier::Verifier;
 
-/// Name the certificate is valid for.
-pub const SERVER_NAME: &str = "localhost";
-
-/// Returns the name of the broker to verify.
-pub fn server_name() -> ServerName<'static> {
-    ServerName::try_from(SERVER_NAME).expect("valid server name")
-}
+/// Names the certificate is valid for, the address is the one of [`MockBroker`](crate::MockBroker).
+pub const SERVER_NAMES: &[&str] = &["localhost", "127.0.0.1"];
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
@@ -61,8 +56,17 @@ impl ServerTls {
         Self::with_versions(DEFAULT_VERSIONS)
     }
 
+    /// Uses a certificate valid only for the name.
+    pub fn with_name(name: &str) -> Self {
+        Self::create(DEFAULT_VERSIONS, &[name])
+    }
+
     /// Accepts only some versions of the protocol.
     pub fn with_versions(versions: &[&'static SupportedProtocolVersion]) -> Self {
+        Self::create(versions, SERVER_NAMES)
+    }
+
+    fn create(versions: &[&'static SupportedProtocolVersion], names: &[&str]) -> Self {
         let mut params = certificate_params(&[]);
         params
             .distinguished_name
@@ -73,10 +77,10 @@ impl ServerTls {
             CertifiedIssuer::self_signed(params, KeyPair::generate().expect("key of the CA"))
                 .expect("certificate of the CA");
 
-        let mut params = certificate_params(&[SERVER_NAME]);
+        let mut params = certificate_params(names);
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, SERVER_NAME);
+            .push(rcgen::DnType::CommonName, names[0]);
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;

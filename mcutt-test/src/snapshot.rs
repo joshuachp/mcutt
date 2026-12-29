@@ -1,4 +1,4 @@
-//! Helpers shared by the tests of the crates, not part of the public API.
+//! Helpers for the snapshots of the tests.
 
 use core::borrow::Borrow;
 use core::fmt::Display;
@@ -33,7 +33,6 @@ where
 /// Runs the assertions with the snapshots stored in the `snapshots` directory of the calling crate.
 ///
 /// The calling crate must depend on `insta`.
-#[doc(hidden)]
 #[macro_export]
 macro_rules! insta_snapshots {
     ($asserts:block) => {

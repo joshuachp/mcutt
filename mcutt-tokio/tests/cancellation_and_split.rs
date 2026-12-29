@@ -4,13 +4,12 @@ mod common;
 
 use std::time::Duration;
 
-use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_tokio::mcutt_store::Store;
-use mcutt_tokio::{Options, Receiver, Sender, WriterHalf};
+use mcutt_tokio::{MemoryStore, Options, Receiver, Sender, WriterHalf};
 use pretty_assertions::assert_eq;
 use tokio::time::timeout;
 
@@ -379,20 +378,18 @@ fn disconnect_dropped_before_sending_can_be_retried() {
 fn cancelled_connect_closes_the_connection() {
     timed(|| async {
         let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client().await;
-
-        let builder = || {
-            ConnectBuilder::create("mcutt-test")
-                .unwrap()
-                .clean_session()
-        };
+        let mut client = builder().store(MemoryStore::new()).build().unwrap();
+        let url = url(&broker);
 
         // The CONNACK is never sent
-        assert!(timeout(SHORT, client.connect(builder())).await.is_err());
+        let accept = broker.accept_later(vec![]);
+        assert!(timeout(SHORT, client.connect(&url)).await.is_err());
+        accept.join().unwrap().0.assert_closed();
 
-        assert_eq!(peer.expect_packet("CONNECT").packet_type(), 1);
-        peer.assert_closed();
-        assert!(client.connect(builder()).await.is_err());
+        // It can connect again
+        let accept = broker.accept_later(connack(false, 0));
+        client.connect(&url).await.unwrap();
+        recv_ping(&mut client, &mut accept.join().unwrap().0).await;
     });
 }
 

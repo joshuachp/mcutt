@@ -83,7 +83,7 @@ fn sending_after_disconnect_fails() -> eyre::Result<()> {
         let topic = unique_topic("disconnected");
         let mut client = TestClient::connect("disconnected")?;
 
-        client.connection().disconnect()?;
+        client.client().disconnect()?;
 
         assert!(client.publish(&topic, b"", Qos::AtMostOnce).is_err());
         assert!(client.recv_event().is_err());
@@ -408,7 +408,7 @@ fn receives_a_packet_as_big_as_the_buffer() -> eyre::Result<()> {
             .collect();
 
         client
-            .connection()
+            .client()
             .publish(PublishBuilder::new(&topic, &payload))?;
 
         assert_eq!(
@@ -433,32 +433,32 @@ fn unacked_packets_are_sent_again() -> eyre::Result<()> {
         let mut client = TestClient::connect_with(&persistent)?;
 
         // The PUBREL is sent, but the PUBCOMP is not received
-        let released = client.connection().reserve_pkid()?;
+        let released = client.client().reserve_pkid()?;
         let qos = PublishQos::ExactlyOnce {
             pkid: released,
             dup: false,
         };
         client
-            .connection()
+            .client()
             .publish(PublishBuilder::new(&topic, b"released").qos(qos))?;
         assert_eq!(client.recv_event()?, Event::PubRec(released));
 
-        let once = client.connection().reserve_pkid()?;
+        let once = client.client().reserve_pkid()?;
         let qos = PublishQos::ExactlyOnce {
             pkid: once,
             dup: false,
         };
         client
-            .connection()
+            .client()
             .publish(PublishBuilder::new(&topic, b"once").qos(qos))?;
 
-        let least = client.connection().reserve_pkid()?;
+        let least = client.client().reserve_pkid()?;
         let qos = PublishQos::AtLeastOnce {
             pkid: least,
             dup: false,
         };
         client
-            .connection()
+            .client()
             .publish(PublishBuilder::new(&topic, b"least").qos(qos))?;
 
         let mut client = TestClient::connect_with_store(&persistent, client.into_store())?;
@@ -578,11 +578,11 @@ fn reconnects_with_the_session() -> eyre::Result<()> {
                     other.publish(&to_client, &[round], Qos::ExactlyOnce)?;
                 }
 
-                let pkid = client.connection().reserve_pkid()?;
+                let pkid = client.client().reserve_pkid()?;
                 let payload = [round, i];
                 let publish = PublishBuilder::new(&from_client, &payload)
                     .qos(PublishQos::ExactlyOnce { pkid, dup: false });
-                client.connection().publish(publish)?;
+                client.client().publish(publish)?;
                 last = Some(pkid);
             }
 

@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use e2e::sync::{TestClient, TlsTestClient, timed};
+use e2e::sync::{TestClient, timed};
 use e2e::{Event, Message, Proxy, tls, unique_topic, untrusted_tls};
 use mcutt_sync::Sender;
 use mcutt_sync::mcutt_core::bytes::{Error, ErrorKind};
@@ -23,7 +23,7 @@ fn delivers_messages(#[case] qos: Qos) -> eyre::Result<()> {
     timed(move || {
         let topic = unique_topic("tls-deliver");
         let options = TestClient::builder("tls-deliver").tls(tls()?);
-        let mut client = TlsTestClient::connect_with(&options)?;
+        let mut client = TestClient::connect_with(&options)?;
         client.subscribe(&[(&topic, RequestedQos::ExactlyOnce)])?;
 
         // The last one is almost as big as the buffer of the client
@@ -43,9 +43,9 @@ fn delivers_messages(#[case] qos: Qos) -> eyre::Result<()> {
 #[ignore = "requires the MQTT broker"]
 fn untrusted_certificate_is_refused() -> eyre::Result<()> {
     timed(|| {
-        let options = TestClient::builder("tls-untrusted").tls(untrusted_tls()?);
+        let options = TestClient::builder("tls-untrusted").tls(untrusted_tls());
 
-        let err = TlsTestClient::connect_with(&options).unwrap_err();
+        let err = TestClient::connect_with(&options).unwrap_err();
         assert_eq!(
             err.downcast_ref::<Error>().map(Error::kind),
             Some(ErrorKind::StdIo(std::io::ErrorKind::InvalidData))
@@ -60,7 +60,7 @@ fn untrusted_certificate_is_refused() -> eyre::Result<()> {
 fn keep_alive_keeps_an_idle_client_connected() -> eyre::Result<()> {
     timed(|| {
         let options = TestClient::builder("tls-idle").tls(tls()?).keep_alive(1);
-        let mut client = TlsTestClient::connect_with(&options)?;
+        let mut client = TestClient::connect_with(&options)?;
 
         // The broker closes the connection after one and a half keep alive
         let start = Instant::now();
@@ -81,7 +81,7 @@ fn reconnects_with_the_session() -> eyre::Result<()> {
         let options = TestClient::builder("tls-reconnect").tls(tls()?);
         let persistent = options.clone().persistent_session().proxy(&proxy);
 
-        let mut client = TlsTestClient::connect_with(&persistent)?;
+        let mut client = TestClient::connect_with(&persistent)?;
         client.subscribe(&[(&topic, RequestedQos::ExactlyOnce)])?;
 
         for round in 0..3 {
@@ -89,10 +89,10 @@ fn reconnects_with_the_session() -> eyre::Result<()> {
             while client.recv_event().is_ok() {}
 
             // It's stored until the client reconnects
-            let pkid = client.connection().reserve_pkid()?;
+            let pkid = client.client().reserve_pkid()?;
             let qos = PublishQos::ExactlyOnce { pkid, dup: false };
             client
-                .connection()
+                .client()
                 .publish(PublishBuilder::new(&topic, &[round]).qos(qos))?;
 
             client.reconnect(&persistent)?;
@@ -114,6 +114,6 @@ fn reconnects_with_the_session() -> eyre::Result<()> {
         client.disconnect()?;
 
         // Removes the session from the broker
-        TlsTestClient::connect_with(&options)?.disconnect()
+        TestClient::connect_with(&options)?.disconnect()
     })
 }

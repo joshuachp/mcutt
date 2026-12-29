@@ -28,6 +28,6 @@ zerocopy-derive = { workspace = true, optional = true }
 
 [dev-dependencies]
 insta = { workspace = true }
-mcutt-core = { workspace = true, features = ["__test-utils"] }
+mcutt-test = { path = "../mcutt-test" }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }

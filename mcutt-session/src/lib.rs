@@ -25,10 +25,14 @@ use mcutt_store::{Entry, EntryState, Store, StoredPublish};
 use tracing::warn;
 
 mod backoff;
+mod broker_url;
+mod builder_state;
 pub mod frame;
 mod incoming;
 mod liveness;
 mod options;
+mod settings;
+mod state;
 #[cfg(feature = "rustls")]
 pub mod tls;
 
@@ -36,68 +40,12 @@ use self::frame::SkippedPublish;
 use self::incoming::PendingAck;
 
 pub use self::backoff::Backoff;
+pub use self::broker_url::BrokerUrl;
+pub use self::builder_state::{NeedsStore, NeedsTls, TlsChosen, Transport};
 pub use self::liveness::Liveness;
 pub use self::options::Options;
-
-/// State of the MQTT connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State {
-    /// The CONNECT was not sent yet.
-    Init,
-    /// Waiting for the Server to accept the CONNECT.
-    Connecting,
-    /// The Server accepted the CONNECT.
-    Connected,
-    /// The Network Connection was lost, or the Server refused it. The Client can reconnect.
-    Lost,
-    /// The Network Connection was closed by the application, it's final.
-    Closed,
-}
-
-impl State {
-    /// Checks that the CONNECT was accepted and the connection is still open.
-    ///
-    /// # Errors
-    ///
-    /// If a packet can't be sent in this state.
-    pub fn ensure_connected(self) -> Result<(), Error> {
-        match self {
-            State::Connected => Ok(()),
-            // The first packet MUST be a CONNECT [MQTT-3.1.0-1]
-            State::Init => Err(Error::new(ErrorKind::Invalid, "CONNECT not sent")),
-            State::Connecting | State::Lost | State::Closed => Err(closed_error()),
-        }
-    }
-
-    /// Checks that the Client can reconnect.
-    ///
-    /// # Errors
-    ///
-    /// With [`ErrorKind::Closed`] if the application closed the connection. Otherwise if the
-    /// connection is still open, or the CONNECT was never sent.
-    pub fn ensure_lost(self) -> Result<(), Error> {
-        match self {
-            State::Lost => Ok(()),
-            State::Closed => Err(closed_error()),
-            State::Init => Err(Error::new(ErrorKind::Invalid, "CONNECT not sent")),
-            State::Connecting | State::Connected => {
-                Err(Error::new(ErrorKind::Invalid, "still connected"))
-            }
-        }
-    }
-
-    /// Returns `true` if the Network Connection is open.
-    #[must_use]
-    pub fn is_open(self) -> bool {
-        matches!(self, State::Connecting | State::Connected)
-    }
-}
-
-/// Error for an operation on a closed connection.
-#[must_use]
-pub fn closed_error() -> Error {
-    Error::new(ErrorKind::Closed, "connection")
-}
+pub use self::settings::ConnectSettings;
+pub use self::state::{State, Status, closed_error};
 
 /// Maximum bytes for a single write on Windows, it's the default size of the send buffer.
 const WINDOWS_MAX_WRITE: usize = 64 * 1024;

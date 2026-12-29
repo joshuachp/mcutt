@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use mcutt_sync::mcutt_core::bytes::ErrorKind;
 use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_sync::mcutt_store::MemoryStore;
@@ -22,17 +21,15 @@ const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// Longer than the time to detect a dead connection.
 const LONG: Duration = Duration::from_secs(3);
 
-fn connect(keep_alive: u16) -> ConnectBuilder<'static> {
-    ConnectBuilder::create(CLIENT_ID)
-        .unwrap()
-        .keepalive(KeepAlive::from(keep_alive))
-}
-
 /// Connects a client with a keep alive in seconds.
 fn client(keep_alive: u16) -> (MockBroker, Client, MockPeer) {
     let options = Options::new().max_inflight(NonZero::new(1).unwrap());
 
-    connect_with_options(MemoryStore::new(), connect(keep_alive), false, options)
+    let builder = builder()
+        .keep_alive(KeepAlive::from(keep_alive))
+        .options(options);
+
+    connect_with_store(MemoryStore::new(), builder, false)
 }
 
 /// Receives until the first error.
@@ -76,9 +73,7 @@ fn silent_server_is_detected() {
             writer.publish(publish).unwrap();
 
             let accept = broker.accept_later(connack(true, 0));
-            reader
-                .reconnect(broker.addr(), CONN_TIMEOUT, connect(1))
-                .unwrap();
+            reader.connect(&url(&broker)).unwrap();
             peer = accept.join().unwrap().0;
             peer.send(&puback(pkid.get()));
             assert_eq!(peer.expect_packet("PUBLISH").pkid(), pkid.get());

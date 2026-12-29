@@ -16,9 +16,6 @@ default = ["std"]
 alloc = []
 # Enable the std system features
 std = ["alloc"]
-# Helpers for the tests of the other crates, not part of the public API
-__test-utils = []
 
 [dev-dependencies]
-insta = { workspace = true }
 pretty_assertions = { workspace = true }

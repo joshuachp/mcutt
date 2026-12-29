@@ -61,9 +61,9 @@ impl Proxy {
         Ok(Self { addr, links })
     }
 
-    /// Returns the address to connect to.
+    /// Returns the address to connect to, with the name in the certificate of the broker.
     pub(crate) fn addr(&self) -> String {
-        self.addr.to_string()
+        format!("localhost:{}", self.addr.port())
     }
 
     /// Closes all the connections, for both the client and the broker.

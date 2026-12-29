@@ -94,7 +94,7 @@ async fn sending_after_disconnect_fails() -> eyre::Result<()> {
         let topic = unique_topic("disconnected");
         let mut client = TestClient::connect("disconnected").await?;
 
-        client.connection().disconnect().await?;
+        client.client().disconnect().await?;
 
         assert!(client.publish(&topic, b"", Qos::AtMostOnce).await.is_err());
         assert!(client.recv_event().await.is_err());
@@ -478,7 +478,7 @@ async fn receives_a_packet_as_big_as_the_buffer() -> eyre::Result<()> {
             .collect();
 
         client
-            .connection()
+            .client()
             .publish(PublishBuilder::new(&topic, &payload))
             .await?;
 
@@ -507,34 +507,34 @@ async fn unacked_packets_are_sent_again() -> eyre::Result<()> {
         let mut client = TestClient::connect_with(&persistent).await?;
 
         // The PUBREL is sent, but the PUBCOMP is not received
-        let released = client.connection().reserve_pkid()?;
+        let released = client.client().reserve_pkid()?;
         let qos = PublishQos::ExactlyOnce {
             pkid: released,
             dup: false,
         };
         client
-            .connection()
+            .client()
             .publish(PublishBuilder::new(&topic, b"released").qos(qos))
             .await?;
         assert_eq!(client.recv_event().await?, Event::PubRec(released));
 
-        let once = client.connection().reserve_pkid()?;
+        let once = client.client().reserve_pkid()?;
         let qos = PublishQos::ExactlyOnce {
             pkid: once,
             dup: false,
         };
         client
-            .connection()
+            .client()
             .publish(PublishBuilder::new(&topic, b"once").qos(qos))
             .await?;
 
-        let least = client.connection().reserve_pkid()?;
+        let least = client.client().reserve_pkid()?;
         let qos = PublishQos::AtLeastOnce {
             pkid: least,
             dup: false,
         };
         client
-            .connection()
+            .client()
             .publish(PublishBuilder::new(&topic, b"least").qos(qos))
             .await?;
 
@@ -669,11 +669,11 @@ async fn reconnects_with_the_session() -> eyre::Result<()> {
                         .await?;
                 }
 
-                let pkid = client.connection().reserve_pkid()?;
+                let pkid = client.client().reserve_pkid()?;
                 let payload = [round, i];
                 let publish = PublishBuilder::new(&from_client, &payload)
                     .qos(PublishQos::ExactlyOnce { pkid, dup: false });
-                client.connection().publish(publish).await?;
+                client.client().publish(publish).await?;
                 last = Some(pkid);
             }
 

@@ -6,7 +6,6 @@ use std::num::NonZero;
 use std::time::Duration;
 
 use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
@@ -26,9 +25,7 @@ const FILTER: SubscribeFilter<'static> = SubscribeFilter {
 #[test]
 fn mqtt_2_2_2_1_connect_reserved_flags() {
     timed(|| async {
-        let builder = ConnectBuilder::create("mcutt-test")
-            .unwrap()
-            .clean_session();
+        let builder = builder().clean_session();
         let (_broker, _client, _peer, connect) = connected(builder).await;
 
         assert_eq!(connect.header, 0x10);
@@ -68,10 +65,7 @@ fn mqtt_2_2_2_1_client_packet_reserved_flags(#[case] name: &'static str, #[case]
 #[test]
 fn mqtt_2_2_2_1_pingreq_reserved_flags() {
     timed(|| async {
-        let builder = ConnectBuilder::create("mcutt-test")
-            .unwrap()
-            .clean_session()
-            .keepalive(KeepAlive::from(1));
+        let builder = builder().clean_session().keep_alive(KeepAlive::from(1));
         let (_broker, mut client, mut peer, _) = connected(builder).await;
 
         // The client sends the PINGREQ only while it's polling the connection.

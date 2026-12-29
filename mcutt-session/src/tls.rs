@@ -194,7 +194,7 @@ mod tests {
     use alloc::collections::VecDeque;
     use std::vec::Vec;
 
-    use mcutt_test::tls::{ServerTls, server_name};
+    use mcutt_test::tls::ServerTls;
     use pretty_assertions::assert_eq;
     use rustls::ServerConnection;
 
@@ -266,7 +266,8 @@ mod tests {
     fn connected() -> (TlsSession, ServerConnection, Socket) {
         let tls = ServerTls::new();
         let mut server = tls.connection();
-        let mut client = ClientConnection::new(tls.client_config(), server_name()).unwrap();
+        let mut client =
+            ClientConnection::new(tls.client_config(), "localhost".try_into().unwrap()).unwrap();
         let mut socket = Socket {
             space: usize::MAX,
             ..Socket::default()

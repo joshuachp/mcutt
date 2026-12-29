@@ -4,17 +4,16 @@ use std::time::Duration;
 use mcutt_sync::mcutt_core::bytes::{Error, ErrorKind};
 use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
 use mcutt_sync::mcutt_packets::v3::connect::ack::ConnAck;
-use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_sync::{Backoff, Connection, Receiver, Sender};
+use mcutt_sync::{Backoff, BrokerUrl, Client, MemoryStore, Receiver, Sender};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-const ADDR: &str = "127.0.0.1:1883";
-const TIMEOUT: Duration = Duration::from_secs(10);
+const BROKER: &str = "mqtt://127.0.0.1";
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// Returns a random number for the jitter, it doesn't need to be secure.
 fn random() -> u32 {
@@ -22,19 +21,16 @@ fn random() -> u32 {
 }
 
 /// Subscribes if the broker doesn't have the session, then receives until the connection is lost.
-fn receive(
-    connection: &mut Connection<mio::net::TcpStream>,
-    connack: ConnAck,
-) -> Result<(), Error> {
+fn receive(client: &mut Client, connack: ConnAck) -> Result<(), Error> {
     if !connack.session_present() {
-        connection.subscribe(&[SubscribeFilter {
+        client.subscribe(&[SubscribeFilter {
             topic: "interval/seconds",
             qos: RequestedQos::AtLeastOnce,
         }])?;
     }
 
     loop {
-        let ack = match connection.recv()? {
+        let ack = match client.recv()? {
             Packet::Publish(publish) => {
                 debug!(topic = publish.topic(), payload = ?publish.payload());
 
@@ -45,7 +41,7 @@ fn receive(
 
         // Acknowledge the PUBLISH once it's processed
         if let Some(ack) = ack {
-            connection.ack(ack)?;
+            client.ack(ack)?;
         }
     }
 }
@@ -59,30 +55,30 @@ fn main() -> color_eyre::Result<()> {
         .with(tracing_error::ErrorLayer::default())
         .try_init()?;
 
-    let mut connection = Connection::create(ADDR, TIMEOUT)?;
-
-    let keep_alive = KeepAlive::try_from(TIMEOUT)?;
+    let broker: BrokerUrl = BROKER.parse()?;
 
     // Without a clean session, so the broker stores the messages while the connection is lost
-    let connect = ConnectBuilder::create("mcutt-sync-receiver")?.keepalive(keep_alive);
+    let mut client = Client::builder("mcutt-sync-receiver")
+        .store(MemoryStore::new())
+        .without_tls()
+        .keep_alive(KeepAlive::try_from(KEEP_ALIVE)?)
+        .build()?;
 
-    let mut connack = connection
-        .connect(connect)
-        .and_then(|c| c.error_for_code())?;
+    let mut connack = client.connect(&broker)?.error_for_code()?;
 
     let mut backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
 
     loop {
         debug!(%connack);
 
-        if let Err(err) = receive(&mut connection, connack) {
+        if let Err(err) = receive(&mut client, connack) {
             warn!(%err, "connection lost");
         }
 
         connack = loop {
             std::thread::sleep(backoff.next_delay(random()));
 
-            let res = connection.reconnect(ADDR, TIMEOUT, connect);
+            let res = client.connect(&broker);
 
             match res.and_then(|connack| connack.error_for_code()) {
                 Ok(connack) => break connack,
