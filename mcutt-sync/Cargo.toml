@@ -52,3 +52,12 @@ tracing-subscriber = { workspace = true }
 [[bench]]
 name = "publish"
 harness = false
+
+[[bench]]
+name = "receive"
+harness = false
+
+[[bench]]
+name = "tls"
+harness = false
+required-features = ["rustls"]

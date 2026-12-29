@@ -13,8 +13,12 @@ use crate::tls::ServerTls;
 #[derive(Clone)]
 pub(crate) struct PeerStream {
     socket: Arc<TcpStream>,
-    /// Not locked while waiting to read.
+    /// Not locked while waiting to read or write, so a blocked write can't stop the reads.
     tls: Option<Arc<Mutex<ServerConnection>>>,
+    /// Locked while writing with TLS, so the records are sent in the order they are encrypted.
+    ///
+    /// Must be locked before `tls`.
+    write: Arc<Mutex<()>>,
 }
 
 impl PeerStream {
@@ -34,6 +38,7 @@ impl PeerStream {
         Self {
             socket: Arc::new(socket),
             tls,
+            write: Arc::new(Mutex::new(())),
         }
     }
 
@@ -90,14 +95,8 @@ impl PeerStream {
         };
 
         while !buf.is_empty() {
-            let mut conn = lock(tls);
-
-            let written = conn.writer().write(buf)?;
+            let written = self.write_tls(tls, |conn| conn.writer().write(buf))?;
             buf = &buf[written..];
-
-            while conn.wants_write() {
-                conn.write_tls(&mut &*self.socket)?;
-            }
         }
 
         Ok(())
@@ -105,13 +104,39 @@ impl PeerStream {
 
     /// Changes the keys used to send, and asks the client to do the same.
     pub(crate) fn refresh_keys(&self) {
-        let mut conn = lock(self.tls.as_ref().expect("TLS connection"));
+        let tls = self.tls.as_ref().expect("TLS connection");
 
-        conn.refresh_traffic_keys().expect("TLS 1.3 connection");
+        self.write_tls(tls, |conn| {
+            conn.refresh_traffic_keys().expect("TLS 1.3 connection");
 
-        while conn.wants_write() {
-            conn.write_tls(&mut &*self.socket).expect("write to client");
-        }
+            Ok(())
+        })
+        .expect("write to client");
+    }
+
+    /// Writes the bytes encrypted by the closure.
+    fn write_tls<O>(
+        &self,
+        tls: &Mutex<ServerConnection>,
+        f: impl FnOnce(&mut ServerConnection) -> io::Result<O>,
+    ) -> io::Result<O> {
+        let _write = lock(&self.write);
+        let mut encrypted = Vec::new();
+
+        let out = {
+            let mut conn = lock(tls);
+            let out = f(&mut conn)?;
+
+            while conn.wants_write() {
+                conn.write_tls(&mut encrypted)?;
+            }
+
+            out
+        };
+
+        (&*self.socket).write_all(&encrypted)?;
+
+        Ok(out)
     }
 
     /// Closes the socket, without the TLS close.
@@ -120,6 +145,6 @@ impl PeerStream {
     }
 }
 
-fn lock(tls: &Mutex<ServerConnection>) -> MutexGuard<'_, ServerConnection> {
-    tls.lock().expect("TLS connection")
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("TLS connection")
 }
