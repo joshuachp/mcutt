@@ -14,7 +14,9 @@ use mcutt_packets::v3::disconnect::Disconnect;
 use mcutt_packets::v3::ping::PingReq;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::publish::{Publish, Response};
-use mcutt_session::{Liveness, Options, Resend, Session, State, Status, closed_error, write_chunk};
+use mcutt_session::{
+    AllocSession as Session, Liveness, Options, Resend, State, Status, closed_error, write_chunk,
+};
 use mcutt_store::Store;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
@@ -526,7 +528,7 @@ where
         let mut output = self.output()?;
         let status = self.status().accept(epoch)?;
 
-        let discarded = output.session.connected(connect, connack)?;
+        let discarded = output.session.connected(connect, connack)?.discarded;
         output.liveness = liveness;
 
         // With the same lock, so a PUBLISH is either stored before or sent after the ones stored

@@ -6,7 +6,7 @@ use core::num::NonZeroU16;
 
 use zerocopy::{byteorder::network_endian::U16, *};
 
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 /// Identifier for a Packet with QoS > 0.
 ///
@@ -59,16 +59,13 @@ impl Encode<NonZero<u16>> for PacketId {
         Ok(size_of::<Self>())
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &NonZero<u16>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         Self::validate_value(value)?;
 
-        writer
-            .write_all(U16::from(value.get()).as_bytes())
-            .map_err(|error| Error::from_io(&error, "writing packet ID"))?;
+        writer.write_bytes(U16::from(value.get()).as_bytes(), "writing packet ID")?;
 
         Ok(size_of::<Self>())
     }

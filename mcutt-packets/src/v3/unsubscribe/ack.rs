@@ -3,11 +3,10 @@
 use core::fmt::Display;
 use core::num::NonZero;
 
-#[cfg(feature = "std")]
 use crate::v3::common::fixed::builder::FixedHeaderBuilder;
 use crate::v3::common::fixed::{ControlPacketType, FixedHeaderArray};
 use crate::v3::common::packet_id::PacketId;
-use mcutt_core::bytes::{Decode, Error};
+use mcutt_core::bytes::{Decode, Error, WriteBytes};
 use mcutt_core::bytes::{Encode, Input, Parsed};
 
 /// The UNSUBACK Packet is sent by the Server to the Client to confirm receipt of an UNSUBSCRIBE
@@ -49,10 +48,9 @@ impl<'a> Encode<NonZero<u16>> for UnsubAck<'a> {
         PacketId::encode_len(value)
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &NonZero<u16>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         let mut written = FixedHeaderBuilder::new(ControlPacketType::UnsubAck)
             .remaining_length(Self::encode_len(value)?)?

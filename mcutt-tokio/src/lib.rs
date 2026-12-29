@@ -3,15 +3,167 @@
 //! The [`Client`] is created by a [builder](Client::builder), and connects to an `mqtt://` or
 //! `mqtts://` [URL](BrokerUrl). The second one uses TLS, it needs the `rustls` feature.
 //!
-//! It can be used from a single task, or [split](Client::split) to send and
-//! receive from different ones.
-//!
 //! No task is spawned by the client: the packets are read, and the PINGREQ for the keep alive are
 //! sent, only while [`Receiver::recv`] is polled. This is also needed to detect that the Server
-//! doesn't answer anymore.
+//! doesn't answer anymore. So the application must always call it, also if it only sends messages.
 //!
 //! The runtime must have both the I/O and time drivers enabled.
+//!
+//! # Example
+//!
+//! Subscribes to a topic, then prints and acknowledges the messages:
+//!
+//! ```no_run
+//! use mcutt_tokio::mcutt_packets::v3::packet::Packet;
+//! use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
+//! use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
+//! use mcutt_tokio::{BrokerUrl, Client, MemoryStore, Receiver, Sender};
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let broker: BrokerUrl = "mqtt://broker.example.com".parse()?;
+//!
+//!     let mut client = Client::builder("client-id")
+//!         .store(MemoryStore::new())
+//!         .without_tls()
+//!         .build()?;
+//!
+//!     let connack = client.connect(&broker).await?.error_for_code()?;
+//!
+//!     // Otherwise the broker still has the subscriptions
+//!     if !connack.session_present() {
+//!         client
+//!             .subscribe(&[SubscribeFilter {
+//!                 topic: "sensors/temperature",
+//!                 qos: RequestedQos::AtLeastOnce,
+//!             }])
+//!             .await?;
+//!     }
+//!
+//!     loop {
+//!         let ack = match client.recv().await? {
+//!             Packet::Publish(publish) => {
+//!                 println!("{}: {:?}", publish.topic(), publish.payload());
+//!
+//!                 publish.ack()
+//!             }
+//!             _ => None,
+//!         };
+//!
+//!         // Acknowledge the message once it's processed
+//!         if let Some(ack) = ack {
+//!             client.ack(ack).await?;
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! # Sending and receiving
+//!
+//! The client can be used from a single task, or [split](Client::split) to send and receive from different
+//! ones. The [`WriterHalf`] can be cloned, to send from many tasks.
+//!
+//! A message with QoS 1 or 2 needs a packet identifier, see [`Sender`] for how it's used:
+//!
+//! ```no_run
+//! # use mcutt_tokio::mcutt_core::bytes::Error;
+//! use mcutt_tokio::mcutt_packets::v3::packet::Packet;
+//! use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+//! use mcutt_tokio::{Client, Receiver, Sender};
+//!
+//! # async fn example(client: Client) -> Result<(), Error> {
+//! let (mut reader, writer) = client.split();
+//!
+//! let receiver = tokio::spawn(async move {
+//!     loop {
+//!         // Also receives the acknowledgements of the messages sent
+//!         match reader.recv().await {
+//!             Ok(Packet::PubAck(puback)) => println!("{puback}"),
+//!             Ok(_) => {}
+//!             Err(err) => return err,
+//!         }
+//!     }
+//! });
+//!
+//! let pkid = writer.reserve_pkid()?;
+//! let qos = PublishQos::AtLeastOnce { pkid, dup: false };
+//! writer.publish(PublishBuilder::new("sensors/temperature", b"21.5").qos(qos)).await?;
+//! # let _ = receiver;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Receiver::recv`] is cancel safe, so a single task can also use it in a `tokio::select!`.
+//!
+//! # Reconnection
+//!
+//! The client never reconnects by itself. When [`Receiver::recv`] fails because the connection is lost,
+//! call [`Client::connect`] again, or [`ReaderHalf::connect`] if it's split. The [`Backoff`] calculates how
+//! long to wait between the attempts:
+//!
+//! ```no_run
+//! use std::hash::{BuildHasher, Hasher, RandomState};
+//! use std::time::Duration;
+//!
+//! use mcutt_tokio::mcutt_core::bytes::Error;
+//! use mcutt_tokio::mcutt_packets::v3::connect::ack::ConnAck;
+//! use mcutt_tokio::{Backoff, BrokerUrl, Client};
+//!
+//! /// Subscribes if there is no session, then receives until the connection is lost.
+//! async fn receive(client: &mut Client, connack: ConnAck) -> Result<(), Error> {
+//!     // Like in the first example
+//! #   let _ = (client, connack);
+//! #   Ok(())
+//! }
+//!
+//! /// It doesn't need to be secure.
+//! fn random() -> u32 {
+//!     RandomState::new().build_hasher().finish() as u32
+//! }
+//!
+//! async fn run(mut client: Client, broker: BrokerUrl) {
+//!     let mut backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
+//!
+//!     loop {
+//!         let res = client.connect(&broker).await.and_then(|connack| connack.error_for_code());
+//!
+//!         match res {
+//!             Ok(connack) => {
+//!                 backoff.reset();
+//!
+//!                 if let Err(err) = receive(&mut client, connack).await {
+//!                     eprintln!("connection lost: {err}");
+//!                 }
+//!             }
+//!             Err(err) => eprintln!("couldn't connect: {err}"),
+//!         }
+//!
+//!         tokio::time::sleep(backoff.next_delay(random())).await;
+//!     }
+//! }
+//! ```
+//!
+//! In the meantime the messages with QoS 1 and 2 are kept in the store. They are sent after the
+//! reconnection, with the ones not acknowledged before it, unless the client uses a
+//! [clean session](ClientBuilder::clean_session). The subscriptions are not stored by the client: subscribe
+//! again if the Server doesn't have the session.
+//!
+//! # Limits
+//!
+//! The [`Options`] limit the messages in flight and the size of the packets. By default they are:
+//!
+//! - 64 messages with QoS 1 or 2 sent and not acknowledged, see [`Options::max_inflight`].
+//! - 256 KiB for each packet, see [`Options::max_receive_size`] and [`Options::max_send_size`]. A bigger
+//!   message received is acknowledged and skipped.
+//!
+//! # Feature flags
+//!
+//! - `rustls`: Enables the TLS connections, using [rustls](https://docs.rs/rustls). The application must
+//!   choose the crypto provider.
+//!
+//! The store that uses an SQLite database is enabled by the `sqlite` feature of [`mcutt_store`].
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs, missing_debug_implementations)]
 
 use std::borrow::Borrow;
@@ -36,7 +188,7 @@ use mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_session::frame::{Frame, FrameBuffer};
-use mcutt_session::{Liveness, Session, Transport, closed_error};
+use mcutt_session::{AllocSession as Session, Liveness, Transport, closed_error};
 use mcutt_store::Store;
 
 use self::builder::Config;
@@ -526,7 +678,7 @@ where
 pub struct ReaderHalf<T = MemoryStore> {
     /// The current socket, replaced only by the reader. It's empty until the first connection.
     stream: Option<Arc<Stream>>,
-    buf: FrameBuffer,
+    buf: FrameBuffer<Box<[u8]>>,
     /// Ticks when a PINGREQ could be needed, see [`Liveness::interval`].
     ///
     /// It's [`None`] before the CONNACK, or if the keep alive is disabled.

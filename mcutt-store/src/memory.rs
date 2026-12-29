@@ -1,6 +1,5 @@
 //! Store that keeps the packets in memory.
 
-use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::num::NonZero;
@@ -8,18 +7,9 @@ use core::num::NonZero;
 use mcutt_core::bytes::{Error, ErrorKind};
 use mcutt_core::slab::{self, Slab};
 
+use crate::pkid::{index_from_pkid, pkid_from_index};
 use crate::pkid_set::PkidSet;
-use crate::{Entry, EntryState, Store};
-
-/// Returns the packet identifier for an index of the slab.
-fn pkid_from_index(idx: u16) -> NonZero<u16> {
-    NonZero::<u16>::MIN.saturating_add(idx)
-}
-
-/// Returns the index of the slab for a packet identifier.
-fn index_from_pkid(pkid: NonZero<u16>) -> u16 {
-    pkid.get() - 1
-}
+use crate::{Entry, EntryRef, EntryState, Store};
 
 #[derive(Debug)]
 struct Item {
@@ -91,13 +81,16 @@ impl Store for MemoryStore {
         Ok(item.map(|item| item.entry.state()))
     }
 
-    fn get(&self, pkid: NonZero<u16>) -> Result<Option<Cow<'_, Entry>>, Error> {
+    fn get<F, R>(&self, pkid: NonZero<u16>, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(Option<EntryRef<'_>>) -> R,
+    {
         let item = self.slab.get(index_from_pkid(pkid));
 
-        Ok(item.map(|item| Cow::Borrowed(&item.entry)))
+        Ok(f(item.map(|item| item.entry.as_entry_ref())))
     }
 
-    fn set(&mut self, pkid: NonZero<u16>, entry: Entry) -> Result<(), Error> {
+    fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error> {
         let seq = self.next_seq();
 
         let item = self
@@ -105,7 +98,10 @@ impl Store for MemoryStore {
             .get_mut(index_from_pkid(pkid))
             .ok_or(Error::new(ErrorKind::Invalid, "packet identifier not used"))?;
 
-        *item = Item { seq, entry };
+        *item = Item {
+            seq,
+            entry: entry.into(),
+        };
 
         Ok(())
     }
@@ -154,7 +150,10 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    fn unacked(&self) -> Result<Vec<NonZero<u16>>, Error> {
+    fn unacked<F>(&self, mut f: F) -> Result<(), Error>
+    where
+        F: FnMut(NonZero<u16>) -> Result<(), Error>,
+    {
         let mut unacked: Vec<_> = self
             .slab
             .iter()
@@ -164,11 +163,18 @@ impl Store for MemoryStore {
 
         unacked.sort_unstable();
 
-        Ok(unacked.into_iter().map(|(_, pkid)| pkid).collect())
+        for (_, pkid) in unacked {
+            f(pkid)?;
+        }
+
+        Ok(())
     }
 
-    fn session(&self) -> Result<Option<Cow<'_, str>>, Error> {
-        Ok(self.session.as_deref().map(Cow::Borrowed))
+    fn session<F, R>(&self, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(Option<&str>) -> R,
+    {
+        Ok(f(self.session.as_deref()))
     }
 
     fn set_session(&mut self, client_id: Option<&str>) -> Result<(), Error> {
@@ -206,7 +212,7 @@ mod tests {
 
     use super::*;
 
-    crate::conformance::store_tests!(MemoryStore::new);
+    crate::conformance::store_tests!(MemoryStore::new, u16::MAX);
 
     #[test]
     fn reuses_the_first_free_identifier() {

@@ -4,7 +4,7 @@ use core::fmt::Debug;
 
 use zerocopy::{network_endian::U16, *};
 
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 /// MQTT buffer with two bytes prefix as length.
 ///
@@ -71,19 +71,14 @@ impl Encode<[u8]> for Buff {
             .ok_or(Error::new(ErrorKind::Overflow, "buff len"))
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &[u8]) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         let buf_len = Self::validate_value(value)?;
 
-        writer
-            .write_all(U16::from(buf_len).as_bytes())
-            .map_err(|error| Error::from_io(&error, "writing message buffer len"))?;
-        writer
-            .write_all(value)
-            .map_err(|error| Error::from_io(&error, "writing message buffer value"))?;
+        writer.write_bytes(U16::from(buf_len).as_bytes(), "writing message buffer len")?;
+        writer.write_bytes(value, "writing message buffer value")?;
 
         // We already checked the size is less than 2 bytes
         Ok(size_of::<u16>() + value.len())

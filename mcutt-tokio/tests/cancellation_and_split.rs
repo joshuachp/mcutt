@@ -8,7 +8,6 @@ use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_tokio::mcutt_store::Store;
 use mcutt_tokio::{MemoryStore, Options, Receiver, Sender, WriterHalf};
 use pretty_assertions::assert_eq;
 use tokio::time::timeout;
@@ -184,7 +183,7 @@ fn store_is_returned_by_the_last_half() {
         assert!(reader.into_store().is_none());
 
         let store = writer.into_store().unwrap();
-        assert_eq!(store.unacked().unwrap(), [pkid]);
+        assert_eq!(unacked(&store), [pkid]);
     });
 }
 

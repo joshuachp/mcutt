@@ -4,15 +4,12 @@ use core::borrow::Borrow;
 use core::fmt::Display;
 
 use crate::v3::common::fixed::{ControlPacketType, FixedHeaderSlice};
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 use self::builder::UnsubscribeBuilder;
 use self::iter::{RawUnsubscribeCursor, UnsubscribeCursor};
 
-#[cfg(feature = "std")]
-#[cfg(feature = "std")]
 use super::common::fixed::builder::FixedHeaderBuilder;
-#[cfg(feature = "std")]
 use super::common::message::Buff;
 use super::common::packet_id::PacketId;
 use super::common::string::MqttStr;
@@ -132,10 +129,9 @@ where
         })
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &UnsubscribeBuilder<T>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         Self::validate_value(value)?;
 

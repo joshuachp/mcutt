@@ -1,13 +1,11 @@
 //! Section 1.5.3: UTF-8 encoded strings.
 
-mod common;
+use crate::client::Receiver;
+use crate::client::Sender;
+use crate::client::mcutt_packets::v3::packet::Packet;
+use crate::client::mcutt_packets::v3::publish::builder::PublishBuilder;
 
-use mcutt_tokio::Receiver;
-use mcutt_tokio::Sender;
-use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
-
-use self::common::*;
+use crate::common::*;
 
 /// [MQTT-1.5.3-1] Ill-formed UTF-8 (a surrogate code point) MUST close the network connection.
 #[test]

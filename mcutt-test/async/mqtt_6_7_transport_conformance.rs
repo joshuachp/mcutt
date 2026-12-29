@@ -1,13 +1,11 @@
 //! Section 6: Using WebSocket as a network transport, and 7: Conformance.
 
-mod common;
-
-use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_tokio::{Receiver, Sender};
+use crate::client::mcutt_packets::v3::packet::Packet;
+use crate::client::mcutt_packets::v3::publish::builder::PublishBuilder;
+use crate::client::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 
-use self::common::*;
+use crate::common::*;
 
 /// [MQTT-7.1.2-1] The Client MUST support an ordered, lossless, stream of bytes (TCP).
 #[test]

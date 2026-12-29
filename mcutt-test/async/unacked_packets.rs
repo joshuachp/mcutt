@@ -2,14 +2,12 @@
 //!
 //! See `session_resume.rs` for new connections.
 
-mod common;
-
-use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_tokio::{Receiver, Sender};
+use crate::client::mcutt_packets::v3::packet::Packet;
+use crate::client::mcutt_packets::v3::publish::builder::PublishBuilder;
+use crate::client::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 
-use self::common::*;
+use crate::common::*;
 
 #[test]
 fn publish_needs_a_reserved_pkid() {

@@ -12,7 +12,7 @@ use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_tokio::mcutt_store::{MemoryStore, Store};
+use mcutt_tokio::mcutt_store::MemoryStore;
 use mcutt_tokio::{Options, Receiver, Sender};
 use pretty_assertions::assert_eq;
 
@@ -256,7 +256,7 @@ fn publish_after_the_reader_is_dropped() {
 
         // It can still be sent by another connection
         let store = writer.into_store().unwrap();
-        assert_eq!(store.unacked().unwrap(), [stored]);
+        assert_eq!(unacked(&store), [stored]);
         let (_broker, _client, mut peer) = resume(store, true).await;
         assert_publish(&mut peer, stored, false, b"payload");
     });

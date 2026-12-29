@@ -1,5 +1,7 @@
 //! Builder for the [`Connect`](super::Connect) packet.
 
+use core::fmt::Debug;
+
 use crate::v3::Qos;
 use mcutt_core::bytes::{Error, Input};
 
@@ -12,7 +14,7 @@ pub(crate) struct Will<'a> {
 }
 
 /// Constructs a connect packet
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ConnectBuilder<'b> {
     pub(crate) client_id: &'b str,
     pub(crate) flags: ConnectFlags,
@@ -20,6 +22,29 @@ pub struct ConnectBuilder<'b> {
     pub(crate) will: Option<Will<'b>>,
     pub(crate) username: Option<&'b str>,
     pub(crate) password: Option<&'b [u8]>,
+}
+
+/// The password is not printed.
+impl Debug for ConnectBuilder<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            client_id,
+            flags,
+            keepalive,
+            will,
+            username,
+            password,
+        } = self;
+
+        f.debug_struct("ConnectBuilder")
+            .field("client_id", client_id)
+            .field("flags", flags)
+            .field("keepalive", keepalive)
+            .field("will", will)
+            .field("username", username)
+            .field("password", &password.map(|_| "..."))
+            .finish()
+    }
 }
 
 impl<'b> ConnectBuilder<'b> {
@@ -129,11 +154,13 @@ impl<'b> ConnectBuilder<'b> {
         self
     }
 
-    /// Username for to authenticate the connection.
+    /// Username to authenticate the connection, without a password.
     pub fn username(&mut self, username: &'b str) -> &mut Self {
         self.flags |= ConnectFlags::USERNAME;
+        self.flags.remove(ConnectFlags::PASSWORD);
 
         self.username = Some(username);
+        self.password = None;
 
         self
     }
@@ -158,5 +185,27 @@ mod tests {
         let conn = ConnectBuilder::with_empty_client_id();
 
         assert!(conn.flags.contains(ConnectFlags::CLEAN_SESSION));
+    }
+
+    #[test]
+    fn username_removes_the_password() {
+        let mut conn = ConnectBuilder::new_unchecked("id");
+        conn.username_password("user", b"secret").username("other");
+
+        let mut exp = ConnectBuilder::new_unchecked("id");
+        exp.username("other");
+
+        assert_eq!(conn, exp);
+    }
+
+    #[test]
+    fn debug_hides_the_password() {
+        let mut conn = ConnectBuilder::new_unchecked("id");
+        conn.username_password("user", b"secret");
+
+        let debug = std::format!("{conn:?}");
+
+        assert!(debug.contains("user"), "{debug}");
+        assert!(debug.contains(r#"password: Some("...")"#), "{debug}");
     }
 }

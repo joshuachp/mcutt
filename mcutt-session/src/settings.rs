@@ -8,9 +8,9 @@ use mcutt_core::bytes::Error;
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
-use tracing::warn;
 
 use crate::BrokerUrl;
+use crate::macros::warning;
 
 /// Message published by the Server if the Client is disconnected for an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +90,11 @@ impl ConnectSettings {
     /// Logs a warning if the URL has some credentials, but the client will not send any.
     pub fn warn_unused_credentials(&self, broker: &BrokerUrl) {
         if broker.username().is_some() && self.credentials.is_none() {
-            warn!("the credentials of the URL are not used, set them in the builder of the client");
+            warning!(
+                [],
+                "the credentials of the URL are not used, set them in the builder of the client",
+                ""
+            );
         }
     }
 

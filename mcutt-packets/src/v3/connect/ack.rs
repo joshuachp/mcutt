@@ -6,7 +6,7 @@ use bitflags::bitflags;
 use zerocopy::*;
 
 use crate::v3::common::fixed::{ControlPacketType, FixedHeaderArray};
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 /// Is the server response to the [`Connect`](super::Connect) packet.
 ///
@@ -101,16 +101,13 @@ impl Encode<Self> for ConnAck {
         Ok(core::mem::size_of::<Self>())
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &Self) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         Self::validate_value(value)?;
 
-        writer
-            .write_all(value.as_bytes())
-            .map_err(|error| Error::from_io(&error, "writing CONNACK packet"))?;
+        writer.write_bytes(value.as_bytes(), "writing CONNACK packet")?;
 
         Ok(size_of::<Self>())
     }

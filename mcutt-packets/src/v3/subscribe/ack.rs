@@ -4,11 +4,10 @@ use core::fmt::Display;
 
 use zerocopy::*;
 
-#[cfg(feature = "std")]
 use crate::v3::common::fixed::builder::FixedHeaderBuilder;
 use crate::v3::common::fixed::{ControlPacketType, FixedHeaderSlice};
 use crate::v3::common::packet_id::PacketId;
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 use super::builder::SubAckBuilder;
 
@@ -81,10 +80,9 @@ impl<'a> Encode<SubAckBuilder<'a>> for SubAck {
         })
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &SubAckBuilder<'a>) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         let remaining_length = Self::encode_len(value)?;
 
@@ -95,9 +93,7 @@ impl<'a> Encode<SubAckBuilder<'a>> for SubAck {
         written += PacketId::write_sync(writer, &value.pkid)?;
 
         let bytes = value.return_codes.as_bytes();
-        writer
-            .write_all(bytes)
-            .map_err(|error| Error::from_io(&error, "while writing SUBACK return codes"))?;
+        writer.write_bytes(bytes, "while writing SUBACK return codes")?;
 
         written += bytes.len();
 

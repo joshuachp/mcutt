@@ -1,20 +1,18 @@
 //! Section 2: MQTT Control Packet format.
 
-mod common;
-
 use std::num::NonZero;
 use std::time::Duration;
 
-use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
-use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_tokio::{Receiver, Sender};
+use crate::client::mcutt_packets::v3::connect::KeepAlive;
+use crate::client::mcutt_packets::v3::packet::Packet;
+use crate::client::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+use crate::client::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
+use crate::client::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use crate::client::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
-use self::common::*;
+use crate::common::*;
 
 const FILTER: SubscribeFilter<'static> = SubscribeFilter {
     topic: "a/b",
@@ -235,7 +233,7 @@ fn mqtt_2_3_1_3_pkid_reusable_after_ack(#[case] kind: &'static str) {
     timed(move || async move {
         let (_broker, mut client, mut peer) = default_client().await;
 
-        let send = async |client: &Client| {
+        let send = async |client: &Connected| {
             let pkid = match kind {
                 "QOS1" => Ok(send_publish(client, b"1", qos1).await),
                 "QOS2" => Ok(send_publish(client, b"1", qos2).await),

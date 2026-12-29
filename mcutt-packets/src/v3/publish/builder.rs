@@ -4,7 +4,6 @@ use core::fmt::Display;
 use core::num::NonZero;
 
 use crate::v3::Qos;
-#[cfg(feature = "std")]
 use crate::v3::common::fixed::TypeFlags;
 
 /// QoS of a publish packet.
@@ -151,7 +150,6 @@ impl<'a> PublishBuilder<'a> {
     }
 
     /// Returns the flags of the fixed header.
-    #[cfg(feature = "std")]
     pub(crate) fn flags(&self) -> TypeFlags {
         let mut flags = match self.qos {
             PublishQos::AtMostOnce => TypeFlags::empty(),

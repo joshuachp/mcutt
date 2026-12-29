@@ -13,19 +13,47 @@
 [codecov]: https://codecov.io/gh/joshuachp/mcutt
 
 An MQTT client library for Rust. It has a sync client, that uses [mio](https://docs.rs/mio), and an async
-one that uses [tokio](https://tokio.rs). They share the same API.
+one that uses [tokio](https://tokio.rs). They share the same API. There is also a similar client for
+embedded systems, that uses [embassy](https://embassy.dev) and never allocates.
 
 ## Features
 
 - Sync and tokio clients, that can be split to send and receive from different threads or tasks
+- Client for embedded systems without an allocator, generic over the network stack
 - QoS 0, 1 and 2, the application acknowledges the messages after processing them
 - Persistent sessions, the messages not acknowledged are sent again after a reconnection
 - Pluggable store for the messages not acknowledged, in memory or in an SQLite database
 - Keep alive, and detection of dead connections
 - Explicit reconnection, with a helper for the backoff
-- TLS using [rustls](https://docs.rs/rustls)
+- TLS using [rustls](https://docs.rs/rustls), or [embedded-tls](https://docs.rs/embedded-tls) for the
+  embedded client
 - Will message, username and password
 - Limits for the messages in flight and for the size of the packets
+
+## Usage
+
+Each client is enabled by a feature of the `mcutt` crate, and is also available as a separate crate:
+
+| Client   | Feature            | Crate                                            |
+| -------- | ------------------ | ------------------------------------------------ |
+| Sync     | `sync` _(default)_ | [mcutt-sync](https://docs.rs/mcutt-sync)         |
+| Tokio    | `tokio`            | [mcutt-tokio](https://docs.rs/mcutt-tokio)       |
+| Embedded | `embedded`         | [mcutt-embedded](https://docs.rs/mcutt-embedded) |
+
+```sh
+# Sync client
+cargo add mcutt
+# Tokio client
+cargo add mcutt --no-default-features --features tokio
+# Embedded client, with the TCP sockets of embassy-net
+cargo add mcutt --no-default-features --features embassy-net
+```
+
+Add the `rustls` feature to use TLS with the sync and tokio clients, or `embedded-tls` with the embedded
+one. The `sqlite` feature enables the store in an SQLite database. See the documentation for all the
+[feature flags](https://docs.rs/mcutt/latest/mcutt/#feature-flags).
+
+The minimum supported Rust version is 1.91.
 
 ## Support
 
@@ -38,7 +66,7 @@ one that uses [tokio](https://tokio.rs). They share the same API.
 | WebSocket                    | Planned   |
 | Proxy                        | Planned   |
 | `no_std` packets             | Supported |
-| `no_std` client              | Planned   |
+| `no_std` client              | Supported |
 
 [specification]: https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html
 
@@ -47,10 +75,11 @@ one that uses [tokio](https://tokio.rs). They share the same API.
 The full documentation is on [docs.rs][docs], with the examples of each client, how to use TLS and the
 Cargo features.
 
-There are also complete examples to run, that reconnect when the connection is lost:
+There are also complete examples for each client, that show how to reconnect when the connection is lost:
 
-- [Sync client](https://github.com/joshuachp/mcutt/tree/main/mcutt-sync/examples)
-- [Tokio client](https://github.com/joshuachp/mcutt/tree/main/mcutt-tokio/examples)
+- [Sync client](https://github.com/joshuachp/mcutt/tree/main/mcutt-sync/examples), to run with a broker
+- [Tokio client](https://github.com/joshuachp/mcutt/tree/main/mcutt-tokio/examples), to run with a broker
+- [Embedded client](https://docs.rs/mcutt-embedded), in the documentation of its crate
 
 ## License
 

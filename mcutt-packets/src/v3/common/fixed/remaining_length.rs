@@ -5,7 +5,7 @@ use core::fmt::Display;
 
 use zerocopy::*;
 
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 /// Remaining length of dynamic size
 pub type RemainingLengthSlice = RemainingLength<[u8]>;
@@ -204,16 +204,13 @@ where
     }
 }
 
-#[cfg(feature = "std")]
 fn write_sync_array<const N: usize, W>(writer: &mut W, value: &u32) -> Result<usize, Error>
 where
-    W: std::io::Write,
+    W: WriteBytes,
 {
     let buf = RemainingLengthSlice::encode_to_array::<N>(*value);
 
-    writer
-        .write_all(&buf)
-        .map_err(|error| Error::from_io(&error, "writing remaining length"))?;
+    writer.write_bytes(&buf, "writing remaining length")?;
 
     Ok(N)
 }
@@ -223,10 +220,9 @@ impl Encode<u32> for RemainingLength<[u8]> {
         Self::len_from_u32(value)
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &u32) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         match value {
             0..=127 => write_sync_array::<1, _>(writer, value),
@@ -243,10 +239,9 @@ impl<const N: usize> Encode<u32> for RemainingLength<[u8; N]> {
         Ok(N)
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &u32) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         let len = Self::validate_value(value)?;
 

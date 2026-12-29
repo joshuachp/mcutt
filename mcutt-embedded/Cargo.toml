@@ -1,0 +1,54 @@
+[package]
+name = "mcutt-embedded"
+version.workspace = true
+categories = ["asynchronous", "embedded", "network-programming", "no-std::no-alloc"]
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+rust-version.workspace = true
+description = "Async MQTT client of the mcutt library for embedded systems, without allocating"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Enable the connector that uses the TCP sockets of embassy-net
+embassy-net = ["dep:embassy-net"]
+# Enable the connector for TLS, over the one of embassy-net
+embedded-tls = ["embassy-net", "dep:embedded-tls"]
+# Log with the log crate
+log = ["dep:log", "mcutt-session/log"]
+
+[dependencies]
+embassy-futures = { workspace = true }
+embassy-net = { workspace = true, optional = true, features = ["dns", "medium-ip", "proto-ipv4", "tcp"] }
+embassy-sync = { workspace = true }
+embassy-time = { workspace = true }
+embedded-io-async = { workspace = true }
+embedded-tls = { workspace = true, optional = true }
+heapless = { workspace = true }
+log = { workspace = true, optional = true }
+mcutt-core = { workspace = true }
+mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
+mcutt-session = { workspace = true, features = ["heapless"] }
+mcutt-store = { workspace = true, features = ["heapless"] }
+
+[dev-dependencies]
+critical-section = { workspace = true, features = ["std"] }
+embassy-net = { workspace = true, features = ["udp"] }
+embassy-time = { workspace = true, features = ["generic-queue-64", "std"] }
+embedded-io-async = { workspace = true, features = ["std"] }
+embedded-tls = { workspace = true, features = ["rustpki", "std"] }
+mcutt-test = { path = "../mcutt-test", features = ["broker"] }
+pretty_assertions = { workspace = true }
+rand_core = { workspace = true, features = ["getrandom"] }
+rstest = { workspace = true }
+# More than one address for a name
+smoltcp = { workspace = true, features = ["dns-max-result-count-2"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[[test]]
+name = "connectors"
+required-features = ["embedded-tls"]

@@ -5,7 +5,7 @@ use core::fmt::Display;
 use bitflags::bitflags;
 use zerocopy::*;
 
-use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBytes};
 
 use self::builder::FixedHeaderBuilder;
 use self::remaining_length::{RemainingLength, RemainingLengthArray, RemainingLengthSlice};
@@ -193,10 +193,9 @@ impl Encode<FixedHeaderBuilder> for FixedHeaderSlice {
         })
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &FixedHeaderBuilder) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         Self::validate_value(value)?;
 
@@ -204,9 +203,10 @@ impl Encode<FixedHeaderBuilder> for FixedHeaderSlice {
 
         let type_and_flags = Self::encode_type_and_flags(value.packet_type, value.flags);
 
-        writer
-            .write_all(core::slice::from_ref(&type_and_flags))
-            .map_err(|error| Error::from_io(&error, "writing fixed header type and flags"))?;
+        writer.write_bytes(
+            core::slice::from_ref(&type_and_flags),
+            "writing fixed header type and flags",
+        )?;
         RemainingLengthSlice::write_sync(writer, &value.remaining_length)?;
 
         Ok(to_write)
@@ -218,16 +218,13 @@ impl<const N: usize> Encode<FixedHeaderBuilder> for FixedHeaderArray<N> {
         Ok(size_of::<Self>())
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, value: &FixedHeaderBuilder) -> Result<usize, Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         let this = Self::validate_value(value)?;
 
-        writer
-            .write_all(this.as_bytes())
-            .map_err(|error| Error::from_io(&error, "writing fixed header"))?;
+        writer.write_bytes(this.as_bytes(), "writing fixed header")?;
 
         Ok(size_of::<Self>())
     }

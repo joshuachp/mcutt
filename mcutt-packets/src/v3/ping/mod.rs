@@ -3,10 +3,9 @@
 use core::fmt::Display;
 
 use crate::v3::common::fixed::ControlPacketType;
-use mcutt_core::bytes::{Decode, Encode, Input, Parsed};
+use mcutt_core::bytes::{Decode, Encode, Input, Parsed, WriteBytes};
 
 use super::common::fixed::FixedHeaderArray;
-#[cfg(feature = "std")]
 use super::common::fixed::builder::FixedHeaderBuilder;
 
 pub mod resp;
@@ -47,10 +46,9 @@ impl Encode<()> for PingReq {
         Ok(0)
     }
 
-    #[cfg(feature = "std")]
     fn write_sync<W>(writer: &mut W, _value: &()) -> Result<usize, mcutt_core::bytes::Error>
     where
-        W: std::io::Write,
+        W: WriteBytes,
     {
         FixedHeaderBuilder::new(ControlPacketType::PingReq).write_sync(writer)
     }

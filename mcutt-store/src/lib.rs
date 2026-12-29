@@ -1,14 +1,20 @@
 //! Storage of the packets sent and waiting for an acknowledgement.
 //!
 //! A [`Store`] assigns the packet identifiers and keeps the packets until the Server acknowledges
-//! them, so they can be sent again on a new connection. [`MemoryStore`] is the default one, and
-//! `SqliteStore` also keeps the packets when the application restarts.
+//! them, so they can be sent again on a new connection. The clients don't have a default one, the
+//! application chooses it:
+//!
+//! - `MemoryStore`: keeps the packets in memory, they are lost when the application exits.
+//! - `SqliteStore`: also keeps the packets when the application restarts.
+//! - `HeaplessStore`: has a fixed size and never allocates, for the embedded client.
 //!
 //! It's the Session state of the Client: the PUBLISH and PUBREL packets sent, and the PUBLISH packets
 //! with QoS 2 received, that are not completely acknowledged.
 //!
 //! # Feature flags
 //!
+//! - `alloc`: Enables `MemoryStore`, and the owned `Entry`. It needs an allocator.
+//! - `heapless`: Enables `HeaplessStore`, that has a fixed size and doesn't need an allocator.
 //! - `sqlite`: Enables `SqliteStore`, that uses an SQLite database. It needs the standard library, and
 //!   links the SQLite of the system by default, version 3.45.3 or later.
 //! - `vendored`: Compiles the native libraries from source, instead of using the ones of the system. It
@@ -18,15 +24,18 @@
 //! The `vendored` and `bindgen` features are for the dependencies enabled by the other features. They
 //! do nothing by themselves.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 #[cfg(feature = "sqlite")]
 extern crate std;
 
-use alloc::borrow::Cow;
+#[cfg(feature = "alloc")]
 use alloc::string::String;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::num::NonZero;
 
@@ -36,11 +45,20 @@ use mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 
 #[cfg(test)]
 mod conformance;
+#[cfg(feature = "heapless")]
+mod heapless;
+#[cfg(feature = "alloc")]
 mod memory;
+#[cfg(any(feature = "alloc", feature = "heapless"))]
+mod pkid;
+#[cfg(feature = "alloc")]
 mod pkid_set;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 
+#[cfg(feature = "heapless")]
+pub use self::heapless::HeaplessStore;
+#[cfg(feature = "alloc")]
 pub use self::memory::MemoryStore;
 #[cfg(feature = "sqlite")]
 pub use self::sqlite::{SqliteError, SqliteStore};
@@ -50,40 +68,48 @@ pub use self::sqlite::{SqliteError, SqliteStore};
 /// The clients update it, the application only has to provide one. The methods are called while the
 /// connection is locked, so they should not block for long.
 pub trait Store {
-    /// Reserves an unused packet identifier, as [`Entry::Reserved`].
+    /// Reserves an unused packet identifier, as [`EntryRef::Reserved`].
     ///
     /// The identifier is in use until it's [removed](Store::remove) [MQTT-2.3.1-2].
     ///
     /// # Errors
     ///
-    /// If all the identifiers are in use, or the store failed.
+    /// With [`ErrorKind::OutOfRange`](mcutt_core::bytes::ErrorKind::OutOfRange) if all the identifiers
+    /// are in use, or if the store failed.
     fn reserve(&mut self) -> Result<NonZero<u16>, Error>;
 
     /// Returns the state of a packet identifier, or [`None`] if it's not in use.
     ///
-    /// It's the state of the entry returned by [`Store::get`], without reading the packet.
+    /// It's the state of the entry passed by [`Store::get`], without reading the packet.
     ///
     /// # Errors
     ///
     /// If the store failed.
     fn state(&self, pkid: NonZero<u16>) -> Result<Option<EntryState>, Error>;
 
-    /// Returns the entry of a packet identifier, or [`None`] if it's not in use.
+    /// Calls the closure with the entry of a packet identifier, or [`None`] if it's not in use.
+    ///
+    /// It returns the value of the closure. The entry is borrowed, so the store doesn't have to copy
+    /// it.
     ///
     /// # Errors
     ///
     /// If the store failed.
-    fn get(&self, pkid: NonZero<u16>) -> Result<Option<Cow<'_, Entry>>, Error>;
+    fn get<F, R>(&self, pkid: NonZero<u16>, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(Option<EntryRef<'_>>) -> R;
 
     /// Replaces the entry of a packet identifier in use, moving it last in the order of
     /// [`Store::unacked`].
     ///
     /// # Errors
     ///
-    /// If the packet identifier is not in use, or the store failed.
-    fn set(&mut self, pkid: NonZero<u16>, entry: Entry) -> Result<(), Error>;
+    /// If the packet identifier is not in use, or the store failed. Also with
+    /// [`ErrorKind::PacketTooBig`](mcutt_core::bytes::ErrorKind::PacketTooBig) if the store has no space
+    /// for the message. The entry is not changed.
+    fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error>;
 
-    /// Changes an [`Entry::Queued`] to an [`Entry::Publish`], moving it last in the order of
+    /// Changes an [`EntryRef::Queued`] to an [`EntryRef::Publish`], moving it last in the order of
     /// [`Store::unacked`].
     ///
     /// It's called before the PUBLISH is sent for the first time.
@@ -104,6 +130,8 @@ pub trait Store {
 
     /// Removes all the entries for which the closure returns `false`.
     ///
+    /// It's called exactly once for each entry, in any order.
+    ///
     /// # Errors
     ///
     /// If the store failed.
@@ -111,27 +139,33 @@ pub trait Store {
     where
         F: FnMut(EntryState) -> bool;
 
-    /// Returns the identifiers of the PUBLISH and PUBREL packets not acknowledged, in the order they
-    /// were sent or [queued](Entry::Queued).
+    /// Calls the closure with the identifiers of the PUBLISH and PUBREL packets not acknowledged, in
+    /// the order they were sent or [queued](EntryRef::Queued).
     ///
     /// It's the order to send them on a new connection [MQTT-4.6.0-1].
     ///
     /// # Errors
     ///
-    /// If the store failed.
-    fn unacked(&self) -> Result<Vec<NonZero<u16>>, Error>;
+    /// If the store or the closure failed, it stops at the first error.
+    fn unacked<F>(&self, f: F) -> Result<(), Error>
+    where
+        F: FnMut(NonZero<u16>) -> Result<(), Error>;
 
-    /// Returns the client id of the Session the packets belong to [MQTT-3.1.3-2].
+    /// Calls the closure with the client id of the Session the packets belong to [MQTT-3.1.3-2].
     ///
     /// It's [`None`] if the Session must not be resumed, for example after a clean session
     /// [MQTT-3.1.2-6].
     ///
+    /// It returns the value of the closure.
+    ///
     /// # Errors
     ///
     /// If the store failed.
-    fn session(&self) -> Result<Option<Cow<'_, str>>, Error>;
+    fn session<F, R>(&self, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(Option<&str>) -> R;
 
-    /// Sets the value returned by [`Store::session`], the packets are not changed.
+    /// Sets the value passed by [`Store::session`], the packets are not changed.
     ///
     /// # Errors
     ///
@@ -151,7 +185,7 @@ pub trait Store {
     ///
     /// # Errors
     ///
-    /// If the store failed.
+    /// If the store failed, or it has no space for it. The PUBLISH is then not acknowledged.
     fn insert_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error>;
 
     /// Removes the identifier of a PUBLISH released by a PUBREL.
@@ -171,15 +205,89 @@ pub trait Store {
     fn clear_received(&mut self) -> Result<(), Error>;
 }
 
+/// To use a store without moving it, for example from a `static`.
+impl<S> Store for &mut S
+where
+    S: Store,
+{
+    fn reserve(&mut self) -> Result<NonZero<u16>, Error> {
+        (**self).reserve()
+    }
+
+    fn state(&self, pkid: NonZero<u16>) -> Result<Option<EntryState>, Error> {
+        (**self).state(pkid)
+    }
+
+    fn get<F, R>(&self, pkid: NonZero<u16>, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(Option<EntryRef<'_>>) -> R,
+    {
+        (**self).get(pkid, f)
+    }
+
+    fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error> {
+        (**self).set(pkid, entry)
+    }
+
+    fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        (**self).mark_sent(pkid)
+    }
+
+    fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        (**self).remove(pkid)
+    }
+
+    fn retain<F>(&mut self, f: F) -> Result<(), Error>
+    where
+        F: FnMut(EntryState) -> bool,
+    {
+        (**self).retain(f)
+    }
+
+    fn unacked<F>(&self, f: F) -> Result<(), Error>
+    where
+        F: FnMut(NonZero<u16>) -> Result<(), Error>,
+    {
+        (**self).unacked(f)
+    }
+
+    fn session<F, R>(&self, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(Option<&str>) -> R,
+    {
+        (**self).session(f)
+    }
+
+    fn set_session(&mut self, client_id: Option<&str>) -> Result<(), Error> {
+        (**self).set_session(client_id)
+    }
+
+    fn is_received(&self, pkid: NonZero<u16>) -> Result<bool, Error> {
+        (**self).is_received(pkid)
+    }
+
+    fn insert_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        (**self).insert_received(pkid)
+    }
+
+    fn remove_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        (**self).remove_received(pkid)
+    }
+
+    fn clear_received(&mut self) -> Result<(), Error> {
+        (**self).clear_received()
+    }
+}
+
 /// Entry for a packet identifier in use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Entry {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryRef<'a> {
     /// Reserved by the application, no packet was sent.
     Reserved,
     /// PUBLISH accepted while there was no connection, it was never sent.
-    Queued(StoredPublish),
+    Queued(PublishRef<'a>),
     /// PUBLISH sent and not acknowledged by a PUBACK or PUBREC.
-    Publish(StoredPublish),
+    Publish(PublishRef<'a>),
     /// PUBREL sent and not acknowledged by a PUBCOMP.
     ///
     /// The message is not needed after the PUBREC, since it must not be sent again
@@ -191,20 +299,71 @@ pub enum Entry {
     Unsubscribe,
 }
 
-impl Entry {
+impl EntryRef<'_> {
     /// Returns the state of the entry.
     #[must_use]
     pub fn state(&self) -> EntryState {
         match self {
-            Entry::Reserved => EntryState::Reserved,
-            Entry::Queued(_) => EntryState::Queued,
-            Entry::Publish(publish) => match publish.qos {
-                StoredQos::AtLeastOnce => EntryState::PubAck,
-                StoredQos::ExactlyOnce => EntryState::PubRec,
-            },
-            Entry::PubRel => EntryState::PubComp,
-            Entry::Subscribe => EntryState::SubAck,
-            Entry::Unsubscribe => EntryState::UnsubAck,
+            EntryRef::Reserved => EntryState::Reserved,
+            EntryRef::Queued(_) => EntryState::Queued,
+            EntryRef::Publish(publish) => publish.qos.sent(),
+            EntryRef::PubRel => EntryState::PubComp,
+            EntryRef::Subscribe => EntryState::SubAck,
+            EntryRef::Unsubscribe => EntryState::UnsubAck,
+        }
+    }
+}
+
+/// Owned [`EntryRef`].
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// See [`EntryRef::Reserved`].
+    Reserved,
+    /// See [`EntryRef::Queued`].
+    Queued(StoredPublish),
+    /// See [`EntryRef::Publish`].
+    Publish(StoredPublish),
+    /// See [`EntryRef::PubRel`].
+    PubRel,
+    /// See [`EntryRef::Subscribe`].
+    Subscribe,
+    /// See [`EntryRef::Unsubscribe`].
+    Unsubscribe,
+}
+
+#[cfg(feature = "alloc")]
+impl Entry {
+    /// Returns the borrowed entry.
+    #[must_use]
+    pub fn as_entry_ref(&self) -> EntryRef<'_> {
+        match self {
+            Entry::Reserved => EntryRef::Reserved,
+            Entry::Queued(publish) => EntryRef::Queued(publish.as_publish_ref()),
+            Entry::Publish(publish) => EntryRef::Publish(publish.as_publish_ref()),
+            Entry::PubRel => EntryRef::PubRel,
+            Entry::Subscribe => EntryRef::Subscribe,
+            Entry::Unsubscribe => EntryRef::Unsubscribe,
+        }
+    }
+
+    /// Returns the state of the entry.
+    #[must_use]
+    pub fn state(&self) -> EntryState {
+        self.as_entry_ref().state()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl From<EntryRef<'_>> for Entry {
+    fn from(entry: EntryRef<'_>) -> Self {
+        match entry {
+            EntryRef::Reserved => Entry::Reserved,
+            EntryRef::Queued(publish) => Entry::Queued(publish.into()),
+            EntryRef::Publish(publish) => Entry::Publish(publish.into()),
+            EntryRef::PubRel => Entry::PubRel,
+            EntryRef::Subscribe => Entry::Subscribe,
+            EntryRef::Unsubscribe => Entry::Unsubscribe,
         }
     }
 }
@@ -248,7 +407,70 @@ pub enum StoredQos {
     ExactlyOnce,
 }
 
-/// Owned PUBLISH packet.
+impl StoredQos {
+    /// Returns what a PUBLISH that was sent is waiting for.
+    fn sent(self) -> EntryState {
+        match self {
+            StoredQos::AtLeastOnce => EntryState::PubAck,
+            StoredQos::ExactlyOnce => EntryState::PubRec,
+        }
+    }
+}
+
+/// PUBLISH packet to store, without the packet identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublishRef<'a> {
+    /// Topic of the message.
+    pub topic: &'a str,
+    /// Content of the message.
+    pub payload: &'a [u8],
+    /// QoS of the message.
+    pub qos: StoredQos,
+    /// Whether the retain flag is set.
+    pub retain: bool,
+}
+
+impl<'a> PublishRef<'a> {
+    /// Returns the packet to store, or [`None`] if it has QoS 0.
+    #[must_use]
+    pub fn new(publish: &PublishBuilder<'a>) -> Option<Self> {
+        let qos = match publish.publish_qos().level() {
+            Qos::AtMostOnce => return None,
+            Qos::AtLeastOnce => StoredQos::AtLeastOnce,
+            Qos::ExactlyOnce => StoredQos::ExactlyOnce,
+        };
+
+        Some(Self {
+            topic: publish.topic(),
+            payload: publish.payload(),
+            qos,
+            retain: publish.is_retain(),
+        })
+    }
+
+    /// Returns the packet to send the PUBLISH.
+    ///
+    /// The DUP flag must be set only if it was already sent [MQTT-3.3.1-1], with the original packet
+    /// identifier [MQTT-4.4.0-1].
+    #[must_use]
+    pub fn builder(&self, pkid: NonZero<u16>, dup: bool) -> PublishBuilder<'a> {
+        let qos = match self.qos {
+            StoredQos::AtLeastOnce => PublishQos::AtLeastOnce { pkid, dup },
+            StoredQos::ExactlyOnce => PublishQos::ExactlyOnce { pkid, dup },
+        };
+
+        let publish = PublishBuilder::new(self.topic, self.payload).qos(qos);
+
+        if self.retain {
+            publish.retain()
+        } else {
+            publish
+        }
+    }
+}
+
+/// Owned [`PublishRef`].
+#[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPublish {
     /// Topic of the message.
@@ -261,41 +483,35 @@ pub struct StoredPublish {
     pub retain: bool,
 }
 
+#[cfg(feature = "alloc")]
 impl StoredPublish {
-    /// Copies the packet, or returns [`None`] if it has QoS 0.
+    /// Returns the borrowed packet.
     #[must_use]
-    pub fn new(publish: &PublishBuilder<'_>) -> Option<Self> {
-        let qos = match publish.publish_qos().level() {
-            Qos::AtMostOnce => return None,
-            Qos::AtLeastOnce => StoredQos::AtLeastOnce,
-            Qos::ExactlyOnce => StoredQos::ExactlyOnce,
-        };
-
-        Some(Self {
-            topic: publish.topic().into(),
-            payload: publish.payload().into(),
-            qos,
-            retain: publish.is_retain(),
-        })
+    pub fn as_publish_ref(&self) -> PublishRef<'_> {
+        PublishRef {
+            topic: &self.topic,
+            payload: &self.payload,
+            qos: self.qos,
+            retain: self.retain,
+        }
     }
+}
 
-    /// Returns the packet to send the PUBLISH.
-    ///
-    /// The DUP flag must be set only if it was already sent [MQTT-3.3.1-1], with the original packet
-    /// identifier [MQTT-4.4.0-1].
-    #[must_use]
-    pub fn builder(&self, pkid: NonZero<u16>, dup: bool) -> PublishBuilder<'_> {
-        let qos = match self.qos {
-            StoredQos::AtLeastOnce => PublishQos::AtLeastOnce { pkid, dup },
-            StoredQos::ExactlyOnce => PublishQos::ExactlyOnce { pkid, dup },
-        };
+#[cfg(feature = "alloc")]
+impl From<PublishRef<'_>> for StoredPublish {
+    fn from(publish: PublishRef<'_>) -> Self {
+        let PublishRef {
+            topic,
+            payload,
+            qos,
+            retain,
+        } = publish;
 
-        let publish = PublishBuilder::new(&self.topic, &self.payload).qos(qos);
-
-        if self.retain {
-            publish.retain()
-        } else {
-            publish
+        Self {
+            topic: topic.into(),
+            payload: payload.into(),
+            qos,
+            retain,
         }
     }
 }
@@ -323,7 +539,7 @@ mod tests {
             let publish = PublishBuilder::new("a/b", b"payload").qos(first);
 
             for publish in [publish, publish.retain()] {
-                let stored = StoredPublish::new(&publish).unwrap();
+                let stored = PublishRef::new(&publish).unwrap();
 
                 assert_eq!(stored.builder(pkid, false), publish);
                 assert_eq!(stored.builder(pkid, true), publish.qos(again));
@@ -333,6 +549,6 @@ mod tests {
 
     #[test]
     fn qos0_is_not_stored() {
-        assert_eq!(StoredPublish::new(&PublishBuilder::new("a/b", b"")), None);
+        assert_eq!(PublishRef::new(&PublishBuilder::new("a/b", b"")), None);
     }
 }

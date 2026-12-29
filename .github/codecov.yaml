@@ -18,6 +18,7 @@ coverage:
 ignore:
   - "mcutt-sync/tests"
   - "mcutt-tokio/tests"
+  - "mcutt-embedded/tests"
   - "mcutt-test"
   - "e2e"
   - "mcutt-sync/benches"
@@ -54,6 +55,15 @@ component_management:
       paths:
         - mcutt-core/src/**
         - mcutt-core/src/*
+      statuses: # the core component has its own statuses
+        - type: project
+          target: auto
+        - type: patch
+    - component_id: "mcutt-embedded"
+      name: "mcutt-embedded"
+      paths:
+        - mcutt-embedded/src/**
+        - mcutt-embedded/src/*
       statuses: # the core component has its own statuses
         - type: project
           target: auto
