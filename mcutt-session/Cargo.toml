@@ -1,11 +1,11 @@
 [package]
 name = "mcutt-session"
-version = "0.1.0-init1"
+version.workspace = true
 categories.workspace = true
 edition.workspace = true
 keywords.workspace = true
 license.workspace = true
-readme.workspace = true
+readme = "README.md"
 repository.workspace = true
 rust-version.workspace = true
 description = "State of an MQTT connection, without I/O, shared by the mcutt clients"

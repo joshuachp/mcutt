@@ -1,6 +1,6 @@
 [package]
 name = "mcutt"
-version = "0.1.0-init1"
+version.workspace = true
 categories.workspace = true
 edition.workspace = true
 keywords.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "mcutt is a simple and transport agnostic MQTT v3.1 client library"
+description = "mcutt is a simple and transport agnostic MQTT client library"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -19,7 +19,7 @@ default = ["sync"]
 alloc = ["mcutt-core/alloc", "mcutt-packets/alloc", "dep:mcutt-store"]
 # Enable the std system features
 std = ["alloc", "mcutt-core/std", "mcutt-packets/std"]
-# Enables the std sync client using the std lib sockets
+# Enables the std sync client using the mio sockets
 sync = ["std", "dep:mcutt-sync"]
 # Enables the async client using the tokio sockets
 tokio = ["std", "dep:mcutt-tokio"]
@@ -32,3 +32,9 @@ mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 mcutt-store = { workspace = true, optional = true }
 mcutt-sync = { workspace = true, optional = true }
 mcutt-tokio = { workspace = true, optional = true }
+
+# Used by the examples in the crate documentation
+[dev-dependencies]
+rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+rustls-platform-verifier = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

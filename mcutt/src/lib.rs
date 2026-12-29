@@ -1,4 +1,215 @@
-//! MQTT client implementation.
+//! An MQTT client library, with a sync and an async client.
+//!
+//! The library is split in different crates, exported by this one:
+//!
+//! - [`mcutt_sync`]: the sync client, using the [mio](https://docs.rs/mio) sockets.
+//! - [`mcutt_tokio`]: the async client, using the [tokio](https://tokio.rs) sockets.
+//! - [`mcutt_store`]: storage of the packets waiting for an acknowledgement.
+//! - [`mcutt_packets`]: encoding and decoding of the MQTT packets.
+//! - [`mcutt_core`]: types and traits shared by the other crates.
+//!
+//! The two clients have the same API. Each one is enabled by a [feature](#feature-flags).
+//!
+//! [`mcutt_sync`]: https://docs.rs/mcutt-sync
+//! [`mcutt_tokio`]: https://docs.rs/mcutt-tokio
+//! [`mcutt_store`]: https://docs.rs/mcutt-store
+//!
+//! # Connecting to a broker
+//!
+//! The client is created by a builder, and then connected with the URL of the broker. Two choices are
+//! required, or it doesn't compile:
+//!
+//! - The store that keeps the packets until they are acknowledged. With a `MemoryStore` they are lost
+//!   when the application exits.
+//! - If the client uses [TLS](#tls), with `tls_config` or `without_tls`.
+//!
+//! The settings are kept by the client. When the connection is lost, call `connect` again: the messages
+//! with QoS 1 and 2 that were not acknowledged are sent again, unless it uses a clean session.
+//!
+//! The scheme of the URL selects the transport:
+//!
+//! | Scheme  | Transport | Default port |
+//! | ------- | --------- | ------------ |
+//! | `mqtt`  | TCP       | 1883         |
+//! | `mqtts` | TLS       | 8883         |
+//!
+//! The username and password of a URL are not sent by themselves, pass them to the builder:
+//!
+//! ```
+//! # #[cfg(feature = "sync")]
+//! # {
+//! use mcutt::mcutt_sync::{BrokerUrl, Client, MemoryStore};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let broker: BrokerUrl = "mqtt://user:pass@broker.example.com".parse()?;
+//!
+//! let mut builder = Client::builder("client-id")
+//!     .store(MemoryStore::new())
+//!     .without_tls();
+//!
+//! if let (Some(username), Some(password)) = (broker.username(), broker.password()) {
+//!     builder = builder.username_password(username, password);
+//! }
+//!
+//! let client = builder.build()?;
+//! # Ok(())
+//! # }
+//! # main().unwrap();
+//! # }
+//! ```
+//!
+//! # Examples
+//!
+//! Both examples subscribe to a topic, then print and acknowledge the messages received. The packets for
+//! the keep alive are sent only while waiting in `recv`, so call it continuously.
+//!
+//! ## Sync client
+//!
+//! It needs the `sync` feature, enabled by default.
+//!
+//! ```no_run
+//! # #[cfg(feature = "sync")]
+//! # {
+//! use mcutt::mcutt_packets::v3::packet::Packet;
+//! use mcutt::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
+//! use mcutt::mcutt_packets::v3::subscribe::topic::RequestedQos;
+//! use mcutt::mcutt_sync::{BrokerUrl, Client, MemoryStore, Receiver, Sender};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let broker: BrokerUrl = "mqtt://broker.example.com".parse()?;
+//!
+//!     let mut client = Client::builder("client-id")
+//!         .store(MemoryStore::new())
+//!         .without_tls()
+//!         .build()?;
+//!
+//!     let connack = client.connect(&broker)?.error_for_code()?;
+//!
+//!     // Otherwise the broker still has the subscriptions
+//!     if !connack.session_present() {
+//!         client.subscribe(&[SubscribeFilter {
+//!             topic: "sensors/temperature",
+//!             qos: RequestedQos::AtLeastOnce,
+//!         }])?;
+//!     }
+//!
+//!     loop {
+//!         let ack = match client.recv()? {
+//!             Packet::Publish(publish) => {
+//!                 println!("{}: {:?}", publish.topic(), publish.payload());
+//!
+//!                 publish.ack()
+//!             }
+//!             _ => None,
+//!         };
+//!
+//!         // Acknowledge the message once it's processed
+//!         if let Some(ack) = ack {
+//!             client.ack(ack)?;
+//!         }
+//!     }
+//! }
+//! # }
+//! ```
+//!
+//! ## Tokio client
+//!
+//! It needs the `tokio` feature. The runtime must have both the I/O and time drivers enabled.
+//!
+//! ```no_run
+//! # #[cfg(feature = "tokio")]
+//! # {
+//! use mcutt::mcutt_packets::v3::packet::Packet;
+//! use mcutt::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
+//! use mcutt::mcutt_packets::v3::subscribe::topic::RequestedQos;
+//! use mcutt::mcutt_tokio::{BrokerUrl, Client, MemoryStore, Receiver, Sender};
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let broker: BrokerUrl = "mqtt://broker.example.com".parse()?;
+//!
+//!     let mut client = Client::builder("client-id")
+//!         .store(MemoryStore::new())
+//!         .without_tls()
+//!         .build()?;
+//!
+//!     let connack = client.connect(&broker).await?.error_for_code()?;
+//!
+//!     // Otherwise the broker still has the subscriptions
+//!     if !connack.session_present() {
+//!         client
+//!             .subscribe(&[SubscribeFilter {
+//!                 topic: "sensors/temperature",
+//!                 qos: RequestedQos::AtLeastOnce,
+//!             }])
+//!             .await?;
+//!     }
+//!
+//!     loop {
+//!         let ack = match client.recv().await? {
+//!             Packet::Publish(publish) => {
+//!                 println!("{}: {:?}", publish.topic(), publish.payload());
+//!
+//!                 publish.ack()
+//!             }
+//!             _ => None,
+//!         };
+//!
+//!         // Acknowledge the message once it's processed
+//!         if let Some(ack) = ack {
+//!             client.ack(ack).await?;
+//!         }
+//!     }
+//! }
+//! # }
+//! ```
+//!
+//! # TLS
+//!
+//! Both clients support TLS using [rustls](https://docs.rs/rustls), with the `rustls` feature. The
+//! application creates the `ClientConfig` and enables a crypto provider in the features of `rustls`, for
+//! example `aws_lc_rs` or `ring`. This one uses the certificates of the system, with
+//! [rustls-platform-verifier](https://docs.rs/rustls-platform-verifier):
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "tokio", feature = "rustls"))]
+//! # {
+//! use std::sync::Arc;
+//!
+//! use mcutt::mcutt_tokio::rustls::ClientConfig;
+//! use mcutt::mcutt_tokio::{BrokerUrl, Client, MemoryStore};
+//! use rustls_platform_verifier::ConfigVerifierExt;
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let broker: BrokerUrl = "mqtts://broker.example.com".parse()?;
+//!     let config = Arc::new(ClientConfig::with_platform_verifier()?);
+//!
+//!     let mut client = Client::builder("client-id")
+//!         .store(MemoryStore::new())
+//!         .tls_config(config)
+//!         .build()?;
+//!
+//!     client.connect(&broker).await?.error_for_code()?;
+//!
+//!     Ok(())
+//! }
+//! # }
+//! ```
+//!
+//! The certificate of the broker must be valid for the host of the URL. An `mqtts` URL is an error for a
+//! client created with `without_tls`. An `mqtt` URL is **never encrypted**, even with `tls_config`.
+//!
+//! # Feature flags
+//!
+//! - `sync` _(default)_: Enables the sync client, using the [mio](https://docs.rs/mio) sockets.
+//! - `tokio`: Enables the async client, using the tokio sockets.
+//! - `rustls`: Enables the TLS connections of the clients. It needs `sync` or `tokio`.
+//! - `std`: Enables the features that need the standard library. It's enabled by both clients.
+//! - `alloc`: Enables the types that need an allocator, and the store of the packets. It's enabled by
+//!   `std`.
+//!
+//! Without `std` the crate is `no_std`: disable the default features to use only the packets.
 
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(not(feature = "std"), no_std)]

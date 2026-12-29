@@ -1,0 +1,43 @@
+# mcutt-sync
+
+[![Latest Version]][crates.io] [![docs.rs]][docs]
+
+[Latest Version]: https://img.shields.io/crates/v/mcutt-sync.svg
+[crates.io]: https://crates.io/crates/mcutt-sync
+[docs.rs]: https://img.shields.io/docsrs/mcutt-sync
+[docs]: https://docs.rs/mcutt-sync/latest/mcutt_sync/
+
+Sync MQTT client of the [`mcutt`][mcutt] library, using the [mio](https://docs.rs/mio) sockets.
+
+It's also available from the [`mcutt`][mcutt] crate, with the `sync` feature.
+
+## Features
+
+- QoS 0, 1 and 2, the application acknowledges the messages after processing them
+- Can be split to send and receive from different threads
+- Persistent sessions, the messages not acknowledged are sent again after a reconnection
+- Pluggable store for the messages not acknowledged, with one in memory included
+- Keep alive, and detection of dead connections
+- Explicit reconnection, with a helper for the backoff
+- TLS using [rustls](https://docs.rs/rustls), with the `rustls` feature
+- Will message, username and password
+- Limits for the messages in flight and for the size of the packets
+
+See the [main README][support] for the supported versions of the protocol.
+
+## Links
+
+- [Documentation of this crate][docs]
+- [Documentation of `mcutt`](https://docs.rs/mcutt/latest/mcutt/)
+- [Repository][mcutt]
+
+[mcutt]: https://github.com/joshuachp/mcutt
+[support]: https://github.com/joshuachp/mcutt#support
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0][apache] or the [MIT license][mit], at your
+option.
+
+[apache]: https://github.com/joshuachp/mcutt/blob/main/LICENSE-APACHE
+[mit]: https://github.com/joshuachp/mcutt/blob/main/LICENSE-MIT

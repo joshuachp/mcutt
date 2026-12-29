@@ -1,81 +1,61 @@
 # mcutt
 
-## Specification
+[![Build Status]][actions] [![Latest Version]][crates.io] [![docs.rs]][docs]
+[![Code coverage]][codecov]
 
-You can find the specification at the following link:
-[mqtt-v3.1.1](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html).
+[Build Status]: https://img.shields.io/github/actions/workflow/status/joshuachp/mcutt/ci.yaml?branch=main
+[actions]: https://github.com/joshuachp/mcutt/actions/workflows/ci.yaml?query=branch%3Amain
+[Latest Version]: https://img.shields.io/crates/v/mcutt.svg
+[crates.io]: https://crates.io/crates/mcutt
+[docs.rs]: https://img.shields.io/docsrs/mcutt
+[docs]: https://docs.rs/mcutt/latest/mcutt/
+[Code coverage]: https://codecov.io/gh/joshuachp/mcutt/branch/main/graph/badge.svg
+[codecov]: https://codecov.io/gh/joshuachp/mcutt
 
-## Usage
+An MQTT client library for Rust. It has a sync client, that uses [mio](https://docs.rs/mio), and an async
+one that uses [tokio](https://tokio.rs). They share the same API.
 
-There are two clients with the same API: `mcutt-sync`, that uses the sockets of the standard library,
-and `mcutt-tokio`. The client is created by a builder, and then connected with the URL of the broker:
+## Features
 
-```rust
-use std::time::Duration;
+- Sync and tokio clients, that can be split to send and receive from different threads or tasks
+- QoS 0, 1 and 2, the application acknowledges the messages after processing them
+- Persistent sessions, the messages not acknowledged are sent again after a reconnection
+- Pluggable store for the messages not acknowledged, with one in memory included
+- Keep alive, and detection of dead connections
+- Explicit reconnection, with a helper for the backoff
+- TLS using [rustls](https://docs.rs/rustls)
+- Will message, username and password
+- Limits for the messages in flight and for the size of the packets
 
-use mcutt_tokio::{BrokerUrl, Client, MemoryStore};
+## Support
 
-let broker: BrokerUrl = "mqtt://broker.example.com".parse()?;
+| Support                      | Status    |
+| ---------------------------- | --------- |
+| [MQTT v3.1.1][specification] | Supported |
+| MQTT v5                      | Planned   |
+| TCP                          | Supported |
+| TLS                          | Supported |
+| WebSocket                    | Planned   |
+| Proxy                        | Planned   |
+| `no_std` packets             | Supported |
+| `no_std` client              | Planned   |
 
-let mut client = Client::builder("client-id")
-    .store(MemoryStore::new())
-    .without_tls()
-    .timeout(Duration::from_secs(10))
-    .build()?;
+[specification]: https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html
 
-client.connect(&broker).await?.error_for_code()?;
-```
+## Documentation
 
-Two choices are required, or it doesn't compile:
+The full documentation is on [docs.rs][docs], with the examples of each client, how to use TLS and the
+Cargo features.
 
-- The store that keeps the packets until they are acknowledged. With a `MemoryStore` they are lost
-  when the application exits.
-- If the client uses TLS, with `tls_config` or `without_tls`.
+There are also complete examples to run, that reconnect when the connection is lost:
 
-The settings are kept by the client. When the connection is lost, call `connect` again.
+- [Sync client](https://github.com/joshuachp/mcutt/tree/main/mcutt-sync/examples)
+- [Tokio client](https://github.com/joshuachp/mcutt/tree/main/mcutt-tokio/examples)
 
-| Scheme  | Transport | Default port |
-| ------- | --------- | ------------ |
-| `mqtt`  | TCP       | 1883         |
-| `mqtts` | TLS       | 8883         |
+## License
 
-The username and password of a URL are not sent by themselves, pass them to the builder:
+Licensed under either of the [Apache License, Version 2.0][apache] or the [MIT license][mit], at your
+option.
 
-```rust
-let broker: BrokerUrl = "mqtts://user:pass@broker.example.com".parse()?;
-let mut builder = Client::builder("client-id")
-    .store(MemoryStore::new())
-    .tls_config(config);
-
-if let (Some(username), Some(password)) = (broker.username(), broker.password()) {
-    builder = builder.username_password(username, password);
-}
-```
-
-## TLS
-
-Both clients support TLS using [rustls](https://docs.rs/rustls), with the `rustls` feature. The
-application creates the `ClientConfig` and enables a crypto provider in the features of `rustls`, for
-example `aws_lc_rs` or `ring`. This one uses the certificates of the system, with
-[rustls-platform-verifier](https://docs.rs/rustls-platform-verifier):
-
-```rust
-use std::sync::Arc;
-
-use mcutt_tokio::rustls::ClientConfig;
-use mcutt_tokio::{BrokerUrl, Client, MemoryStore};
-use rustls_platform_verifier::ConfigVerifierExt;
-
-let broker: BrokerUrl = "mqtts://broker.example.com".parse()?;
-let config = Arc::new(ClientConfig::with_platform_verifier()?);
-
-let mut client = Client::builder("client-id")
-    .store(MemoryStore::new())
-    .tls_config(config)
-    .build()?;
-
-client.connect(&broker).await?.error_for_code()?;
-```
-
-The certificate of the broker must be valid for the host of the URL. An `mqtts` URL is an error for a
-client created with `without_tls`. An `mqtt` URL is never encrypted, even with `tls_config`.
+[apache]: https://github.com/joshuachp/mcutt/blob/main/LICENSE-APACHE
+[mit]: https://github.com/joshuachp/mcutt/blob/main/LICENSE-MIT
