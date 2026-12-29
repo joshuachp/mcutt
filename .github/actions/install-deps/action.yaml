@@ -10,8 +10,10 @@ runs:
     - name: Install Linux (Ubuntu) system dependencies
       if: ${{ startsWith(inputs.for-image, 'ubuntu-') }}
       shell: bash
+      # libclang is for the bindgen feature
       run: |
-        echo "nothing to install"
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends libclang-dev
     - name: Install MacOS system dependencies
       if: ${{ startsWith(inputs.for-image, 'macos-') }}
       shell: bash

@@ -8,7 +8,9 @@ use std::time::Duration;
 use mcutt_tokio::mcutt_core::bytes::ErrorKind;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_tokio::mcutt_store::{Entry, EntryState, MemoryStore, Store, StoredPublish, StoredQos};
+use mcutt_tokio::mcutt_store::{
+    Entry, EntryState, MemoryStore, SqliteStore, Store, StoredPublish, StoredQos,
+};
 use mcutt_tokio::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 
@@ -392,5 +394,41 @@ fn publish_after_sending_again_many_big_packets() {
         assert_big_resent(&mut peer, &pkids);
         assert_eq!(peer.expect_packet("PUBLISH").publish().topic, b"next");
         publish.await.unwrap();
+    });
+}
+
+/// The packets in a database are sent again after the application restarts.
+#[test]
+fn resend_after_a_restart_with_sqlite() {
+    timed(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcutt.db");
+
+        let store = SqliteStore::open(&path).unwrap();
+        let (_broker, mut client, mut peer) = resume(store, false).await;
+
+        let first = send_publish(&client, b"first", qos1).await;
+        let released = send_publish(&client, b"released", qos2).await;
+        let second = send_publish(&client, b"second", qos2).await;
+        peer.send(&pubrec(released.get()));
+        assert!(matches!(client.recv().await.unwrap(), Packet::PubRec(_)));
+
+        // Without closing the connection or returning the store
+        drop(client);
+
+        let store = SqliteStore::open(&path).unwrap();
+        let (_broker, mut client, mut peer) = resume(store, true).await;
+
+        // The packets are sent again while receiving
+        assert!(tokio::time::timeout(SHORT, client.recv()).await.is_err());
+
+        assert_eq!(peer.expect_packet("PUBREL").pkid(), released.get());
+        assert_resent(&mut peer, first, 1, b"first");
+        assert_resent(&mut peer, second, 2, b"second");
+
+        peer.send(&puback(first.get()));
+        assert!(matches!(client.recv().await.unwrap(), Packet::PubAck(_)));
+
+        assert_eq!(client.into_store().unacked().unwrap(), [second, released]);
     });
 }

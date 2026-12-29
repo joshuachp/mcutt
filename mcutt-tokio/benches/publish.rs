@@ -16,10 +16,10 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use mcutt_tokio::mcutt_packets::v3::Qos;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_tokio::{Client, Options, Receiver, Sender};
+use mcutt_tokio::{Options, Receiver, Sender};
 use tokio::task::JoinSet;
 
-use self::common::{PAYLOADS, bench_async, connect, disconnect, runtime};
+use self::common::{PAYLOADS, bench_async, connect, disconnect, publish_acked, runtime};
 
 mod common;
 
@@ -69,31 +69,6 @@ fn payload(c: &mut Criterion) {
     disconnect(&rt, &client);
 }
 
-/// Publishes a message and waits until it's completely acknowledged.
-async fn publish_acked(client: &mut Client, qos: Qos) {
-    let pkid = client.reserve_pkid().unwrap();
-    let qos = match qos {
-        Qos::AtMostOnce => unreachable!("it's never acknowledged"),
-        Qos::AtLeastOnce => PublishQos::AtLeastOnce { pkid, dup: false },
-        Qos::ExactlyOnce => PublishQos::ExactlyOnce { pkid, dup: false },
-    };
-
-    client.publish(black_box(message()).qos(qos)).await.unwrap();
-
-    loop {
-        let acked = match client.recv().await.unwrap() {
-            Packet::PubAck(ack) => ack.pkid().read(),
-            Packet::PubComp(comp) => comp.pkid().read(),
-            // The client responds to the PUBREC
-            _ => continue,
-        };
-
-        assert_eq!(acked, pkid);
-
-        return;
-    }
-}
-
 fn round_trip(c: &mut Criterion) {
     let rt = runtime();
     let mut client = rt.block_on(connect(CLIENT_ID, Options::new())).unwrap();
@@ -105,7 +80,7 @@ fn round_trip(c: &mut Criterion) {
         group.bench_function(name, |b| {
             bench_async(b, &rt, async |iters| {
                 for _ in 0..iters {
-                    publish_acked(&mut client, qos).await;
+                    publish_acked(&mut client, message(), qos).await;
                 }
             });
         });

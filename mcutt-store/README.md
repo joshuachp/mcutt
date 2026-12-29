@@ -9,14 +9,19 @@
 
 Storage of the MQTT packets waiting for an acknowledgement, for the clients of [`mcutt`][mcutt].
 
-Use it to write a store that keeps the packets when the application restarts. Otherwise, the
-[`mcutt`][mcutt] crate is enough.
+Use it to write a custom store. Otherwise, the [`mcutt`][mcutt] crate is enough, it has the features to
+enable the stores of this one.
 
 ## Features
 
 - `Store` trait, to implement a custom storage
 - `MemoryStore`, that keeps the packets in memory
-- `no_std` with an allocator
+- `SqliteStore`, that keeps the packets in an SQLite database when the application restarts, with the
+  `sqlite` feature
+- `no_std` with an allocator, without the `sqlite` feature
+
+The `sqlite` feature links the SQLite of the system, version 3.45.3 or later. Enable `vendored` to
+compile it from source, and `bindgen` to generate its bindings while building.
 
 See the [main README][support] for the supported versions of the protocol.
 

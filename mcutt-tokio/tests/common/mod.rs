@@ -12,7 +12,7 @@ use mcutt_tokio::mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::PublishAck;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_tokio::mcutt_store::MemoryStore;
+use mcutt_tokio::mcutt_store::{MemoryStore, Store};
 use mcutt_tokio::{BrokerUrl, ClientBuilder, NeedsStore, Options, Receiver, Sender, TlsChosen};
 
 pub use mcutt_test::*;
@@ -66,10 +66,10 @@ pub async fn connected(builder: Builder) -> (MockBroker, Client, MockPeer, RawPa
     connected_with(builder.store(MemoryStore::new()), false).await
 }
 
-async fn connected_with(
-    builder: ClientBuilder<MemoryStore, TlsChosen>,
+async fn connected_with<T: Store + Send>(
+    builder: ClientBuilder<T, TlsChosen>,
     session_present: bool,
-) -> (MockBroker, Client, MockPeer, RawPacket) {
+) -> (MockBroker, mcutt_tokio::Client<T>, MockPeer, RawPacket) {
     let broker = MockBroker::new();
     let accept = broker.accept_later(connack(session_present, 0));
 
@@ -111,16 +111,19 @@ pub async fn default_client() -> (MockBroker, Client, MockPeer) {
 pub const CLIENT_ID: &str = "mcutt-test";
 
 /// Connects a new client with the store of a previous one, without a clean session.
-pub async fn resume(store: MemoryStore, session_present: bool) -> (MockBroker, Client, MockPeer) {
+pub async fn resume<T: Store + Send>(
+    store: T,
+    session_present: bool,
+) -> (MockBroker, mcutt_tokio::Client<T>, MockPeer) {
     connect_with_store(store, builder(), session_present).await
 }
 
 /// Connects a new client with the store of a previous one.
-pub async fn connect_with_store(
-    store: MemoryStore,
+pub async fn connect_with_store<T: Store + Send>(
+    store: T,
     builder: Builder,
     session_present: bool,
-) -> (MockBroker, Client, MockPeer) {
+) -> (MockBroker, mcutt_tokio::Client<T>, MockPeer) {
     let (broker, client, peer, _connect) =
         connected_with(builder.store(store), session_present).await;
 

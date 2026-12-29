@@ -17,9 +17,9 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use mcutt_sync::mcutt_packets::v3::Qos;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_sync::{Client, Options, Receiver, Sender};
+use mcutt_sync::{Options, Receiver, Sender};
 
-use self::common::{PAYLOADS, connect, disconnect};
+use self::common::{PAYLOADS, connect, disconnect, publish_acked};
 
 mod common;
 
@@ -59,31 +59,6 @@ fn payload(c: &mut Criterion) {
     disconnect(&client);
 }
 
-/// Publishes a message and waits until it's completely acknowledged.
-fn publish_acked(client: &mut Client, qos: Qos) {
-    let pkid = client.reserve_pkid().unwrap();
-    let qos = match qos {
-        Qos::AtMostOnce => unreachable!("it's never acknowledged"),
-        Qos::AtLeastOnce => PublishQos::AtLeastOnce { pkid, dup: false },
-        Qos::ExactlyOnce => PublishQos::ExactlyOnce { pkid, dup: false },
-    };
-
-    client.publish(black_box(message()).qos(qos)).unwrap();
-
-    loop {
-        let acked = match client.recv().unwrap() {
-            Packet::PubAck(ack) => ack.pkid().read(),
-            Packet::PubComp(comp) => comp.pkid().read(),
-            // The client responds to the PUBREC
-            _ => continue,
-        };
-
-        assert_eq!(acked, pkid);
-
-        return;
-    }
-}
-
 fn round_trip(c: &mut Criterion) {
     let mut client = connect(CLIENT_ID, Options::new()).unwrap();
 
@@ -92,7 +67,7 @@ fn round_trip(c: &mut Criterion) {
 
     for (name, qos) in [("qos1", Qos::AtLeastOnce), ("qos2", Qos::ExactlyOnce)] {
         group.bench_function(name, |b| {
-            b.iter(|| publish_acked(&mut client, qos));
+            b.iter(|| publish_acked(&mut client, message(), qos));
         });
     }
 

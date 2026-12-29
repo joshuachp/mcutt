@@ -20,7 +20,7 @@ one that uses [tokio](https://tokio.rs). They share the same API.
 - Sync and tokio clients, that can be split to send and receive from different threads or tasks
 - QoS 0, 1 and 2, the application acknowledges the messages after processing them
 - Persistent sessions, the messages not acknowledged are sent again after a reconnection
-- Pluggable store for the messages not acknowledged, with one in memory included
+- Pluggable store for the messages not acknowledged, in memory or in an SQLite database
 - Keep alive, and detection of dead connections
 - Explicit reconnection, with a helper for the backoff
 - TLS using [rustls](https://docs.rs/rustls)

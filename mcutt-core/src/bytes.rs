@@ -2,6 +2,7 @@
 
 /// Error information
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// Value is out of range.
     OutOfRange,
@@ -17,6 +18,8 @@ pub enum ErrorKind {
     PacketTooBig,
     /// The connection is closed.
     Closed,
+    /// The store of the packets failed.
+    Store,
     #[cfg(feature = "std")]
     /// Std io error
     StdIo(std::io::ErrorKind),
@@ -32,6 +35,7 @@ impl core::fmt::Display for ErrorKind {
             ErrorKind::MaxInflight => write!(f, "too many packets in flight"),
             ErrorKind::PacketTooBig => write!(f, "packet is too big"),
             ErrorKind::Closed => write!(f, "closed"),
+            ErrorKind::Store => write!(f, "store failed"),
             #[cfg(feature = "std")]
             ErrorKind::StdIo(kind) => write!(f, "{kind}"),
         }
