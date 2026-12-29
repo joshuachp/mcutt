@@ -317,7 +317,7 @@ mod tests {
 
     use crate::v3::common::fixed::TypeFlags;
     use crate::v3::publish::builder::PublishQos;
-    use mcutt_core::test_utils::{Hexdump, insta_snapshots};
+    use mcutt_test::snapshot::{Hexdump, insta_snapshots};
 
     use super::*;
 

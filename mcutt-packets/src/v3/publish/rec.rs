@@ -91,7 +91,7 @@ impl<'a> Decode<'a> for PubRec<'a> {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use mcutt_core::test_utils::{Hexdump, insta_snapshots};
+    use mcutt_test::snapshot::{Hexdump, insta_snapshots};
 
     use super::*;
 

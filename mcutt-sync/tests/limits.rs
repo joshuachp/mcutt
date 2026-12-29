@@ -6,13 +6,12 @@ use std::num::NonZero;
 use std::time::{Duration, Instant};
 
 use mcutt_sync::mcutt_core::bytes::ErrorKind;
-use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_sync::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_sync::mcutt_store::{EntryState, MemoryStore, Store};
-use mcutt_sync::{Connection, Options, Receiver, Sender};
+use mcutt_sync::{Options, Receiver, Sender};
 use pretty_assertions::assert_eq;
 
 use self::common::*;
@@ -88,12 +87,11 @@ fn resent_packets_are_in_flight() {
         let first = send_publish(&client, &[0x42; 100], qos1);
         let second = send_publish(&client, &[0x42; 100], qos1);
 
-        let (_broker, mut client, mut peer) = connect_with_options(
+        let (_broker, mut client, mut peer) = connect_with_store(
             client.into_store(),
-            ConnectBuilder::create(CLIENT_ID).unwrap(),
-            true,
             // Also smaller than the packets
-            max_inflight(1).max_send_size(30),
+            builder().options(max_inflight(1).max_send_size(30)),
+            true,
         );
         let next = client.reserve_pkid().unwrap();
         let publish = PublishBuilder::new("a/b", b"next").qos(qos1(next));
@@ -329,21 +327,14 @@ fn max_send_size() {
 #[test]
 fn max_send_size_for_the_connect() {
     timed(|| {
-        let broker = MockBroker::new();
         let options = Options::new().max_send_size(20);
-        let mut client = Connection::create_with_options(
-            broker.addr(),
-            CONN_TIMEOUT,
-            MemoryStore::new(),
-            options,
-        )
-        .unwrap();
-        let mut peer = broker.accept();
+        let err = builder()
+            .store(MemoryStore::new())
+            .options(options)
+            .build()
+            .unwrap_err();
 
-        let connect = ConnectBuilder::create(CLIENT_ID).unwrap();
-        let err = client.connect(connect).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PacketTooBig);
-        peer.assert_no_packet(SHORT);
     });
 }
 
@@ -417,21 +408,10 @@ fn max_receive_size_skips_a_publish() {
 #[test]
 fn big_publish_before_the_connack_is_rejected() {
     timed(|| {
-        let broker = MockBroker::new();
-        let options = Options::new().max_receive_size(100);
-        let mut client = Connection::create_with_options(
-            broker.addr(),
-            CONN_TIMEOUT,
-            MemoryStore::new(),
-            options,
-        )
-        .unwrap();
-        let mut peer = broker.accept();
-        peer.send(&publish_qos0("a/b", &[0x42; 200]));
+        let builder = builder().options(Options::new().max_receive_size(100));
+        let (res, mut peer) = connect_answered(builder, publish_qos0("a/b", &[0x42; 200]));
 
-        let connect = ConnectBuilder::create(CLIENT_ID).unwrap();
-        assert!(client.connect(connect).is_err());
-        peer.expect_packet("CONNECT");
+        assert!(res.is_err());
         peer.assert_closed();
     });
 }
@@ -440,10 +420,11 @@ fn big_publish_before_the_connack_is_rejected() {
 #[test]
 fn max_receive_size_too_small() {
     timed(|| {
-        let broker = MockBroker::new();
         let options = Options::new().max_receive_size(4);
-        let store = MemoryStore::new();
-        let err = Connection::create_with_options(broker.addr(), CONN_TIMEOUT, store, options)
+        let err = builder()
+            .store(MemoryStore::new())
+            .options(options)
+            .build()
             .unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::Invalid);

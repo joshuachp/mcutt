@@ -8,7 +8,6 @@ use std::time::Duration;
 use mcutt_tokio::mcutt_core::bytes::ErrorKind;
 use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
 use mcutt_tokio::mcutt_packets::v3::connect::ack::ConnAck;
-use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
@@ -27,17 +26,13 @@ const FILTER: SubscribeFilter<'_> = SubscribeFilter {
     qos: RequestedQos::AtLeastOnce,
 };
 
-fn persistent() -> ConnectBuilder<'static> {
-    ConnectBuilder::create(CLIENT_ID).unwrap()
-}
-
 /// Connects a client without a clean session.
 async fn persistent_client(max_inflight: u16) -> (MockBroker, Client, MockPeer) {
     let options = Options::new()
         .max_inflight(NonZero::new(max_inflight).unwrap())
         .max_send_size(2 * BIG);
 
-    connect_with_options(MemoryStore::new(), persistent(), false, options).await
+    connect_with_store(MemoryStore::new(), builder().options(options), false).await
 }
 
 /// The broker closes the connection.
@@ -52,38 +47,20 @@ async fn lose<R: Receiver>(client: &mut R, peer: MockPeer) {
 
 /// Reconnects the client or its reader, the broker accepts it.
 macro_rules! reconnect {
-    ($broker:expr, $client:expr, $connect:expr, $session_present:expr) => {{
+    ($broker:expr, $client:expr, $session_present:expr) => {{
         let accept = $broker.accept_later(connack($session_present, 0));
 
-        let connack: ConnAck = $client
-            .reconnect($broker.addr(), CONN_TIMEOUT, $connect)
-            .await
-            .unwrap();
+        let connack: ConnAck = $client.connect(&url(&$broker)).await.unwrap();
         assert!(connack.return_code().is_accepted());
         assert_eq!(connack.session_present(), $session_present);
 
         let mut peer = accept.join().unwrap().0;
-        // The packets stored are written while receiving, or by `reconnect` itself
+        // The packets stored are written while receiving, or by `connect` itself
         peer.send(&pingresp());
         assert!(matches!($client.recv().await.unwrap(), Packet::PingResp(_)));
 
         peer
     }};
-}
-
-/// Publishes with a new packet identifier.
-async fn publish<S: Sender + Sync>(
-    sender: &S,
-    payload: &[u8],
-    qos: fn(NonZero<u16>) -> PublishQos,
-) -> NonZero<u16> {
-    let pkid = sender.reserve_pkid().unwrap();
-    sender
-        .publish(PublishBuilder::new("a/b", payload).qos(qos(pkid)))
-        .await
-        .unwrap();
-
-    pkid
 }
 
 /// Publishes with a new packet identifier when there are too many in flight.
@@ -121,9 +98,9 @@ fn connection_reconnects_many_times() {
 
         for _ in 0..5 {
             lose(&mut client, peer).await;
-            peer = reconnect!(broker, client, persistent(), true);
+            peer = reconnect!(broker, client, true);
 
-            let pkid = publish(&client, b"sent", qos1).await;
+            let pkid = send_publish(&client, b"sent", qos1).await;
             assert_publish(&mut peer, pkid, false, b"sent");
             acknowledge(&mut client, &mut peer, pkid).await;
 
@@ -148,10 +125,10 @@ fn writers_are_valid_after_reconnecting() {
         let writers = [writer.clone(), writer];
 
         lose(&mut reader, peer).await;
-        let mut peer = reconnect!(broker, reader, persistent(), false);
+        let mut peer = reconnect!(broker, reader, false);
 
         for writer in &writers {
-            let pkid = publish(writer, b"payload", qos1).await;
+            let pkid = send_publish(writer, b"payload", qos1).await;
             assert_publish(&mut peer, pkid, false, b"payload");
             acknowledge(&mut reader, &mut peer, pkid).await;
 
@@ -171,9 +148,9 @@ fn packets_are_sent_in_order() {
     timed(|| async move {
         let (broker, mut client, mut peer) = persistent_client(64).await;
 
-        let first = publish(&client, b"first", qos1).await;
-        let released = publish(&client, b"released", qos2).await;
-        let second = publish(&client, b"second", qos2).await;
+        let first = send_publish(&client, b"first", qos1).await;
+        let released = send_publish(&client, b"released", qos2).await;
+        let second = send_publish(&client, b"second", qos2).await;
         for _ in 0..3 {
             peer.expect_packet("PUBLISH");
         }
@@ -183,11 +160,11 @@ fn packets_are_sent_in_order() {
         client.subscribe(&[FILTER]).await.unwrap();
 
         lose(&mut client, peer).await;
-        let third = publish(&client, b"third", qos2).await;
-        let fourth = publish(&client, b"fourth", qos1).await;
+        let third = send_publish(&client, b"third", qos2).await;
+        let fourth = send_publish(&client, b"fourth", qos1).await;
 
         for dup in [false, true, true] {
-            let mut peer = reconnect!(broker, client, persistent(), true);
+            let mut peer = reconnect!(broker, client, true);
 
             assert_eq!(peer.expect_packet("PUBREL").pkid(), released.get());
             assert_publish(&mut peer, first, true, b"first");
@@ -195,7 +172,7 @@ fn packets_are_sent_in_order() {
             assert_publish(&mut peer, third, dup, b"third");
             assert_publish(&mut peer, fourth, dup, b"fourth");
 
-            let new = publish(&client, b"new", qos1).await;
+            let new = send_publish(&client, b"new", qos1).await;
             assert_publish(&mut peer, new, false, b"new");
             acknowledge(&mut client, &mut peer, new).await;
             peer.assert_no_packet(SHORT);
@@ -211,7 +188,7 @@ fn sending_while_the_connection_is_lost() {
         let (broker, mut client, mut peer) = persistent_client(64).await;
         peer.send(&publish_qos1("a/b", 1, false, b"payload"));
         let (_, _, ack) = recv_publish(&mut client).await;
-        let sent = publish(&client, b"sent", qos1).await;
+        let sent = send_publish(&client, b"sent", qos1).await;
         peer.shutdown();
         // The PUBLISH was not acknowledged, so it can't receive. Sending detects the lost connection
         let mut lost = false;
@@ -249,13 +226,13 @@ fn sending_while_the_connection_is_lost() {
             .publish(PublishBuilder::new("a/b", b"sent").qos(again))
             .await
             .unwrap();
-        let queued = publish(&client, b"queued", qos1).await;
+        let queued = send_publish(&client, b"queued", qos1).await;
         // It can't be used for another message
         let other = PublishBuilder::new("a/b", b"other").qos(qos1(queued));
         assert!(client.publish(other).await.is_err());
         assert!(client.release_pkid(queued).is_err());
 
-        let mut peer = reconnect!(broker, client, persistent(), true);
+        let mut peer = reconnect!(broker, client, true);
         assert_publish(&mut peer, sent, true, b"sent");
         assert_publish(&mut peer, queued, false, b"queued");
         peer.assert_no_packet(SHORT);
@@ -269,7 +246,7 @@ fn publish_after_the_reader_is_dropped() {
         let (_broker, client, peer) = persistent_client(1).await;
         let (mut reader, writer) = client.split();
         lose(&mut reader, peer).await;
-        let stored = publish(&writer, b"payload", qos1).await;
+        let stored = send_publish(&writer, b"payload", qos1).await;
         drop(reader);
 
         let pkid = writer.reserve_pkid().unwrap();
@@ -293,21 +270,21 @@ fn max_inflight_with_the_session() {
         let (mut reader, writer) = client.split();
 
         for _ in 0..3 {
-            let sent = publish(&writer, b"sent", qos1).await;
+            let sent = send_publish(&writer, b"sent", qos1).await;
             assert_publish(&mut peer, sent, false, b"sent");
             lose(&mut reader, peer).await;
-            let queued = publish(&writer, b"queued", qos1).await;
+            let queued = send_publish(&writer, b"queued", qos1).await;
             // It doesn't wait, nothing can be acknowledged
             assert_max_inflight(&writer).await;
 
-            peer = reconnect!(broker, reader, persistent(), true);
+            peer = reconnect!(broker, reader, true);
             assert_publish(&mut peer, sent, true, b"sent");
             assert_publish(&mut peer, queued, false, b"queued");
 
             // It waits again
             let waiting = {
                 let writer = writer.clone();
-                tokio::spawn(async move { publish(&writer, b"waiting", qos1).await })
+                tokio::spawn(async move { send_publish(&writer, b"waiting", qos1).await })
             };
             peer.assert_no_packet(SHORT);
             assert!(!waiting.is_finished());
@@ -328,24 +305,25 @@ fn max_inflight_with_the_session() {
 #[test]
 fn max_inflight_with_a_clean_session() {
     timed(|| async move {
-        let (broker, mut client, mut peer) = persistent_client(3).await;
+        let options = Options::new().max_inflight(NonZero::new(3).unwrap());
+        let (broker, mut client, mut peer) = client_with(options).await;
 
         for _ in 0..3 {
             for qos in [qos1, qos2] {
-                publish(&client, b"sent", qos).await;
+                send_publish(&client, b"sent", qos).await;
                 peer.expect_packet("PUBLISH");
             }
             lose(&mut client, peer).await;
-            let queued = publish(&client, b"queued", qos1).await;
+            let queued = send_publish(&client, b"queued", qos1).await;
             assert_max_inflight(&client).await;
 
-            peer = reconnect!(broker, client, persistent().clean_session(), false);
+            peer = reconnect!(broker, client, false);
             assert_publish(&mut peer, queued, false, b"queued");
             peer.assert_no_packet(SHORT);
 
             let mut pkids = vec![queued];
             for _ in 0..2 {
-                pkids.push(publish(&client, b"payload", qos1).await);
+                pkids.push(send_publish(&client, b"payload", qos1).await);
                 peer.expect_packet("PUBLISH");
             }
             assert_max_inflight(&client).await;
@@ -357,124 +335,141 @@ fn max_inflight_with_a_clean_session() {
     });
 }
 
-/// The packets over the limit are counted also if they are discarded later.
+/// The packets of the store over the limit are counted.
 #[test]
 fn max_inflight_over_the_limit() {
-    for clean in [false, true] {
-        timed(move || async move {
-            let (_broker, client, _peer) = persistent_client(3).await;
-            for _ in 0..3 {
-                publish(&client, b"payload", qos1).await;
-            }
-            let options = Options::new().max_inflight(NonZero::new(1).unwrap());
-            let (broker, mut client, mut peer) =
-                connect_with_options(client.into_store(), persistent(), true, options).await;
-            recv_ping(&mut client, &mut peer).await;
-            let pkids: [_; 3] = std::array::from_fn(|_| peer.expect_packet("PUBLISH").pkid());
-            lose(&mut client, peer).await;
+    timed(move || async move {
+        let (_broker, client, _peer) = persistent_client(3).await;
+        for _ in 0..3 {
+            send_publish(&client, b"payload", qos1).await;
+        }
+        let options = Options::new().max_inflight(NonZero::new(1).unwrap());
+        let (broker, mut client, mut peer) =
+            connect_with_store(client.into_store(), builder().options(options), true).await;
+        recv_ping(&mut client, &mut peer).await;
+        let pkids: [_; 3] = std::array::from_fn(|_| peer.expect_packet("PUBLISH").pkid());
+        lose(&mut client, peer).await;
+        assert_max_inflight(&client).await;
+
+        let mut peer = reconnect!(broker, client, true);
+        for pkid in pkids {
+            assert_eq!(peer.expect_packet("PUBLISH").pkid(), pkid);
             assert_max_inflight(&client).await;
+            acknowledge(&mut client, &mut peer, NonZero::new(pkid).unwrap()).await;
+        }
 
-            let mut peer = if clean {
-                reconnect!(broker, client, persistent().clean_session(), false)
-            } else {
-                let mut peer = reconnect!(broker, client, persistent(), true);
-                for pkid in pkids {
-                    assert_eq!(peer.expect_packet("PUBLISH").pkid(), pkid);
-                    assert_max_inflight(&client).await;
-                    acknowledge(&mut client, &mut peer, NonZero::new(pkid).unwrap()).await;
-                }
-
-                peer
-            };
-
-            publish(&client, b"payload", qos1).await;
-            peer.expect_packet("PUBLISH");
-            assert_max_inflight(&client).await;
-        });
-    }
+        send_publish(&client, b"payload", qos1).await;
+        peer.expect_packet("PUBLISH");
+        assert_max_inflight(&client).await;
+    });
 }
 
+/// The packets over the limit are counted also if they are discarded later.
 #[test]
-fn reconnect_can_fail_many_times() {
-    timed(|| async move {
-        let (broker, mut client, peer) = persistent_client(64).await;
-        lose(&mut client, peer).await;
-        let first = publish(&client, b"first", qos1).await;
+fn max_inflight_over_the_limit_with_a_clean_session() {
+    timed(move || async move {
+        let (_broker, client, _peer) = persistent_client(3).await;
+        for _ in 0..3 {
+            send_publish(&client, b"payload", qos1).await;
+        }
 
-        // Nothing is listening
-        let closed = MockBroker::new().addr();
-        let err = client
-            .reconnect(closed, CONN_TIMEOUT, persistent())
-            .await
-            .unwrap_err();
-        assert!(err.is_io(), "{err}");
-
-        // Refused by the server
-        let accept = broker.accept_later(connack(false, 3));
-        let refused = client
-            .reconnect(broker.addr(), CONN_TIMEOUT, persistent())
-            .await
+        let broker = MockBroker::new();
+        let mut client = builder()
+            .clean_session()
+            .options(Options::new().max_inflight(NonZero::new(1).unwrap()))
+            .store(client.into_store())
+            .build()
             .unwrap();
-        assert!(!refused.return_code().is_accepted());
-        accept.join().unwrap().0.assert_closed();
+        // The packets are discarded only when the Server accepts the CONNECT
+        let accept = broker.accept_later(connack(false, 3));
+        client.connect(&url(&broker)).await.unwrap();
+        accept.join().unwrap();
+        assert_max_inflight(&client).await;
 
-        // The CONNACK is never sent, or only a part of it
-        for bytes in [vec![], vec![0x20, 2]] {
-            let accept = broker.accept_later(bytes);
-            let err = client
-                .reconnect(broker.addr(), Duration::from_millis(100), persistent())
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::StdIo(std::io::ErrorKind::TimedOut));
-            accept.join().unwrap().0.assert_closed();
-        }
-
-        // Not a CONNACK, and a session with a clean one [MQTT-3.2.2-1]
-        for (bytes, connect) in [
-            (pingresp(), persistent()),
-            (connack(true, 0), persistent().clean_session()),
-        ] {
-            let accept = broker.accept_later(bytes);
-            let res = client.reconnect(broker.addr(), CONN_TIMEOUT, connect).await;
-            assert!(res.is_err());
-            accept.join().unwrap().0.assert_closed();
-        }
-
-        // The CONNECT is not sent, the packets are of another client
-        let other = ConnectBuilder::create("other").unwrap();
-        assert!(
-            client
-                .reconnect(broker.addr(), CONN_TIMEOUT, other)
-                .await
-                .is_err()
-        );
-
-        let second = publish(&client, b"second", qos1).await;
-        let mut peer = reconnect!(broker, client, persistent(), true);
-        assert_publish(&mut peer, first, false, b"first");
-        assert_publish(&mut peer, second, false, b"second");
+        let mut peer = reconnect!(broker, client, false);
+        peer.assert_no_packet(SHORT);
+        send_publish(&client, b"payload", qos1).await;
+        peer.expect_packet("PUBLISH");
+        assert_max_inflight(&client).await;
     });
 }
 
 #[test]
-fn reconnect_after_the_first_connect_failed() {
-    timed(|| async move {
-        let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client().await;
+fn connect_can_fail_many_times() {
+    // Never connected, or lost
+    for lost in [false, true] {
+        timed(move || async move {
+            let broker = MockBroker::new();
+            // Short, since the CONNACK is not always sent
+            let mut client = builder()
+                .timeout(Duration::from_millis(500))
+                .store(MemoryStore::new())
+                .build()
+                .unwrap();
+            if lost {
+                let accept = broker.accept_later(connack(false, 0));
+                client.connect(&url(&broker)).await.unwrap();
+                lose(&mut client, accept.join().unwrap().0).await;
+            }
 
-        // The CONNECT was never sent
-        let err = client
-            .reconnect(broker.addr(), CONN_TIMEOUT, persistent())
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Invalid);
+            // Nothing is listening
+            let closed = url(&MockBroker::new());
+            let err = client.connect(&closed).await.unwrap_err();
+            assert!(err.is_io(), "{err}");
 
-        peer.send(&connack(false, 3));
-        let refused = client.connect(persistent()).await.unwrap();
-        assert!(!refused.return_code().is_accepted());
+            // Refused by the server
+            let accept = broker.accept_later(connack(false, 3));
+            let refused = client.connect(&url(&broker)).await.unwrap();
+            assert!(!refused.return_code().is_accepted());
+            accept.join().unwrap().0.assert_closed();
+            let first = send_publish(&client, b"first", qos1).await;
 
-        let pkid = publish(&client, b"payload", qos1).await;
-        let mut peer = reconnect!(broker, client, persistent(), false);
+            // The CONNACK is never sent, or only a part of it
+            for bytes in [vec![], vec![0x20, 2]] {
+                let accept = broker.accept_later(bytes);
+                let err = client.connect(&url(&broker)).await.unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::StdIo(std::io::ErrorKind::TimedOut));
+                accept.join().unwrap().0.assert_closed();
+            }
+
+            // Not a CONNACK
+            let accept = broker.accept_later(pingresp());
+            assert!(client.connect(&url(&broker)).await.is_err());
+            accept.join().unwrap().0.assert_closed();
+
+            let second = send_publish(&client, b"second", qos1).await;
+            let mut peer = reconnect!(broker, client, lost);
+            assert_publish(&mut peer, first, false, b"first");
+            assert_publish(&mut peer, second, false, b"second");
+        });
+    }
+}
+
+/// [MQTT-3.2.2-1] The Server can't resume a clean session, also after a reconnection.
+#[test]
+fn reconnect_rejects_the_session_of_a_clean_one() {
+    timed(move || async move {
+        let (broker, mut client, peer) = default_client().await;
+        lose(&mut client, peer).await;
+
+        let accept = broker.accept_later(connack(true, 0));
+        assert!(client.connect(&url(&broker)).await.is_err());
+        accept.join().unwrap().0.assert_closed();
+
+        reconnect!(broker, client, false);
+    });
+}
+
+/// The broker can change, the session is the one of the client.
+#[test]
+fn connects_to_another_broker() {
+    timed(move || async move {
+        let (_broker, mut client, peer) = persistent_client(64).await;
+        lose(&mut client, peer).await;
+        let pkid = send_publish(&client, b"payload", qos1).await;
+
+        let other = MockBroker::new();
+        let mut peer = reconnect!(other, client, false);
         assert_publish(&mut peer, pkid, false, b"payload");
     });
 }
@@ -484,10 +479,7 @@ fn reconnect_while_connected_is_an_error() {
     timed(|| async move {
         let (broker, mut client, mut peer) = persistent_client(64).await;
 
-        let err = client
-            .reconnect(broker.addr(), CONN_TIMEOUT, persistent())
-            .await
-            .unwrap_err();
+        let err = client.connect(&url(&broker)).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Invalid);
 
         // The connection is still open
@@ -506,10 +498,7 @@ fn reconnect_after_disconnect_is_an_error() {
             }
             client.disconnect().await.unwrap();
 
-            let err = client
-                .reconnect(broker.addr(), CONN_TIMEOUT, persistent())
-                .await
-                .unwrap_err();
+            let err = client.connect(&url(&broker)).await.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::Closed);
 
             let pkid = client.reserve_pkid().unwrap();
@@ -531,24 +520,18 @@ fn disconnect_stops_a_reconnection() {
 
         // The CONNACK is never sent
         let accept = broker.accept_later(vec![]);
-        let addr = broker.addr();
+        let addr = url(&broker);
         let reconnect = tokio::spawn(async move {
-            let err = reader
-                .reconnect(addr, CONN_TIMEOUT, persistent())
-                .await
-                .unwrap_err();
+            let err = reader.connect(&addr).await.unwrap_err();
             assert!(reader.recv().await.is_err());
-            let again = reader
-                .reconnect(addr, CONN_TIMEOUT, persistent())
-                .await
-                .unwrap_err();
+            let again = reader.connect(&addr).await.unwrap_err();
             assert_eq!(again.kind(), ErrorKind::Closed);
 
             err
         });
         let (mut peer, _) = accept.join().unwrap();
         // It's stored also in the meantime
-        publish(&writer, b"payload", qos1).await;
+        send_publish(&writer, b"payload", qos1).await;
 
         writer.disconnect().await.unwrap();
         peer.assert_closed();
@@ -566,7 +549,7 @@ fn partial_packet_is_discarded() {
         peer.send(&bytes[..bytes.len() - 3]);
         lose(&mut client, peer).await;
 
-        let mut peer = reconnect!(broker, client, persistent(), true);
+        let mut peer = reconnect!(broker, client, true);
         peer.send(&publish_qos1("a/b", 1, true, b"payload"));
         assert_eq!(recv_and_ack(&mut client).await.1, b"payload");
     });
@@ -593,7 +576,7 @@ fn unacked_received_publish_is_received_again() {
         {}
         assert!(writer.ack(old).await.is_err());
 
-        let mut peer = reconnect!(broker, reader, persistent(), true);
+        let mut peer = reconnect!(broker, reader, true);
         // It's not for a packet of this connection
         assert!(writer.ack(old).await.is_err());
 
@@ -613,30 +596,30 @@ fn acked_packet_is_not_sent_again() {
     timed(|| async move {
         let (broker, mut client, mut peer) = persistent_client(1).await;
 
-        let pkid = publish(&client, b"payload", qos1).await;
+        let pkid = send_publish(&client, b"payload", qos1).await;
         peer.expect_packet("PUBLISH");
         acknowledge(&mut client, &mut peer, pkid).await;
         lose(&mut client, peer).await;
 
-        let mut peer = reconnect!(broker, client, persistent(), true);
+        let mut peer = reconnect!(broker, client, true);
         peer.assert_no_packet(SHORT);
 
-        let next = publish(&client, b"next", qos1).await;
+        let next = send_publish(&client, b"next", qos1).await;
         assert_eq!(next, pkid);
         assert_publish(&mut peer, next, false, b"next");
         assert_max_inflight(&client).await;
     });
 }
 
-/// [MQTT-3.1.2-23] The keep alive is the one of the last CONNECT.
+/// [MQTT-3.1.2-23] The keep alive is used also for the new connection.
 #[test]
 fn keep_alive_after_reconnecting() {
-    timed(|| async move {
-        let (broker, mut client, peer) = persistent_client(64).await;
+    timed(move || async move {
+        let (broker, mut client, peer, _) =
+            connected(builder().keep_alive(KeepAlive::from(1))).await;
         lose(&mut client, peer).await;
 
-        let connect = persistent().keepalive(KeepAlive::from(1));
-        let mut peer = reconnect!(broker, client, connect, true);
+        let mut peer = reconnect!(broker, client, true);
         let recv = tokio::spawn(async move {
             for _ in 0..2 {
                 client.recv().await.unwrap();
@@ -661,7 +644,7 @@ fn publish_blocked_on_the_previous_connection() {
 
         let blocked = {
             let writer = writer.clone();
-            tokio::spawn(async move { publish(&writer, &vec![0x42; BIG], qos1).await })
+            tokio::spawn(async move { send_publish(&writer, &vec![0x42; BIG], qos1).await })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!blocked.is_finished());
@@ -688,10 +671,7 @@ fn publish_blocked_on_the_previous_connection() {
         };
         let accept = broker.accept_later(connack(true, 0));
         let read = std::thread::spawn(move || read(accept.join().unwrap().0));
-        reader
-            .reconnect(broker.addr(), CONN_TIMEOUT, persistent())
-            .await
-            .unwrap();
+        reader.connect(&url(&broker)).await.unwrap();
         let ping = tokio::spawn(async move { reader.recv().await.map(drop) });
 
         let (mut peer, publish) = read.join().unwrap();
@@ -713,7 +693,7 @@ fn many_writers_during_the_reconnections() {
     timed(|| async move {
         let (broker, client, mut peer) = persistent_client(8).await;
         let (mut reader, writer) = client.split();
-        let addr = broker.addr();
+        let addr = url(&broker);
 
         let server = std::thread::spawn(move || {
             let mut received: Vec<Vec<u8>> = Vec::new();
@@ -742,7 +722,7 @@ fn many_writers_during_the_reconnections() {
             loop {
                 while reader.recv().await.is_ok() {}
 
-                match reader.reconnect(addr, CONN_TIMEOUT, persistent()).await {
+                match reader.connect(&addr).await {
                     Ok(_) => reconnections += 1,
                     Err(err) if err.kind() == ErrorKind::Closed => return reconnections,
                     Err(err) => panic!("{err}"),
@@ -791,17 +771,18 @@ fn cancelled_reconnect_can_be_retried() {
     timed(|| async move {
         let (broker, mut client, peer) = persistent_client(64).await;
         lose(&mut client, peer).await;
-        let pkid = publish(&client, b"payload", qos1).await;
+        let pkid = send_publish(&client, b"payload", qos1).await;
 
         for _ in 0..3 {
             // The CONNACK is never sent
             let accept = broker.accept_later(vec![]);
-            let reconnect = client.reconnect(broker.addr(), CONN_TIMEOUT, persistent());
+            let url = url(&broker);
+            let reconnect = client.connect(&url);
             assert!(tokio::time::timeout(SHORT, reconnect).await.is_err());
             accept.join().unwrap().0.assert_closed();
         }
 
-        let mut peer = reconnect!(broker, client, persistent(), true);
+        let mut peer = reconnect!(broker, client, true);
         assert_publish(&mut peer, pkid, false, b"payload");
     });
 }
@@ -817,7 +798,7 @@ fn cancelled_publish_is_not_continued() {
         assert!(tokio::time::timeout(SHORT, publish).await.is_err());
         lose(&mut client, peer).await;
 
-        let mut peer = reconnect!(broker, client, persistent(), true);
+        let mut peer = reconnect!(broker, client, true);
         client.disconnect().await.unwrap();
         assert_eq!(peer.expect_packet("DISCONNECT").header, 0xE0);
     });

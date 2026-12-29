@@ -1,34 +1,41 @@
 //! Writes to a non blocking socket, waiting when it's not writable.
 
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mcutt_session::write_chunk;
 
-/// Waits for a socket to be writable.
+use crate::stream::Stream;
+
+/// Writer that blocks until the non blocking socket is writable.
 #[derive(Debug)]
-pub(crate) struct WriteWait {
+pub(crate) struct SocketWriter {
+    stream: Arc<Stream>,
     poll: mio::Poll,
     events: mio::Events,
     timeout: Duration,
 }
 
-impl WriteWait {
+impl SocketWriter {
     /// Registers the socket, the timeout is for each time it's not writable.
-    pub(crate) fn new<S>(socket: &mut S, timeout: Duration) -> io::Result<Self>
-    where
-        S: mio::event::Source + ?Sized,
-    {
+    pub(crate) fn new(mut stream: Stream, timeout: Duration) -> io::Result<Self> {
         let poll = mio::Poll::new()?;
 
         poll.registry()
-            .register(socket, mio::Token(0), mio::Interest::WRITABLE)?;
+            .register(&mut stream, mio::Token(0), mio::Interest::WRITABLE)?;
 
         Ok(Self {
+            stream: Arc::new(stream),
             poll,
             events: mio::Events::with_capacity(1),
             timeout,
         })
+    }
+
+    /// Returns the socket, to close it during a write.
+    pub(crate) fn stream(&self) -> &Arc<Stream> {
+        &self.stream
     }
 
     /// Waits for the next event, after a write returned [`WouldBlock`](io::ErrorKind::WouldBlock).
@@ -51,40 +58,24 @@ impl WriteWait {
             }
         }
     }
-}
-
-/// Writer that blocks until the non blocking socket is writable.
-#[derive(Debug)]
-pub(crate) struct BlockingWriter<'a, W> {
-    inner: &'a W,
-    wait: &'a mut WriteWait,
-}
-
-impl<'a, W> BlockingWriter<'a, W> {
-    pub(crate) fn new(inner: &'a W, wait: &'a mut WriteWait) -> Self {
-        Self { inner, wait }
-    }
 
     /// Calls the closure until it doesn't block.
-    fn retry<O>(&mut self, mut f: impl FnMut(&'a W) -> io::Result<O>) -> io::Result<O> {
+    fn retry<O>(&mut self, mut f: impl FnMut(&Stream) -> io::Result<O>) -> io::Result<O> {
         loop {
-            match f(self.inner) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait.wait()?,
+            match f(&self.stream) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait()?,
                 res => return res,
             }
         }
     }
 }
 
-impl<W> Write for BlockingWriter<'_, W>
-where
-    for<'w> &'w W: Write,
-{
+impl Write for SocketWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.retry(|mut inner| inner.write(write_chunk(buf)))
+        self.retry(|mut stream| stream.write(write_chunk(buf)))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.retry(|mut inner| inner.flush())
+        self.retry(|mut stream| stream.flush())
     }
 }

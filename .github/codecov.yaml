@@ -19,7 +19,6 @@ ignore:
   - "mcutt-sync/tests"
   - "mcutt-tokio/tests"
   - "mcutt-test"
-  - "mcutt-core/src/test_utils.rs"
   - "e2e"
   - "mcutt-sync/benches"
 

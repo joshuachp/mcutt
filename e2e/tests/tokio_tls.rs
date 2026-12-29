@@ -47,7 +47,7 @@ async fn delivers_messages(#[case] qos: Qos) -> eyre::Result<()> {
 #[ignore = "requires the MQTT broker"]
 async fn untrusted_certificate_is_refused() -> eyre::Result<()> {
     timed(async {
-        let options = TestClient::builder("tls-untrusted").tls(untrusted_tls()?);
+        let options = TestClient::builder("tls-untrusted").tls(untrusted_tls());
 
         let err = TestClient::connect_with(&options).await.unwrap_err();
         assert_eq!(
@@ -97,10 +97,10 @@ async fn reconnects_with_the_session() -> eyre::Result<()> {
             while client.recv_event().await.is_ok() {}
 
             // It's stored until the client reconnects
-            let pkid = client.connection().reserve_pkid()?;
+            let pkid = client.client().reserve_pkid()?;
             let qos = PublishQos::ExactlyOnce { pkid, dup: false };
             client
-                .connection()
+                .client()
                 .publish(PublishBuilder::new(&topic, &[round]).qos(qos))
                 .await?;
 

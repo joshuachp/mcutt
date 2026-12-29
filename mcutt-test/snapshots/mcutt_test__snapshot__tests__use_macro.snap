@@ -1,5 +1,5 @@
 ---
-source: mcutt-core/src/test_utils.rs
+source: mcutt-test/src/snapshot.rs
 expression: "\"used the macro\""
 ---
 used the macro

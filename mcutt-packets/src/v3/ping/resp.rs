@@ -65,7 +65,7 @@ impl<'a> Decode<'a> for PingResp {
 
 #[cfg(test)]
 mod tests {
-    use mcutt_core::test_utils::{Hexdump, insta_snapshots};
+    use mcutt_test::snapshot::{Hexdump, insta_snapshots};
 
     use super::*;
 

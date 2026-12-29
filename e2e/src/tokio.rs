@@ -1,18 +1,20 @@
 //! Client for the tests of `mcutt-tokio`.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use eyre::{WrapErr, bail, ensure};
 use mcutt_packets::v3::Qos;
+use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::subscribe::ack::SubAckCode;
 use mcutt_packets::v3::subscribe::topic::RequestedQos;
 use mcutt_tokio::mcutt_store::MemoryStore;
-use mcutt_tokio::{Connection, Receiver, Sender};
+use mcutt_tokio::{Client, Receiver, Sender};
 
 use crate::{
-    CONNECT_TIMEOUT, Event, Message, TEST_TIMEOUT, TestClientBuilder, expected_acks, publish_qos,
-    subscribe_filters,
+    CONNECT_TIMEOUT, Event, Message, TEST_TIMEOUT, TestClientBuilder, Will, expected_acks,
+    publish_qos, subscribe_filters,
 };
 
 /// Runs a test, failing if it takes more than 30 seconds.
@@ -25,10 +27,38 @@ where
         .wrap_err_with(|| format!("test timed out after {TEST_TIMEOUT:?}"))?
 }
 
+/// Creates a client with the options.
+fn build(options: &TestClientBuilder, store: MemoryStore) -> eyre::Result<Client> {
+    let mut builder = Client::builder(&options.client_id)
+        .keep_alive(KeepAlive::from(options.keep_alive))
+        .timeout(CONNECT_TIMEOUT)
+        .options(options.limits)
+        .store(store);
+
+    if options.clean_session {
+        builder = builder.clean_session();
+    }
+    if let Some(Will {
+        topic,
+        payload,
+        qos,
+    }) = &options.will
+    {
+        builder = builder.will(topic, payload.as_slice(), *qos, false);
+    }
+
+    let builder = match &options.tls {
+        Some(tls) => builder.tls_config(Arc::clone(tls)),
+        None => builder.without_tls(),
+    };
+
+    Ok(builder.build()?)
+}
+
 /// Client connected to the broker.
 #[derive(Debug)]
 pub struct TestClient {
-    connection: Connection,
+    client: Client,
     session_present: bool,
     /// Messages received while waiting for another packet.
     messages: VecDeque<Message>,
@@ -52,39 +82,12 @@ impl TestClient {
         options: &TestClientBuilder,
         store: MemoryStore,
     ) -> eyre::Result<Self> {
-        let addr = options.addr();
+        let mut client = build(options, store)?;
 
-        let connection = match options.tls.clone() {
-            Some(tls) => {
-                Connection::create_tls_with_options(
-                    addr.as_str(),
-                    CONNECT_TIMEOUT,
-                    tls,
-                    store,
-                    options.limits,
-                )
-                .await
-            }
-            None => {
-                Connection::create_with_options(
-                    addr.as_str(),
-                    CONNECT_TIMEOUT,
-                    store,
-                    options.limits,
-                )
-                .await
-            }
-        };
-        let mut connection = connection
-            .wrap_err_with(|| format!("couldn't open a connection to the broker {addr}"))?;
-
-        let connack = connection
-            .connect(options.packet()?)
-            .await?
-            .error_for_code()?;
+        let connack = client.connect(&options.url()?).await?.error_for_code()?;
 
         Ok(Self {
-            connection,
+            client,
             session_present: connack.session_present(),
             messages: VecDeque::new(),
         })
@@ -95,11 +98,13 @@ impl TestClient {
         Self::connect_with(&Self::builder(name)).await
     }
 
-    /// Connects again after the connection was lost, with the same store.
+    /// Connects again after the connection was lost, with the same settings and store.
+    ///
+    /// Only the address of the options is used.
     pub async fn reconnect(&mut self, options: &TestClientBuilder) -> eyre::Result<()> {
         let connack = self
-            .connection
-            .reconnect(options.addr().as_str(), CONNECT_TIMEOUT, options.packet()?)
+            .client
+            .connect(&options.url()?)
             .await?
             .error_for_code()?;
 
@@ -114,17 +119,17 @@ impl TestClient {
         self.session_present
     }
 
-    /// Returns the underlying connection, to send a packet without waiting for the response.
-    pub fn connection(&mut self) -> &mut Connection {
-        &mut self.connection
+    /// Returns the underlying client, to send a packet without waiting for the response.
+    pub fn client(&mut self) -> &mut Client {
+        &mut self.client
     }
 
     /// Receives the next packet, acknowledging it if it's a PUBLISH.
     pub async fn recv_event(&mut self) -> eyre::Result<Event> {
-        let (event, ack) = Event::from_packet(&self.connection.recv().await?)?;
+        let (event, ack) = Event::from_packet(&self.client.recv().await?)?;
 
         if let Some(ack) = ack {
-            self.connection.ack(ack).await?;
+            self.client.ack(ack).await?;
         }
 
         Ok(event)
@@ -164,7 +169,7 @@ impl TestClient {
     ) -> eyre::Result<Vec<SubAckCode>> {
         let filters = subscribe_filters(filters);
 
-        let pkid = self.connection.subscribe(&filters).await?;
+        let pkid = self.client.subscribe(&filters).await?;
 
         match self.recv_response().await? {
             Event::SubAck(id, codes) if id == pkid => Ok(codes),
@@ -174,7 +179,7 @@ impl TestClient {
 
     /// Unsubscribes from a filter, waiting for the UNSUBACK.
     pub async fn unsubscribe(&mut self, topic: &str) -> eyre::Result<()> {
-        let pkid = self.connection.unsubscribe([topic]).await?;
+        let pkid = self.client.unsubscribe([topic]).await?;
 
         let event = self.recv_response().await?;
         ensure!(
@@ -203,8 +208,8 @@ impl TestClient {
     }
 
     async fn publish_packet(&mut self, publish: PublishBuilder<'_>, qos: Qos) -> eyre::Result<()> {
-        let qos = publish_qos(qos, || self.connection.reserve_pkid())?;
-        self.connection.publish(publish.qos(qos)).await?;
+        let qos = publish_qos(qos, || self.client.reserve_pkid())?;
+        self.client.publish(publish.qos(qos)).await?;
 
         for exp in expected_acks(qos) {
             let event = self.recv_response().await?;
@@ -216,7 +221,7 @@ impl TestClient {
 
     /// Sends the DISCONNECT and closes the connection.
     pub async fn disconnect(self) -> eyre::Result<()> {
-        self.connection.disconnect().await?;
+        self.client.disconnect().await?;
 
         Ok(())
     }
@@ -224,7 +229,7 @@ impl TestClient {
     /// Closes the connection without sending the DISCONNECT, returning the store.
     #[must_use]
     pub fn into_store(self) -> MemoryStore {
-        self.connection.into_store()
+        self.client.into_store()
     }
 
     /// Closes the connection without sending the DISCONNECT.

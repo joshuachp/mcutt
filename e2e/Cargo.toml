@@ -12,10 +12,9 @@ description = "End-to-end tests of the mcutt clients against a real MQTT broker"
 eyre = { workspace = true }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
 mcutt-sync = { workspace = true, features = ["rustls"] }
+mcutt-test = { path = "../mcutt-test", features = ["broker"] }
 mcutt-tokio = { workspace = true, features = ["rustls"] }
-mio = { workspace = true, features = ["net"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
-rustls-platform-verifier = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]

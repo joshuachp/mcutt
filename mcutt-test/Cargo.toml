@@ -6,10 +6,22 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Mock MQTT broker for the tests of the mcutt clients"
+description = "Mock MQTT broker and helpers for the tests of the mcutt crates"
+
+[features]
+# Mock MQTT broker, optionally with TLS
+broker = [
+  "dep:mcutt-packets",
+  "dep:rcgen",
+  "dep:rustls",
+  "dep:rustls-platform-verifier",
+]
 
 [dependencies]
-mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
-rcgen = { workspace = true, features = ["aws_lc_rs"] }
-rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
-rustls-platform-verifier = { workspace = true }
+mcutt-packets = { workspace = true, optional = true, features = ["std", "mqtt_3_1_1"] }
+rcgen = { workspace = true, optional = true, features = ["aws_lc_rs"] }
+rustls = { workspace = true, optional = true, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = { workspace = true, optional = true }
+
+[dev-dependencies]
+insta = { workspace = true }

@@ -7,16 +7,14 @@ use std::time::Instant;
 
 use mcutt_tokio::mcutt_core::bytes::ErrorKind;
 use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_tokio::{Backoff, Connection, ReaderHalf, Receiver, Sender};
+use mcutt_tokio::{Backoff, BrokerUrl, Client, MemoryStore, ReaderHalf, Receiver, Sender};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-const ADDR: &str = "127.0.0.1:1883";
-const TIMEOUT: Duration = Duration::from_secs(10);
+const BROKER: &str = "mqtt://127.0.0.1";
 
 /// Messages waiting for the PUBACK.
 type Unacked = Mutex<HashMap<NonZero<u16>, u64>>;
@@ -29,7 +27,7 @@ fn random() -> u32 {
 /// Receives the packets, reconnecting when the connection is lost.
 ///
 /// It returns only after the connection is closed by the application.
-async fn receive(mut reader: ReaderHalf, connect: ConnectBuilder<'_>, unacked: &Unacked) {
+async fn receive(mut reader: ReaderHalf, broker: &BrokerUrl, unacked: &Unacked) {
     let mut backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
 
     loop {
@@ -52,7 +50,7 @@ async fn receive(mut reader: ReaderHalf, connect: ConnectBuilder<'_>, unacked: &
         loop {
             tokio::time::sleep(backoff.next_delay(random())).await;
 
-            let res = reader.reconnect(ADDR, TIMEOUT, connect).await;
+            let res = reader.connect(broker).await;
 
             match res.and_then(|connack| connack.error_for_code()) {
                 Ok(connack) => {
@@ -78,24 +76,25 @@ async fn main() -> color_eyre::Result<()> {
         .with(tracing_error::ErrorLayer::default())
         .try_init()?;
 
-    let mut connection = Connection::create(ADDR, TIMEOUT).await?;
+    let broker: BrokerUrl = BROKER.parse()?;
 
     let keep_alive = KeepAlive::try_from(Duration::from_secs(30))?;
 
     // Without a clean session, so the messages not acknowledged are sent again
-    let connect = ConnectBuilder::create("mcutt-tokio-sender")?.keepalive(keep_alive);
+    let mut client = Client::builder("mcutt-tokio-sender")
+        .store(MemoryStore::new())
+        .without_tls()
+        .keep_alive(keep_alive)
+        .build()?;
 
-    let connack = connection
-        .connect(connect)
-        .await
-        .and_then(|c| c.error_for_code())?;
+    let connack = client.connect(&broker).await?.error_for_code()?;
 
     debug!(%connack);
 
     let instant = Instant::now();
     let unacked = Unacked::default();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
-    let (reader, writer) = connection.split();
+    let (reader, writer) = client.split();
 
     let send = async {
         loop {
@@ -127,6 +126,6 @@ async fn main() -> color_eyre::Result<()> {
 
     tokio::select! {
         res = send => res,
-        () = receive(reader, connect, &unacked) => Ok(()),
+        () = receive(reader, &broker, &unacked) => Ok(()),
     }
 }

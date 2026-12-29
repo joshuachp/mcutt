@@ -1,7 +1,7 @@
 //! Socket using TLS, shared by the two halves of the connection.
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -9,27 +9,18 @@ use mcutt_session::tls::{Tls, TlsSession};
 use rustls::ClientConnection;
 use tracing::warn;
 
-use crate::sealed::Open;
-use crate::{ShutdownStream, Socket};
+use crate::stream::split_socket;
 
 /// Non blocking TCP socket using TLS.
 ///
 /// It's one of the two halves of the connection, they share the state of the TLS session.
 #[derive(Debug)]
-pub struct TlsStream {
+pub(crate) struct TlsStream {
     /// Different for each half, since on some platforms an event is received only by the one that
     /// returned [`WouldBlock`](ErrorKind::WouldBlock).
     socket: mio::net::TcpStream,
     /// Never locked while waiting for the socket, so a half can't block the other one.
     session: Arc<Mutex<TlsSession>>,
-    tls: Tls,
-}
-
-impl TlsStream {
-    fn session(&self) -> MutexGuard<'_, TlsSession> {
-        // If it panicked the TLS session is still consistent, or it returns an error
-        self.session.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 }
 
 /// Sends and receives the TLS messages of the handshake on a blocking socket.
@@ -91,14 +82,9 @@ fn retry<O>(f: impl FnOnce() -> io::Result<O>) -> io::Result<Option<O>> {
     }
 }
 
-impl Open for TlsStream {
-    type Config = Tls;
-
-    fn config(&self) -> Tls {
-        self.tls.clone()
-    }
-
-    fn open(
+impl TlsStream {
+    /// Completes the handshake on a blocking socket, returning the non blocking writer and reader.
+    pub(crate) fn open(
         mut socket: TcpStream,
         deadline: Option<Instant>,
         tls: &Tls,
@@ -114,19 +100,33 @@ impl Open for TlsStream {
 
         let session = Arc::new(Mutex::new(TlsSession::new(conn)?));
 
-        let (writer, reader) = mio::net::TcpStream::open(socket, deadline, &())?;
+        let (writer, reader) = split_socket(socket)?;
 
         let stream = |socket| Self {
             socket,
             session: Arc::clone(&session),
-            tls: tls.clone(),
         };
 
         Ok((stream(writer), stream(reader)))
     }
-}
 
-impl Socket for TlsStream {}
+    fn session(&self) -> MutexGuard<'_, TlsSession> {
+        // If it panicked the TLS session is still consistent, or it returns an error
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the socket, to register it for the events.
+    pub(crate) fn socket(&mut self) -> &mut mio::net::TcpStream {
+        &mut self.socket
+    }
+
+    /// Shuts down both the read and write halves of the connection.
+    pub(crate) fn shutdown(&self) -> io::Result<()> {
+        self.session().close(&mut &self.socket);
+
+        self.socket.shutdown(Shutdown::Both)
+    }
+}
 
 impl Read for TlsStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -141,37 +141,5 @@ impl Write for &TlsStream {
 
     fn flush(&mut self) -> io::Result<()> {
         self.session().flush(&mut &self.socket)
-    }
-}
-
-impl ShutdownStream for TlsStream {
-    fn shutdown_both(&self) -> io::Result<()> {
-        self.session().close(&mut &self.socket);
-
-        self.socket.shutdown_both()
-    }
-}
-
-impl mio::event::Source for TlsStream {
-    fn register(
-        &mut self,
-        registry: &mio::Registry,
-        token: mio::Token,
-        interests: mio::Interest,
-    ) -> io::Result<()> {
-        self.socket.register(registry, token, interests)
-    }
-
-    fn reregister(
-        &mut self,
-        registry: &mio::Registry,
-        token: mio::Token,
-        interests: mio::Interest,
-    ) -> io::Result<()> {
-        self.socket.reregister(registry, token, interests)
-    }
-
-    fn deregister(&mut self, registry: &mio::Registry) -> io::Result<()> {
-        self.socket.deregister(registry)
     }
 }

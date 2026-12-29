@@ -4,37 +4,36 @@
 mod common;
 
 use std::net::TcpListener;
-use std::num::NonZero;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mcutt_test::tls::{ServerTls, client_config, server_name};
-use mcutt_tokio::mcutt_core::bytes::{Error, ErrorKind};
+use mcutt_test::tls::{ServerTls, client_config};
+use mcutt_tokio::mcutt_core::bytes::ErrorKind;
 use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_tokio::mcutt_store::MemoryStore;
-use mcutt_tokio::rustls::SupportedProtocolVersion;
+use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_tokio::rustls::version::{TLS12, TLS13};
-use mcutt_tokio::{Connection, Options, Receiver, Sender, Tls};
+use mcutt_tokio::rustls::{ClientConfig, SupportedProtocolVersion};
+use mcutt_tokio::{
+    BrokerUrl, Client, ClientBuilder, MemoryStore, Options, Receiver, Sender, TlsChosen,
+};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
-use self::common::{CLIENT_ID, CONN_TIMEOUT, SHORT, WAIT, timed};
+use self::common::{CLIENT_ID, CONN_TIMEOUT, SHORT, WAIT, recv_and_ack, send_publish, timed, url};
 use mcutt_test::{
     MockBroker, MockPeer, connack, pingresp, puback, pubcomp, publish_qos0, publish_qos1, pubrec,
     qos1, qos2,
 };
 
-type Client = Connection;
-
 /// Too big for the socket buffers.
 const BIG: usize = 32 * 1024 * 1024;
 
-fn connect(keep_alive: u16) -> ConnectBuilder<'static> {
-    ConnectBuilder::create(CLIENT_ID)
-        .unwrap()
-        .keepalive(KeepAlive::from(keep_alive))
+fn builder(config: Arc<ClientConfig>) -> ClientBuilder<MemoryStore, TlsChosen> {
+    Client::builder(CLIENT_ID)
+        .store(MemoryStore::new())
+        .timeout(CONN_TIMEOUT)
+        .tls_config(config)
 }
 
 /// Connects a client without a clean session.
@@ -45,16 +44,12 @@ async fn client_with(server: &ServerTls, keep_alive: u16) -> (MockBroker, Client
         .max_send_size(2 * BIG)
         .max_receive_size(2 * BIG);
 
-    let mut client = Connection::create_tls_with_options(
-        broker.addr(),
-        CONN_TIMEOUT,
-        Tls::new(server.client_config(), server_name()),
-        MemoryStore::new(),
-        options,
-    )
-    .await
-    .unwrap();
-    client.connect(connect(keep_alive)).await.unwrap();
+    let mut client = builder(server.client_config())
+        .keep_alive(KeepAlive::from(keep_alive))
+        .options(options)
+        .build()
+        .unwrap();
+    client.connect(&url(&broker)).await.unwrap();
 
     let (peer, _) = accept.join().unwrap();
 
@@ -65,37 +60,17 @@ async fn client() -> (MockBroker, Client, MockPeer) {
     client_with(&ServerTls::new(), 60).await
 }
 
-async fn publish<S: Sender + Sync>(
-    sender: &S,
-    payload: &[u8],
-    qos: fn(NonZero<u16>) -> PublishQos,
-) -> NonZero<u16> {
-    let pkid = sender.reserve_pkid().unwrap();
-    sender
-        .publish(PublishBuilder::new("a/b", payload).qos(qos(pkid)))
-        .await
-        .unwrap();
+/// Connects a client that trusts only the certificates of the system, or the ones of the server.
+async fn connect_err(broker: &MockBroker, server: Option<&ServerTls>) -> ErrorKind {
+    let config = server.map_or_else(|| client_config(None), ServerTls::client_config);
+    let mut client = builder(config).build().unwrap();
 
-    pkid
+    client.connect(&tls_url(broker)).await.unwrap_err().kind()
 }
 
-/// Receives a PUBLISH and acknowledges it, returning the payload.
-async fn recv_payload(client: &mut Client) -> Vec<u8> {
-    let packet = client.recv().await.unwrap();
-    let Packet::Publish(publish) = packet else {
-        panic!("expected PUBLISH, got {packet}");
-    };
-    let payload = publish.payload().to_vec();
-
-    if let Some(ack) = publish.ack() {
-        client.ack(ack).await.unwrap();
-    }
-
-    payload
-}
-
-async fn create(broker: &MockBroker, tls: Tls) -> Result<Client, Error> {
-    Connection::create_tls(broker.addr(), CONN_TIMEOUT, tls).await
+/// Returns a `mqtts` URL, also if the broker is not using TLS.
+fn tls_url(broker: &MockBroker) -> BrokerUrl {
+    format!("mqtts://{}", broker.addr()).parse().unwrap()
 }
 
 const INVALID_DATA: ErrorKind = ErrorKind::StdIo(std::io::ErrorKind::InvalidData);
@@ -115,12 +90,12 @@ fn sends_and_receives(#[case] version: &'static SupportedProtocolVersion) {
             .unwrap();
         assert_eq!(peer.expect_packet("PUBLISH").publish().payload, b"qos0");
 
-        let pkid = publish(&client, b"qos1", qos1).await;
+        let pkid = send_publish(&client, b"qos1", qos1).await;
         assert_eq!(peer.expect_packet("PUBLISH").publish().payload, b"qos1");
         peer.send(&puback(pkid.get()));
         assert!(matches!(client.recv().await.unwrap(), Packet::PubAck(_)));
 
-        let pkid = publish(&client, b"qos2", qos2).await;
+        let pkid = send_publish(&client, b"qos2", qos2).await;
         assert_eq!(peer.expect_packet("PUBLISH").publish().payload, b"qos2");
         peer.send(&pubrec(pkid.get()));
         assert!(matches!(client.recv().await.unwrap(), Packet::PubRec(_)));
@@ -129,7 +104,7 @@ fn sends_and_receives(#[case] version: &'static SupportedProtocolVersion) {
         assert!(matches!(client.recv().await.unwrap(), Packet::PubComp(_)));
 
         peer.send(&publish_qos1("a/b", 7, false, b"received"));
-        assert_eq!(recv_payload(&mut client).await, b"received");
+        assert_eq!(recv_and_ack(&mut client).await.1, b"received");
         assert_eq!(peer.expect_packet("PUBACK").pkid(), 7);
 
         client.disconnect().await.unwrap();
@@ -150,7 +125,7 @@ fn receives_many_packets_of_the_same_record() {
         peer.send(&packets);
 
         for i in 0..100 {
-            assert_eq!(recv_payload(&mut client).await, [i; 100]);
+            assert_eq!(recv_and_ack(&mut client).await.1, [i; 100]);
         }
     });
 }
@@ -161,7 +136,7 @@ fn receives_a_packet_split_in_many_records() {
         let (_broker, mut client, peer) = client().await;
 
         let peer = peer.send_slowly(publish_qos0("a/b", b"payload"), 1, Duration::from_millis(1));
-        assert_eq!(recv_payload(&mut client).await, b"payload");
+        assert_eq!(recv_and_ack(&mut client).await.1, b"payload");
         peer.join().unwrap();
     });
 }
@@ -194,7 +169,7 @@ fn sends_and_receives_a_big_packet() {
 
             peer
         });
-        assert!(recv_payload(&mut client).await == payload);
+        assert!(recv_and_ack(&mut client).await.1 == payload);
         peer.join().unwrap();
     });
 }
@@ -276,7 +251,7 @@ fn keys_can_be_changed() {
         for _ in 0..3 {
             peer.refresh_keys();
             peer.send(&publish_qos0("a/b", b"received"));
-            assert_eq!(recv_payload(&mut client).await, b"received");
+            assert_eq!(recv_and_ack(&mut client).await.1, b"received");
 
             client
                 .publish(PublishBuilder::new("a/b", b"sent"))
@@ -294,28 +269,22 @@ fn reconnects_and_sends_the_stored_packets() {
         let (broker, mut client, mut peer) = client().await;
 
         for _ in 0..3 {
-            let unacked = publish(&client, b"unacked", qos1).await;
+            let unacked = send_publish(&client, b"unacked", qos1).await;
             peer.expect_packet("PUBLISH");
 
             peer.shutdown();
             assert!(client.recv().await.is_err());
-            let queued = publish(&client, b"queued", qos1).await;
+            let queued = send_publish(&client, b"queued", qos1).await;
 
             // The certificate is not trusted
             let other = MockBroker::tls(&ServerTls::new());
             let accept = other.accept_thread();
-            let err = client
-                .reconnect(other.addr(), CONN_TIMEOUT, connect(60))
-                .await
-                .unwrap_err();
+            let err = client.connect(&url(&other)).await.unwrap_err();
             assert_eq!(err.kind(), INVALID_DATA);
             accept.join().unwrap();
 
             let accept = broker.accept_later(connack(true, 0));
-            client
-                .reconnect(broker.addr(), CONN_TIMEOUT, connect(60))
-                .await
-                .unwrap();
+            client.connect(&url(&broker)).await.unwrap();
             peer = accept.join().unwrap().0;
 
             for (pkid, dup) in [(unacked, true), (queued, false)] {
@@ -353,10 +322,7 @@ fn untrusted_certificate_is_refused() {
         let broker = MockBroker::tls(&ServerTls::new());
         let accept = broker.accept_thread();
 
-        let err = create(&broker, Tls::new(client_config(None), server_name()))
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), INVALID_DATA);
+        assert_eq!(connect_err(&broker, None).await, INVALID_DATA);
         accept.join().unwrap().assert_closed();
     });
 }
@@ -364,15 +330,11 @@ fn untrusted_certificate_is_refused() {
 #[test]
 fn certificate_for_another_name_is_refused() {
     timed(|| async move {
-        let server = ServerTls::new();
+        let server = ServerTls::with_name("example.com");
         let broker = MockBroker::tls(&server);
         let accept = broker.accept_thread();
 
-        let name = "example.com".try_into().unwrap();
-        let err = create(&broker, Tls::new(server.client_config(), name))
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), INVALID_DATA);
+        assert_eq!(connect_err(&broker, Some(&server)).await, INVALID_DATA);
         accept.join().unwrap().assert_closed();
     });
 }
@@ -384,12 +346,15 @@ fn handshake_has_a_timeout() {
 
         // The connection is accepted by the system, but nothing answers
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let tls = Tls::new(client_config(None), server_name());
+        let addr = listener.local_addr().unwrap();
+        let broker: BrokerUrl = format!("mqtts://{addr}").parse().unwrap();
+        let mut client = builder(client_config(None))
+            .timeout(TIMEOUT)
+            .build()
+            .unwrap();
 
         let start = Instant::now();
-        let err = Connection::create_tls(listener.local_addr().unwrap(), TIMEOUT, tls)
-            .await
-            .unwrap_err();
+        let err = client.connect(&broker).await.unwrap_err();
 
         assert_eq!(err.kind(), TIMED_OUT);
         assert!(start.elapsed() >= TIMEOUT - SHORT && start.elapsed() < 5 * TIMEOUT);
@@ -411,10 +376,7 @@ fn plain_text_answer_is_refused() {
             }
         });
 
-        let err = create(&broker, Tls::new(client_config(None), server_name()))
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), INVALID_DATA);
+        assert_eq!(connect_err(&broker, None).await, INVALID_DATA);
         accept.join().unwrap();
     });
 }
@@ -493,5 +455,48 @@ fn slow_upload_is_not_interrupted() {
         assert!(start.elapsed() > 2 * KEEP_ALIVE, "{:?}", start.elapsed());
         assert!(!recv.is_finished());
         drop(peer.join().unwrap());
+    });
+}
+
+/// It never falls back to TCP.
+#[test]
+fn needs_a_configuration() {
+    timed(move || async move {
+        let broker = MockBroker::new();
+        let mut client = common::builder().store(MemoryStore::new()).build().unwrap();
+
+        let err = client.connect(&tls_url(&broker)).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+        broker.assert_no_client();
+
+        // The client can still be used
+        let accept = broker.accept_later(connack(false, 0));
+        client.connect(&url(&broker)).await.unwrap();
+        accept.join().unwrap();
+    });
+}
+
+/// The scheme of each URL selects how to connect.
+#[test]
+fn changes_from_tcp_to_tls() {
+    timed(move || async move {
+        let server = ServerTls::new();
+        let mut client = builder(server.client_config()).build().unwrap();
+
+        for broker in [
+            MockBroker::new(),
+            MockBroker::tls(&server),
+            MockBroker::new(),
+        ] {
+            let accept = broker.accept_later(connack(false, 0));
+            client.connect(&url(&broker)).await.unwrap();
+            let (mut peer, _) = accept.join().unwrap();
+
+            peer.send(&publish_qos0("a/b", b"payload"));
+            assert_eq!(recv_and_ack(&mut client).await.1, b"payload");
+
+            peer.shutdown();
+            assert!(client.recv().await.is_err());
+        }
     });
 }

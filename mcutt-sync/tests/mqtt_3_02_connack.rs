@@ -13,22 +13,13 @@ use self::common::*;
 #[test]
 fn mqtt_3_2_0_1_client_rejects_non_connack_first() {
     timed(|| {
-        let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client();
-
-        peer.send(&publish_qos0("a/b", b"payload"));
-
-        let builder =
-            mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder::create("mcutt-test")
-                .unwrap()
-                .clean_session();
-        let res = client.connect(builder);
+        let (res, mut peer) =
+            connect_answered(builder().clean_session(), publish_qos0("a/b", b"payload"));
 
         assert!(
             res.is_err(),
             "a PUBLISH before the CONNACK must be rejected"
         );
-        assert_eq!(peer.expect_packet("CONNECT").packet_type(), 1);
         peer.assert_closed();
     });
 }
@@ -38,16 +29,7 @@ fn mqtt_3_2_0_1_client_rejects_non_connack_first() {
 #[test]
 fn mqtt_3_2_2_4_client_rejects_session_present_on_error() {
     timed(|| {
-        let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client();
-
-        peer.send(&connack(true, 0x05));
-
-        let builder =
-            mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder::create("mcutt-test")
-                .unwrap()
-                .clean_session();
-        let res = client.connect(builder);
+        let (res, mut peer) = connect_answered(builder().clean_session(), connack(true, 0x05));
 
         assert!(
             res.is_err(),

@@ -9,6 +9,3 @@ extern crate alloc;
 pub mod bytes;
 #[cfg(feature = "alloc")]
 pub mod slab;
-#[cfg(any(test, feature = "__test-utils"))]
-#[doc(hidden)]
-pub mod test_utils;

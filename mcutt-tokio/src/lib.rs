@@ -1,8 +1,9 @@
 //! Async client implementation using the [`tokio`] [`TcpStream`](tokio::net::TcpStream).
 //!
-//! With the `rustls` feature the connection can use TLS, see `Connection::create_tls`.
+//! The [`Client`] is created by a [builder](Client::builder), and connects to an `mqtt://` or
+//! `mqtts://` [URL](BrokerUrl). The second one uses TLS, it needs the `rustls` feature.
 //!
-//! The [`Connection`] can be used from a single task, or [split](Connection::split) to send and
+//! It can be used from a single task, or [split](Client::split) to send and
 //! receive from different ones.
 //!
 //! No task is spawned by the client: the packets are read, and the PINGREQ for the keep alive are
@@ -20,7 +21,6 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::net::ToSocketAddrs;
 use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, instrument, trace, warn};
@@ -36,22 +36,24 @@ use mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_session::frame::{Frame, FrameBuffer};
-use mcutt_session::{Liveness, Session, State, closed_error};
-use mcutt_store::{MemoryStore, Store};
+use mcutt_session::{Liveness, Session, Transport, closed_error};
+use mcutt_store::Store;
 
+use self::builder::Config;
 use self::shared::{LoseGuard, Output, Shared};
-use self::stream::{Stream, Transport};
+use self::stream::Stream;
 
+pub use self::builder::ClientBuilder;
 pub use mcutt_core;
 pub use mcutt_packets;
-pub use mcutt_session::{Backoff, Options};
+pub use mcutt_session::{Backoff, BrokerUrl, NeedsStore, NeedsTls, Options, TlsChosen};
 pub use mcutt_store;
+pub use mcutt_store::MemoryStore;
 #[cfg(feature = "rustls")]
 pub use rustls;
+pub use url;
 
-#[cfg(feature = "rustls")]
-pub use mcutt_session::tls::Tls;
-
+mod builder;
 mod shared;
 mod stream;
 
@@ -78,15 +80,15 @@ const MAX_RESPONSES: usize = 64 * 1024;
 /// application must be done with the acknowledgement before it.
 ///
 /// The packets not acknowledged are kept in the [`Store`]. Without a clean session, they are sent
-/// again automatically by [`ReaderHalf::reconnect`], or on the next connection created with the same
-/// store, see [`Connection::create_with_store`].
+/// again automatically by [`ReaderHalf::connect`], or on the next connection created with the same
+/// store, see [`ClientBuilder::store`].
 ///
 /// # Lost connection
 ///
 /// The connection is lost when [`Receiver::recv`] returns an I/O error or a protocol violation, or
 /// if a packet can't be written. It's also lost if the Server stops answering for a whole
-/// [keep alive](ConnectBuilder::keepalive), but only while calling [`Receiver::recv`]. Until the
-/// client [reconnects](ReaderHalf::reconnect):
+/// [keep alive](ClientBuilder::keep_alive), but only while calling [`Receiver::recv`]. Until the
+/// client [reconnects](ReaderHalf::connect):
 ///
 /// - A PUBLISH with QoS 1 or 2 is stored, and it's sent after the reconnection.
 /// - The other packets can't be sent, it's an error with [`ErrorKind::Closed`].
@@ -133,7 +135,7 @@ pub trait Sender {
     /// received in the meantime, so it doesn't wait and returns an error with
     /// [`ErrorKind::MaxInflight`].
     ///
-    /// The [`Connection`] can't receive while it's sending, so it doesn't wait and returns an error
+    /// The [`Client`] can't receive while it's sending, so it doesn't wait and returns an error
     /// with [`ErrorKind::MaxInflight`]. Nothing is sent and the identifier is still reserved: call
     /// [`Receiver::recv`] until the next acknowledgement and try again.
     ///
@@ -181,7 +183,7 @@ pub trait Sender {
     /// The Network Connection is closed after the packet is sent, or if the future is dropped
     /// while sending it. The client can't reconnect after it.
     ///
-    /// If the connection is lost nothing is sent, but a [`ReaderHalf::reconnect`] in progress or
+    /// If the connection is lost nothing is sent, but a [`ReaderHalf::connect`] in progress or
     /// called later fails with [`ErrorKind::Closed`].
     fn disconnect(&self) -> impl Future<Output = Result<(), Error>> + Send;
 }
@@ -195,10 +197,10 @@ pub trait Receiver {
     /// and not returned [MQTT-4.3.3-2]. Neither is an acknowledgement that doesn't match a packet
     /// sent.
     ///
-    /// On any other error the Network Connection is closed. Use [`ReaderHalf::reconnect`] or
-    /// [`Connection::reconnect`] to open a new one.
+    /// On any other error the Network Connection is closed. Use [`ReaderHalf::connect`] or
+    /// [`Client::connect`] to open a new one.
     ///
-    /// If nothing is received for a whole [keep alive](ConnectBuilder::keepalive) after a PINGREQ,
+    /// If nothing is received for a whole [keep alive](ClientBuilder::keep_alive) after a PINGREQ,
     /// the connection is dead and the error is a [`TimedOut`](std::io::ErrorKind::TimedOut) one.
     ///
     /// It must be polled for the Client to send the PINGREQ packets for the keep alive.
@@ -212,7 +214,7 @@ pub trait Receiver {
 
 /// Opens the socket, trying the addresses in order.
 async fn connect_socket(
-    addr: impl ToSocketAddrs,
+    addr: (&str, u16),
     timeout: Duration,
     transport: &Transport,
 ) -> Result<Stream, Error> {
@@ -241,201 +243,86 @@ async fn connect_socket(
     Err(last_error)
 }
 
-/// The MQTT connection, for both reading and writing.
+/// The MQTT client, for both reading and writing.
 ///
-/// The Network Connection is closed when it's dropped.
+/// Create it with [`Client::builder`], then open the Network Connection with [`Client::connect`]. It's
+/// closed when the client is dropped.
 ///
 /// The [`Store`] keeps the packets sent until they are acknowledged.
 #[derive(Debug)]
-pub struct Connection<T = MemoryStore> {
+pub struct Client<T = MemoryStore> {
     reader: ReaderHalf<T>,
     writer: WriterHalf<T>,
 }
 
-impl Connection {
-    /// Creates a new connection from a socket, with an empty [`MemoryStore`].
+impl Client {
+    /// Returns the builder of a client.
     ///
-    /// It uses the default [`Options`]: at most 64 PUBLISH with QoS 1 or 2 in flight, and 256 KiB for
-    /// each packet sent or received. Use [`Connection::create_with_options`] to change them.
+    /// The [store](ClientBuilder::store) and if it [uses TLS](ClientBuilder::without_tls) must be
+    /// chosen before building it, the other settings have a default.
     ///
-    /// The timeout is for each one of the addresses, they are tried in order until one succeeds.
-    pub async fn create(addr: impl ToSocketAddrs, timeout: Duration) -> Result<Self, Error> {
-        Self::create_with_store(addr, timeout, MemoryStore::new()).await
-    }
-
-    /// Creates a new connection from a socket using TLS, with an empty [`MemoryStore`].
-    ///
-    /// It uses the default [`Options`], see [`Connection::create_tls_with_options`] to change them.
-    ///
-    /// The [`ClientConfig`](rustls::ClientConfig) needs a crypto provider, one must be enabled in the
-    /// features of `rustls` by the application.
+    /// An empty client id needs a [clean session](ClientBuilder::clean_session).
     ///
     /// ```no_run
-    /// use std::sync::Arc;
-    /// use std::time::Duration;
-    ///
-    /// use mcutt_tokio::rustls::ClientConfig;
-    /// use mcutt_tokio::{Connection, Tls};
-    /// use rustls_platform_verifier::ConfigVerifierExt;
+    /// use mcutt_tokio::{BrokerUrl, Client, MemoryStore};
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let config = Arc::new(ClientConfig::with_platform_verifier()?);
-    /// let tls = Tls::new(config, "broker.example.com".try_into()?);
+    /// let broker: BrokerUrl = "mqtt://broker.example.com".parse()?;
     ///
-    /// let connection =
-    ///     Connection::create_tls("broker.example.com:8883", Duration::from_secs(10), tls).await?;
+    /// let mut client = Client::builder("client-id")
+    ///     .store(MemoryStore::new())
+    ///     .without_tls()
+    ///     .build()?;
+    /// client.connect(&broker).await?.error_for_code()?;
     /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// See [`Connection::create_tls_with_options`].
-    #[cfg(feature = "rustls")]
-    pub async fn create_tls(
-        addr: impl ToSocketAddrs,
-        timeout: Duration,
-        tls: Tls,
-    ) -> Result<Self, Error> {
-        Self::create_tls_with_options(addr, timeout, tls, MemoryStore::new(), Options::new()).await
+    pub fn builder(client_id: impl Into<String>) -> ClientBuilder {
+        ClientBuilder::new(client_id.into())
     }
 }
 
-impl<T> Connection<T>
+impl<T> Client<T>
 where
-    T: Store + Send,
+    T: Store,
 {
-    /// Creates a new connection from a socket, with the packets sent on the previous ones.
-    ///
-    /// The PUBLISH and PUBREL packets not acknowledged are sent again after [`Connection::connect`],
-    /// with the same identifiers and before any other packet [MQTT-4.4.0-1]. Their acknowledgements
-    /// are returned by [`Receiver::recv`]. Use [`Store::unacked`] and [`Store::get`] before this
-    /// call to know which ones they are, for example after the application restarts. To replace a
-    /// connection that was lost, [`Connection::reconnect`] is enough.
-    ///
-    /// The packets are discarded when connecting with a clean session, or if the previous
-    /// connection had one [MQTT-3.1.2-6]. The client id must be the same of the previous connection.
-    ///
-    /// It uses the default [`Options`], see [`Connection::create`].
-    ///
-    /// The timeout is for each one of the addresses, they are tried in order until one succeeds.
-    pub async fn create_with_store(
-        addr: impl ToSocketAddrs,
-        timeout: Duration,
-        store: T,
-    ) -> Result<Self, Error> {
-        Self::create_with_options(addr, timeout, store, Options::new()).await
-    }
-
-    /// Creates a new connection from a socket, with the packets sent on the previous ones and the
-    /// limits for the packets.
-    ///
-    /// See [`Connection::create_with_store`]. It's an error if [`Options::max_receive_size`] is too
-    /// small for the header of a packet.
-    pub async fn create_with_options(
-        addr: impl ToSocketAddrs,
-        timeout: Duration,
-        store: T,
-        options: Options,
-    ) -> Result<Self, Error> {
-        Self::open(addr, timeout, store, options, &Transport::Tcp).await
-    }
-
-    /// Creates a new connection from a socket using TLS, with the packets sent on the previous ones
-    /// and the limits for the packets.
-    ///
-    /// It's like [`Connection::create_with_options`], but it also completes the TLS handshake. The
-    /// timeout is for both opening the socket and the handshake, for each one of the addresses.
-    ///
-    /// The settings are used again by [`Connection::reconnect`].
-    ///
-    /// # Errors
-    ///
-    /// With [`InvalidData`](std::io::ErrorKind::InvalidData) if the handshake fails, for example if
-    /// the certificate of the Server is not valid. The reason is logged.
-    #[cfg(feature = "rustls")]
-    pub async fn create_tls_with_options(
-        addr: impl ToSocketAddrs,
-        timeout: Duration,
-        tls: Tls,
-        store: T,
-        options: Options,
-    ) -> Result<Self, Error> {
-        Self::open(addr, timeout, store, options, &Transport::Tls(tls)).await
-    }
-
-    async fn open(
-        addr: impl ToSocketAddrs,
-        timeout: Duration,
-        store: T,
-        options: Options,
-        transport: &Transport,
-    ) -> Result<Self, Error> {
+    /// Creates a client that is not connected.
+    fn create(config: Config, tls: TlsChosen, options: Options, store: T) -> Result<Self, Error> {
         let buf = FrameBuffer::with_capacity(options.get_max_receive_size())
             .ok_or(Error::new(ErrorKind::Invalid, "max receive size"))?;
 
-        let stream = connect_socket(addr, timeout, transport).await?;
-
-        Self::new(stream, buf, store, options)
-    }
-
-    fn new(stream: Stream, buf: FrameBuffer, store: T, options: Options) -> Result<Self, Error> {
         let session = Session::new(store);
         let inflight = session.in_flight()?;
 
-        let stream = Arc::new(stream);
         let (alive, rx) = watch::channel(());
-        let shared = Arc::new(Shared::new(Arc::clone(&stream), session, options, rx));
+        let shared = Arc::new(Shared::new(session, options, rx));
+        shared.check_connect(&config.settings.packet()?)?;
 
         Ok(Self {
             reader: ReaderHalf {
-                stream,
+                stream: None,
                 buf,
                 keep_alive: None,
                 over_limit: inflight - shared.inflight.forget_permits(inflight),
+                config: Arc::new(config),
+                tls,
                 _alive: alive,
                 shared: Arc::clone(&shared),
             },
             writer: WriterHalf { shared },
         })
     }
+}
 
-    /// Sends a [`Connect`](mcutt_packets::v3::connect::Connect) packet and waits for the Server's [`ConnAck`].
+impl<T> Client<T>
+where
+    T: Store + Send,
+{
+    /// Connects to the broker, for the first time or after the connection was lost.
     ///
-    /// The connection is closed if the CONNACK is invalid or the Server refused the connection. Call
-    /// [`Connection::reconnect`] to try again.
-    ///
-    /// The packets sent again from the [`Store`] are written by the next calls to
-    /// [`Receiver::recv`], or before the next packet sent.
-    ///
-    /// # Cancel safety
-    ///
-    /// This method is not cancel safe, the connection is closed if the future is dropped before it
-    /// completes.
-    #[instrument(skip_all)]
-    pub async fn connect(&mut self, connect: ConnectBuilder<'_>) -> Result<ConnAck, Error> {
-        let shared = &self.writer.shared;
-
-        if shared.state() != State::Init {
-            return Err(Error::new(ErrorKind::Invalid, "CONNECT already sent"));
-        }
-
-        shared.check_connect(&connect)?;
-        let epoch = shared.start_connect(State::Init, None, &connect)?;
-
-        self.reader.handshake(&connect, epoch).await
-    }
-
-    /// Opens a new Network Connection after the previous one was lost.
-    ///
-    /// See [`ReaderHalf::reconnect`].
-    pub async fn reconnect(
-        &mut self,
-        addr: impl ToSocketAddrs,
-        timeout: Duration,
-        connect: ConnectBuilder<'_>,
-    ) -> Result<ConnAck, Error> {
-        self.reader.reconnect(addr, timeout, connect).await
+    /// See [`ReaderHalf::connect`].
+    pub async fn connect(&mut self, broker: &BrokerUrl) -> Result<ConnAck, Error> {
+        self.reader.connect(broker).await
     }
 
     /// Splits the connection to send and receive from different tasks.
@@ -443,7 +330,7 @@ where
     /// The [`WriterHalf`] can be cloned. The Network Connection is closed when all the halves are
     /// dropped, or by [`Sender::disconnect`].
     ///
-    /// It should be called after [`Connection::connect`], since no packet can be sent before it.
+    /// It should be called after [`Client::connect`], since no packet can be sent before it.
     #[must_use]
     pub fn split(self) -> (ReaderHalf<T>, WriterHalf<T>) {
         (self.reader, self.writer)
@@ -451,7 +338,7 @@ where
 
     /// Closes the connection, returning the store with the packets not acknowledged.
     ///
-    /// Pass it to [`Connection::create_with_store`] to continue the session on a new connection.
+    /// Pass it to [`ClientBuilder::store`] to continue the session on a new connection.
     ///
     /// The DISCONNECT is not sent, call [`Sender::disconnect`] before it if needed.
     #[must_use]
@@ -465,7 +352,7 @@ where
     }
 }
 
-impl<T> Sender for Connection<T>
+impl<T> Sender for Client<T>
 where
     T: Store + Send,
 {
@@ -504,7 +391,7 @@ where
     }
 }
 
-impl<T> Receiver for Connection<T>
+impl<T> Receiver for Client<T>
 where
     T: Store + Send,
 {
@@ -527,7 +414,7 @@ where
 {
     /// Returns the store with the packets not acknowledged, if it's the last half.
     ///
-    /// Otherwise the half is dropped and it returns [`None`]. See [`Connection::into_store`].
+    /// Otherwise the half is dropped and it returns [`None`]. See [`Client::into_store`].
     #[must_use]
     pub fn into_store(self) -> Option<T> {
         Arc::into_inner(self.shared).map(Shared::into_store)
@@ -637,8 +524,8 @@ where
 /// Reader half of an MQTT connection.
 #[derive(Debug)]
 pub struct ReaderHalf<T = MemoryStore> {
-    /// The current socket, replaced only by the reader.
-    stream: Arc<Stream>,
+    /// The current socket, replaced only by the reader. It's empty until the first connection.
+    stream: Option<Arc<Stream>>,
     buf: FrameBuffer,
     /// Ticks when a PINGREQ could be needed, see [`Liveness::interval`].
     ///
@@ -646,6 +533,8 @@ pub struct ReaderHalf<T = MemoryStore> {
     keep_alive: Option<Interval>,
     /// PUBLISH in flight over [`Options::max_inflight`], they were in the store when it was created.
     over_limit: usize,
+    config: Arc<Config>,
+    tls: TlsChosen,
     /// Dropped with the reader, to stop the PUBLISH waiting for an acknowledgement.
     _alive: watch::Sender<()>,
     shared: Arc<Shared<T>>,
@@ -665,7 +554,7 @@ where
 {
     /// Returns the store with the packets not acknowledged, if it's the last half.
     ///
-    /// Otherwise the half is dropped and it returns [`None`]. See [`Connection::into_store`].
+    /// Otherwise the half is dropped and it returns [`None`]. See [`Client::into_store`].
     #[must_use]
     pub fn into_store(self) -> Option<T> {
         Arc::into_inner(self.shared).map(Shared::into_store)
@@ -695,7 +584,7 @@ where
     /// read.
     async fn read_frame(&mut self) -> Result<(), Error> {
         // Only the reader starts a new connection
-        let epoch = self.shared.status().epoch;
+        let epoch = self.shared.status().epoch();
 
         // The next packet could already be in the buffer, and the loop would never check the timer
         if ticked(&mut self.keep_alive).await {
@@ -713,6 +602,8 @@ where
                 )
             };
 
+            let stream = self.stream.as_ref().ok_or_else(closed_error)?;
+
             // The timer is checked before the socket, so the ping is sent even if there is always
             // data to read. The deadline is after it, since any data is an answer.
             let event = tokio::select! {
@@ -720,8 +611,8 @@ where
 
                 () = self.shared.closed(epoch) => return Err(closed_error()),
                 () = tick(&mut self.keep_alive) => Event::Tick,
-                res = self.stream.writable(), if !written => Event::Writable(res),
-                res = self.stream.readable(), if responses < MAX_RESPONSES => {
+                res = stream.writable(), if !written => Event::Writable(res),
+                res = stream.readable(), if responses < MAX_RESPONSES => {
                     Event::Readable(res)
                 }
                 () = wait_until(deadline) => Event::Deadline,
@@ -748,10 +639,11 @@ where
 
     /// Reads the bytes available for the current packet, without waiting.
     fn try_read(&mut self) -> Result<(), Error> {
+        let stream = self.stream.as_ref().ok_or_else(closed_error)?;
         let mut received = false;
 
         while let Some(space) = self.buf.unfilled()? {
-            match self.stream.try_read(space) {
+            match stream.try_read(space) {
                 Ok(0) => {
                     return Err(Error::new(
                         ErrorKind::StdIo(std::io::ErrorKind::UnexpectedEof),
@@ -916,63 +808,71 @@ impl<T> ReaderHalf<T>
 where
     T: Store + Send,
 {
-    /// Opens a new Network Connection after the previous one was lost.
+    /// Connects to the broker, for the first time or after the connection was lost.
     ///
-    /// Call it when [`Receiver::recv`] fails. The [`WriterHalf`]s are still valid, and can be used
-    /// in the meantime as described in [`Sender`]. It tries only once and it can be called again
+    /// It opens the Network Connection, sends the CONNECT and waits for the Server's [`ConnAck`]. The
+    /// `mqtts` scheme uses the TLS configuration (`ClientBuilder::tls_config`) of the client, and
+    /// never falls back to an unencrypted connection.
+    ///
+    /// Call it again when [`Receiver::recv`] fails. The [`WriterHalf`]s are still valid, and can be
+    /// used in the meantime as described in [`Sender`]. It tries only once and it can be called again
     /// if it fails, use [`Backoff`] for the delay between the attempts.
     ///
-    /// Without a clean session, the PUBLISH and PUBREL packets not acknowledged are sent again as
-    /// for [`Connection::create_with_store`]. With one they are discarded [MQTT-3.1.2-6]. The
-    /// PUBLISH packets stored while the connection was lost are always sent, after the other ones.
+    /// Without a clean session, the PUBLISH and PUBREL packets not acknowledged are sent again, see
+    /// [`ClientBuilder::store`]. They are written by the next calls to [`Receiver::recv`], or before
+    /// the next packet sent. With a clean session they are discarded [MQTT-3.1.2-6]. The PUBLISH
+    /// packets stored while the connection was lost are always sent, after the other ones.
     ///
     /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. If the
     /// [`ConnAck::session_present`] is `false` the Server lost the subscriptions, so the application
     /// must subscribe again.
     ///
-    /// The timeout is for each one of the addresses, and then for the CONNACK. With TLS the settings
-    /// are the same of the previous connection.
+    /// See [`ClientBuilder::timeout`] for how long it can wait.
     ///
     /// # Errors
     ///
-    /// With [`ErrorKind::Closed`] if the connection was closed by [`Sender::disconnect`], it can't be
-    /// opened again. It's also an error if it's still open, or if [`Connection::connect`] was never
-    /// called.
+    /// With [`ErrorKind::Closed`] if the client was closed by [`Sender::disconnect`], it can't connect
+    /// again. It's also an error if it's still connected, or for a `mqtts` URL without a TLS
+    /// configuration.
     ///
-    /// Like for [`Connection::connect`], it's not an error if the Server refused the connection.
+    /// With [`InvalidData`](std::io::ErrorKind::InvalidData) if the TLS handshake fails, for example
+    /// if the certificate of the Server is not valid. The reason is logged.
+    ///
+    /// It's not an error if the Server refused the connection, check the
+    /// [`ConnAck::return_code`]. The connection is closed, and this method can be called again.
     ///
     /// # Cancel safety
     ///
-    /// If the future is dropped before it completes the connection is still lost, and this method
-    /// can be called again.
+    /// If the future is dropped before it completes the connection is closed, and this method can be
+    /// called again.
     #[instrument(skip_all)]
-    pub async fn reconnect(
-        &mut self,
-        addr: impl ToSocketAddrs,
-        timeout: Duration,
-        connect: ConnectBuilder<'_>,
-    ) -> Result<ConnAck, Error> {
-        self.shared.state().ensure_lost()?;
-        self.shared.check_connect(&connect)?;
+    pub async fn connect(&mut self, broker: &BrokerUrl) -> Result<ConnAck, Error> {
+        self.shared.state().ensure_can_connect()?;
 
-        let transport = self.stream.transport();
+        let transport = self.tls.transport(broker)?;
+        let config = Arc::clone(&self.config);
+        let Config { settings, timeout } = &*config;
+
+        // The rest was validated when the client was created
+        let connect = settings.packet()?;
+        self.shared.output()?.session.check_session(&connect)?;
+
+        settings.warn_unused_credentials(broker);
 
         let stream = tokio::select! {
             biased;
 
             () = self.shared.disconnected() => return Err(closed_error()),
-            res = connect_socket(addr, timeout, &transport) => Arc::new(res?),
+            res = connect_socket(broker.addr(), *timeout, &transport) => Arc::new(res?),
         };
 
-        let epoch = self
-            .shared
-            .start_connect(State::Lost, Some(Arc::clone(&stream)), &connect)?;
+        let epoch = self.shared.start_connect(Arc::clone(&stream), &connect)?;
 
-        self.stream = stream;
+        self.stream = Some(stream);
         self.buf.reset();
         self.keep_alive = None;
 
-        match tokio::time::timeout(timeout, self.handshake(&connect, epoch)).await {
+        match tokio::time::timeout(*timeout, self.handshake(&connect, epoch)).await {
             Ok(res) => res,
             Err(elapsed) => Err(Error::from_io(
                 &elapsed.into(),
@@ -997,7 +897,7 @@ where
         if let Err(err) = self.read_next().await {
             warn!(%err, "closing the connection on error");
 
-            self.shared.lose(self.shared.status().epoch);
+            self.shared.lose(self.shared.status().epoch());
 
             return Err(err);
         }

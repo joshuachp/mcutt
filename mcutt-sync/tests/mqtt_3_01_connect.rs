@@ -5,88 +5,72 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use mcutt_sync::mcutt_core::bytes::ErrorKind;
 use mcutt_sync::mcutt_packets::v3::Qos;
 use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_sync::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_sync::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_sync::{Receiver, Sender};
+use mcutt_sync::{MemoryStore, Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
 use self::common::*;
 
-/// Function that creates a CONNECT builder.
-type Build = fn() -> ConnectBuilder<'static>;
+/// Function that creates a client builder.
+type Build = fn() -> Builder;
 
 /// Sends the CONNECT built by the closure and returns it decoded.
 fn capture_connect(build: Build) -> ConnectInfo {
     timed(move || connected(build()).3.connect())
 }
 
-/// Sends the CONNECT and expects the client to refuse it, without sending anything.
+/// Expects the client to refuse the settings, so the CONNECT can't be sent.
 fn assert_connect_rejected(build: Build) {
-    timed(move || {
-        let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client();
+    let err = build().store(MemoryStore::new()).build().unwrap_err();
 
-        // Answer in advance, so the client doesn't wait if the CONNECT is sent.
-        peer.send(&connack(false, 0));
-
-        let res = client.connect(build());
-
-        peer.assert_rejected(res, "the CONNECT must be rejected");
-    });
+    assert_eq!(err.kind(), ErrorKind::Invalid);
 }
 
-fn plain() -> ConnectBuilder<'static> {
-    ConnectBuilder::create("mcutt-test").unwrap()
+fn clean() -> Builder {
+    builder().clean_session()
 }
 
-fn clean() -> ConnectBuilder<'static> {
-    plain().clean_session()
+fn with_will() -> Builder {
+    clean().will("will/topic", b"will message", Qos::AtLeastOnce, true)
 }
 
-fn with_will() -> ConnectBuilder<'static> {
-    let mut b = clean();
-    b.will("will/topic", b"will message", Qos::AtLeastOnce, true);
-    b
+fn with_username() -> Builder {
+    clean().username("user")
 }
 
-fn with_username() -> ConnectBuilder<'static> {
-    let mut b = clean();
-    b.username("user");
-    b
+fn with_username_password() -> Builder {
+    clean().username_password("user", b"secret")
 }
 
-fn with_username_password() -> ConnectBuilder<'static> {
-    let mut b = clean();
-    b.username_password("user", b"secret");
-    b
+fn with_all() -> Builder {
+    clean()
+        .will("will/topic", b"will message", Qos::ExactlyOnce, false)
+        .username_password("user", b"secret")
 }
 
-fn with_all() -> ConnectBuilder<'static> {
-    let mut b = clean();
-    b.will("will/topic", b"will message", Qos::ExactlyOnce, false);
-    b.username_password("user", b"secret");
-    b
-}
-
-fn with_keepalive(secs: u16) -> ConnectBuilder<'static> {
-    clean().keepalive(KeepAlive::from(secs))
+fn with_keepalive(secs: u16) -> Builder {
+    clean().keep_alive(KeepAlive::from(secs))
 }
 
 /// [MQTT-3.1.0-1] The first packet sent from the Client to the Server MUST be a CONNECT.
 #[test]
 fn mqtt_3_1_0_1_publish_before_connect_is_rejected() {
     timed(|| {
-        let broker = MockBroker::new();
-        let (client, mut peer) = broker.client();
+        let client = builder().store(MemoryStore::new()).build().unwrap();
 
         let res = client.publish(PublishBuilder::new("a/b", b"payload"));
 
-        peer.assert_rejected(res, "PUBLISH before CONNECT must be rejected");
+        assert_eq!(
+            res.unwrap_err().kind(),
+            ErrorKind::Invalid,
+            "PUBLISH before CONNECT must be rejected"
+        );
     });
 }
 
@@ -94,15 +78,18 @@ fn mqtt_3_1_0_1_publish_before_connect_is_rejected() {
 #[test]
 fn mqtt_3_1_0_1_subscribe_before_connect_is_rejected() {
     timed(|| {
-        let broker = MockBroker::new();
-        let (client, mut peer) = broker.client();
+        let client = builder().store(MemoryStore::new()).build().unwrap();
 
         let res = client.subscribe(&[SubscribeFilter {
             topic: "a/b",
             qos: RequestedQos::AtMostOnce,
         }]);
 
-        peer.assert_rejected(res, "SUBSCRIBE before CONNECT must be rejected");
+        assert_eq!(
+            res.unwrap_err().kind(),
+            ErrorKind::Invalid,
+            "SUBSCRIBE before CONNECT must be rejected"
+        );
     });
 }
 
@@ -162,7 +149,7 @@ server_side! {
 #[rstest]
 fn mqtt_3_1_2_3_reserved_flag_is_zero(
     #[values(
-        plain,
+        builder,
         clean,
         with_will,
         with_username,
@@ -222,8 +209,7 @@ fn mqtt_3_1_2_13_no_will_qos_zero() {
 #[case::qos2(Qos::ExactlyOnce, 2)]
 fn mqtt_3_1_2_14_will_qos_is_valid(#[case] qos: Qos, #[case] exp: u8) {
     let connect = timed(move || {
-        let mut b = clean();
-        b.will("will/topic", b"msg", qos, false);
+        let b = clean().will("will/topic", b"msg", qos, false);
 
         connected(b).3.connect()
     });
@@ -235,10 +221,9 @@ fn mqtt_3_1_2_14_will_qos_is_valid(#[case] qos: Qos, #[case] exp: u8) {
 #[test]
 fn mqtt_3_1_2_14_will_set_twice_is_not_qos3() {
     let connect = capture_connect(|| {
-        let mut b = clean();
-        b.will("will/topic", b"msg", Qos::AtLeastOnce, false);
-        b.will("will/topic", b"msg", Qos::ExactlyOnce, false);
-        b
+        clean()
+            .will("will/topic", b"msg", Qos::AtLeastOnce, false)
+            .will("will/topic", b"msg", Qos::ExactlyOnce, false)
     });
 
     assert_eq!((connect.flags & ConnectInfo::WILL_QOS) >> 3, 2);
@@ -255,11 +240,8 @@ fn mqtt_3_1_2_15_no_will_retain_zero() {
 /// [MQTT-3.1.2-17] Setting the will again MUST NOT keep the Will Retain of the previous one.
 #[test]
 fn mqtt_3_1_2_17_will_set_twice_clears_retain() {
-    let connect = capture_connect(|| {
-        let mut b = with_will();
-        b.will("will/topic", b"will message", Qos::AtMostOnce, false);
-        b
-    });
+    let connect =
+        capture_connect(|| with_will().will("will/topic", b"will message", Qos::AtMostOnce, false));
 
     assert_eq!(connect.flags & ConnectInfo::WILL_RETAIN, 0);
 }
@@ -309,7 +291,7 @@ fn mqtt_3_1_2_21_password_flag_has_password() {
 #[rstest]
 fn mqtt_3_1_2_22_password_requires_username(
     #[values(
-        plain,
+        builder,
         clean,
         with_will,
         with_username,
@@ -435,68 +417,42 @@ fn mqtt_3_1_3_3_client_id_first_field() {
 /// [MQTT-3.1.3-3] An empty ClientId MUST still be present as a zero length string.
 #[test]
 fn mqtt_3_1_3_3_empty_client_id_present() {
-    let connect = timed(|| connected(ConnectBuilder::with_empty_client_id()).3);
+    let connect = timed(|| connected(builder_for("").clean_session()).3);
     // 10 bytes of variable header, then the ClientId length
     assert_eq!(&connect.body[10..], &[0x00, 0x00]);
 }
 
 /// [MQTT-3.1.3-4] The ClientId MUST be a UTF-8 encoded string as defined in Section 1.5.3.
 #[test]
-fn mqtt_3_1_3_4_client_id_null_char_rejected_by_builder() {
-    assert!(ConnectBuilder::create("a\0b").is_err());
+fn mqtt_3_1_3_4_client_id_null_char_rejected() {
+    assert_connect_rejected(|| builder_for("a\0b"));
 }
 
 /// [MQTT-3.1.3-4] The ClientId MUST be a UTF-8 encoded string as defined in Section 1.5.3.
 #[test]
-fn mqtt_3_1_3_4_client_id_null_char_rejected_on_connect() {
-    assert_connect_rejected(|| ConnectBuilder::new_unchecked("a\0b").clean_session());
+fn mqtt_3_1_3_4_client_id_null_char_rejected_with_clean_session() {
+    assert_connect_rejected(|| builder_for("a\0b").clean_session());
 }
 
 /// [MQTT-3.1.3-7] With a zero-byte ClientId the Client MUST set CleanSession to 1.
-#[rstest]
-#[case::with_empty_client_id(ConnectBuilder::with_empty_client_id)]
-#[case::create(|| ConnectBuilder::create("").unwrap())]
-#[case::new_unchecked(|| ConnectBuilder::new_unchecked(""))]
-fn mqtt_3_1_3_7_empty_client_id_sets_clean_session(#[case] build: Build) {
-    timed(move || {
-        let broker = MockBroker::new();
-        let (mut client, mut peer) = broker.client();
+#[test]
+fn mqtt_3_1_3_7_empty_client_id_needs_a_clean_session() {
+    assert_connect_rejected(|| builder_for(""));
 
-        peer.send(&connack(false, 0));
+    let connect = capture_connect(|| builder_for("").clean_session());
 
-        // Rejecting the CONNECT is also compliant.
-        match client.connect(build()) {
-            Ok(_) => {
-                let connect = peer.expect_packet("CONNECT").connect();
-
-                assert!(connect.client_id.is_empty());
-                assert_ne!(
-                    connect.flags & ConnectInfo::CLEAN_SESSION,
-                    0,
-                    "CleanSession MUST be 1 with an empty ClientId"
-                );
-            }
-            Err(_) => peer.assert_no_packet(SHORT),
-        }
-    });
+    assert!(connect.client_id.is_empty());
+    assert_ne!(connect.flags & ConnectInfo::CLEAN_SESSION, 0);
 }
 
 /// [MQTT-3.1.3-10] The Will Topic MUST be a UTF-8 encoded string.
 #[test]
 fn mqtt_3_1_3_10_will_topic_null_char_rejected() {
-    assert_connect_rejected(|| {
-        let mut b = clean();
-        b.will("will\0topic", b"msg", Qos::AtMostOnce, false);
-        b
-    });
+    assert_connect_rejected(|| clean().will("will\0topic", b"msg", Qos::AtMostOnce, false));
 }
 
 /// [MQTT-3.1.3-11] The User Name MUST be a UTF-8 encoded string.
 #[test]
 fn mqtt_3_1_3_11_username_null_char_rejected() {
-    assert_connect_rejected(|| {
-        let mut b = clean();
-        b.username("us\0er");
-        b
-    });
+    assert_connect_rejected(|| clean().username("us\0er"));
 }

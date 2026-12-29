@@ -169,7 +169,7 @@ mod tests {
     use crate::v3::subscribe::Subscribe;
     use crate::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
     use mcutt_core::bytes::{Decode, Encode, ErrorKind};
-    use mcutt_core::test_utils::{Hexdump, insta_snapshots};
+    use mcutt_test::snapshot::{Hexdump, insta_snapshots};
 
     use super::topic::RequestedQos;
 

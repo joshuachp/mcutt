@@ -14,7 +14,7 @@ use mcutt_packets::v3::disconnect::Disconnect;
 use mcutt_packets::v3::ping::PingReq;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::publish::{Publish, Response};
-use mcutt_session::{Liveness, Options, Resend, Session, State, closed_error, write_chunk};
+use mcutt_session::{Liveness, Options, Resend, Session, State, Status, closed_error, write_chunk};
 use mcutt_store::Store;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
@@ -104,32 +104,13 @@ impl Queue {
     }
 }
 
-/// State of the current Network Connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Status {
-    pub(crate) state: State,
-    /// Changed by every new Network Connection.
-    ///
-    /// A task that was waiting on the previous one must not use, or close, the new one.
-    pub(crate) epoch: u64,
-}
-
-impl Status {
-    /// Checks that the Network Connection is the expected one and it's open.
-    fn ensure_open(self, epoch: u64) -> Result<(), Error> {
-        if self.epoch == epoch && self.state.is_open() {
-            Ok(())
-        } else {
-            Err(closed_error())
-        }
-    }
-}
-
 /// State to send the packets.
 #[derive(Debug)]
 pub(crate) struct Output<T> {
     /// Replaced together with the queue, so the bytes are never written to another connection.
-    stream: Arc<Stream>,
+    ///
+    /// It's empty until the first connection.
+    stream: Option<Arc<Stream>>,
     pub(crate) queue: Queue,
     pub(crate) session: Session<T>,
     /// A packet was sent since the last keep alive tick.
@@ -143,7 +124,9 @@ pub(crate) struct Output<T> {
 impl<T> Output<T> {
     /// Shuts down the socket, waking up the tasks waiting on it.
     fn shutdown(&self) {
-        if let Err(error) = self.stream.shutdown() {
+        if let Some(stream) = &self.stream
+            && let Err(error) = stream.shutdown()
+        {
             // The connection could already be closed by the peer
             debug!(%error, "couldn't shutdown the socket");
         }
@@ -151,7 +134,11 @@ impl<T> Output<T> {
 
     /// Returns whether all the bytes were written to the socket.
     pub(crate) fn is_written(&self) -> bool {
-        self.queue.unwritten() == 0 && !self.stream.has_pending()
+        self.queue.unwritten() == 0
+            && !self
+                .stream
+                .as_ref()
+                .is_some_and(|stream| stream.has_pending())
     }
 
     /// Encodes the next packet of the previous connection to send again, if the queue is empty.
@@ -236,20 +223,12 @@ pub(crate) struct Shared<T> {
 }
 
 impl<T> Shared<T> {
-    pub(crate) fn new(
-        stream: Arc<Stream>,
-        session: Session<T>,
-        options: Options,
-        reader: watch::Receiver<()>,
-    ) -> Self {
+    pub(crate) fn new(session: Session<T>, options: Options, reader: watch::Receiver<()>) -> Self {
         Self {
-            status: watch::Sender::new(Status {
-                state: State::Init,
-                epoch: 0,
-            }),
+            status: watch::Sender::new(Status::new()),
             sending: tokio::sync::Mutex::new(()),
             output: Mutex::new(Output {
-                stream,
+                stream: None,
                 queue: Queue::default(),
                 session,
                 sent: false,
@@ -278,7 +257,7 @@ impl<T> Shared<T> {
     }
 
     pub(crate) fn state(&self) -> State {
-        self.status().state
+        self.status().state()
     }
 
     /// Waits for the state to change.
@@ -295,12 +274,13 @@ impl<T> Shared<T> {
 
     /// Waits until the application closes the connection.
     pub(crate) async fn disconnected(&self) {
-        self.wait_for(|status| status.state == State::Closed).await;
+        self.wait_for(|status| status.state() == State::Closed)
+            .await;
     }
 
-    /// Changes the state, the output must be locked.
-    fn set_state(&self, state: State) {
-        self.status.send_modify(|status| status.state = state);
+    /// Sets the result of a transition, the output must be locked since before it.
+    fn set_status(&self, status: Status) {
+        self.status.send_replace(status);
     }
 
     pub(crate) fn output(&self) -> Result<MutexGuard<'_, Output<T>>, Error> {
@@ -322,11 +302,11 @@ impl<T> Shared<T> {
     }
 
     fn close_locked(&self, output: &Output<T>) {
-        if self.state() == State::Closed {
+        let Some(status) = self.status().close() else {
             return;
-        }
+        };
 
-        self.set_state(State::Closed);
+        self.set_status(status);
         output.shutdown();
 
         info!("connection closed");
@@ -340,11 +320,11 @@ impl<T> Shared<T> {
     }
 
     fn lose_locked(&self, output: &Output<T>, epoch: u64) {
-        if self.status().ensure_open(epoch).is_err() {
+        let Some(status) = self.status().lose(epoch) else {
             return;
-        }
+        };
 
-        self.set_state(State::Lost);
+        self.set_status(status);
         output.shutdown();
 
         info!("connection lost");
@@ -369,7 +349,7 @@ where
             warn!(%err, "closing the connection on error");
 
             // The output is locked, so it's the current one
-            self.lose_locked(output, self.status().epoch);
+            self.lose_locked(output, self.status().epoch());
         })
     }
 
@@ -380,11 +360,12 @@ where
             return Ok(true);
         }
 
+        let stream = output.stream.as_ref().ok_or_else(closed_error)?;
         let queue = &mut output.queue;
         // It's empty if there are only bytes already encrypted
         let chunk = write_chunk(&queue.buf[queue.written..]);
 
-        match output.stream.try_write(chunk) {
+        match stream.try_write(chunk) {
             Ok(Written {
                 accepted,
                 progress,
@@ -446,7 +427,7 @@ where
                     return Ok(());
                 }
 
-                Arc::clone(&output.stream)
+                output.stream.clone().ok_or_else(closed_error)?
             };
 
             let res = tokio::select! {
@@ -470,8 +451,9 @@ where
     {
         let _sending = self.sending.lock().await;
 
-        let Status { state, epoch } = self.status();
-        state.ensure_connected()?;
+        let status = self.status();
+        let epoch = status.epoch();
+        status.state().ensure_connected()?;
         // Left by a future that was dropped
         self.drain(epoch).await?;
 
@@ -490,21 +472,23 @@ where
         Ok(out)
     }
 
-    /// Checks that the CONNECT can be sent with the packets stored.
+    /// Checks that the CONNECT is valid and it can be sent with the packets stored.
     pub(crate) fn check_connect(&self, connect: &ConnectBuilder<'_>) -> Result<(), Error> {
         self.output()?.session.check_session(connect)?;
 
-        self.options.check_send_size::<Connect, _>(connect)
+        self.options.check_send_size::<Connect, _>(connect)?;
+
+        Connect::write_sync(&mut std::io::sink(), connect).map(drop)
     }
 
     /// Starts to send the CONNECT, returning the epoch of the connection.
     ///
-    /// The state must be the expected one. With a new stream it replaces the previous one, with the
-    /// bytes that were not written.
+    /// The stream replaces the previous one, with the bytes that were not written.
+    ///
+    /// It's an error if the client is already connected, or if it was closed in the meantime.
     pub(crate) fn start_connect(
         &self,
-        expected: State,
-        stream: Option<Arc<Stream>>,
+        stream: Arc<Stream>,
         connect: &ConnectBuilder<'_>,
     ) -> Result<u64, Error> {
         // Nothing is changed if it's not valid
@@ -513,25 +497,18 @@ where
 
         let mut output = self.output()?;
 
-        if self.state() != expected {
-            return Err(closed_error());
-        }
+        let status = self.status().start()?;
 
         output.session.reset()?;
         output.queue = queue;
         output.sent = false;
         output.blocked = false;
         output.liveness = None;
-        if let Some(stream) = stream {
-            output.stream = stream;
-        }
+        output.stream = Some(stream);
 
-        self.status.send_modify(|status| {
-            status.epoch += 1;
-            status.state = State::Connecting;
-        });
+        self.set_status(status);
 
-        Ok(self.status().epoch)
+        Ok(status.epoch())
     }
 
     /// Updates the session for the CONNACK, and starts to send the packets stored.
@@ -547,13 +524,13 @@ where
         liveness: Option<Liveness<Instant>>,
     ) -> Result<usize, Error> {
         let mut output = self.output()?;
-        self.status().ensure_open(epoch)?;
+        let status = self.status().accept(epoch)?;
 
         let discarded = output.session.connected(connect, connack)?;
         output.liveness = liveness;
 
         // With the same lock, so a PUBLISH is either stored before or sent after the ones stored
-        self.set_state(State::Connected);
+        self.set_status(status);
 
         // The error is returned by the next call, the packets discarded must be counted
         let _ = self.write(&mut output);
@@ -568,30 +545,26 @@ where
         let _sending = self.sending.lock().await;
 
         loop {
-            let Status { state, epoch } = self.status();
+            let before = self.status();
 
-            if state == State::Connected {
+            if before.state() == State::Connected {
                 // Left by a future that was dropped. If it fails the state is different
-                let _ = self.drain(epoch).await;
+                let _ = self.drain(before.epoch()).await;
             }
 
             let output = &mut *self.output()?;
+            let status = self.status();
 
-            match self.status() {
-                Status {
-                    state: state @ (State::Init | State::Closed),
-                    ..
-                } => return state.ensure_connected(),
-                Status {
-                    state: State::Connecting | State::Lost,
-                    ..
-                } => {
+            match status.state() {
+                state @ (State::Init | State::Closed) => return state.ensure_connected(),
+                State::Connecting | State::Lost => {
                     self.close_locked(output);
 
                     return Ok(());
                 }
-                status if status.epoch != epoch || state != State::Connected => continue,
-                Status { .. } => {}
+                // It connected again in the meantime
+                State::Connected if status != before => continue,
+                State::Connected => {}
             }
 
             output.queue.push::<Disconnect, _>(&())?;
@@ -609,7 +582,7 @@ where
 
         let _guard = CloseGuard(self);
 
-        self.drain(self.status().epoch).await
+        self.drain(self.status().epoch()).await
     }
 
     /// Sends a PUBLISH, without waiting if there are too many in flight.
@@ -643,10 +616,7 @@ where
 
     /// Checks that the PUBLISH can be sent, returning whether it needs a slot.
     fn needs_slot(&self, publish: &PublishBuilder<'_>) -> Result<bool, Error> {
-        match self.state() {
-            state @ (State::Init | State::Closed) => state.ensure_connected()?,
-            State::Connecting | State::Connected | State::Lost => {}
-        }
+        self.state().ensure_can_publish()?;
         // Before waiting, since it could never be sent
         self.options.check_send_size::<Publish, _>(publish)?;
 
@@ -663,7 +633,7 @@ where
             // First, so a free slot can be used after the reader is dropped
             res = self.inflight.acquire() => res.map_err(|_| closed_error()),
             // No slot can be freed until the client reconnects
-            () = self.wait_for(|status| status.state != State::Connected) => {
+            () = self.wait_for(|status| status.state() != State::Connected) => {
                 if self.state() == State::Closed || self.is_reader_dropped() {
                     return Err(closed_error());
                 }
@@ -696,23 +666,23 @@ where
         let _sending = self.sending.lock().await;
 
         let epoch = loop {
-            let Status { state, epoch } = self.status();
+            let before = self.status();
 
-            if state == State::Connected {
+            if before.state() == State::Connected {
                 // The packets stored are written before this one. If it fails the state is different
-                let _ = self.drain(epoch).await;
+                let _ = self.drain(before.epoch()).await;
             }
 
             let output = &mut *self.output()?;
             let status = self.status();
 
-            let taken = match status.state {
-                State::Init | State::Closed => return status.state.ensure_connected(),
+            let taken = match status.state() {
+                state @ (State::Init | State::Closed) => return state.ensure_connected(),
                 State::Connecting | State::Lost => {
                     self.queue_publish(output, publish, permit.is_some())?
                 }
                 // It connected again in the meantime
-                State::Connected if status.epoch != epoch || state != State::Connected => continue,
+                State::Connected if status != before => continue,
                 State::Connected => {
                     let Output { queue, session, .. } = output;
 
@@ -728,11 +698,11 @@ where
             }
 
             // It's stored, so it will be sent again if the connection is lost
-            if status.state != State::Connected || self.write(output).is_err() {
+            if status.state() != State::Connected || self.write(output).is_err() {
                 return Ok(());
             }
 
-            break epoch;
+            break status.epoch();
         };
 
         let _ = self.drain(epoch).await;

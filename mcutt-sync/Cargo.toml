@@ -25,6 +25,7 @@ mcutt-store = { workspace = true }
 mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
 rustls = { workspace = true, optional = true, features = ["std"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
+url = { workspace = true, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["event", "time"] }
@@ -40,7 +41,7 @@ windows-sys = { workspace = true, features = [
 color-eyre = { workspace = true }
 criterion = { workspace = true }
 eyre = { workspace = true }
-mcutt-test = { path = "../mcutt-test" }
+mcutt-test = { path = "../mcutt-test", features = ["broker"] }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }

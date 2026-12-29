@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use mcutt_tokio::mcutt_core::bytes::ErrorKind;
 use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_tokio::mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_tokio::mcutt_store::MemoryStore;
@@ -24,19 +23,17 @@ const LONG: Duration = Duration::from_secs(3);
 /// Too big for the socket buffers.
 const BIG: usize = 32 * 1024 * 1024;
 
-fn connect(keep_alive: u16) -> ConnectBuilder<'static> {
-    ConnectBuilder::create(CLIENT_ID)
-        .unwrap()
-        .keepalive(KeepAlive::from(keep_alive))
-}
-
 /// Connects a client with a keep alive in seconds.
 async fn client(keep_alive: u16) -> (MockBroker, Client, MockPeer) {
     let options = Options::new()
         .max_inflight(NonZero::new(1).unwrap())
         .max_send_size(2 * BIG);
 
-    connect_with_options(MemoryStore::new(), connect(keep_alive), false, options).await
+    let builder = builder()
+        .keep_alive(KeepAlive::from(keep_alive))
+        .options(options);
+
+    connect_with_store(MemoryStore::new(), builder, false).await
 }
 
 /// Receives until the first error.
@@ -80,10 +77,7 @@ fn silent_server_is_detected() {
             writer.publish(publish).await.unwrap();
 
             let accept = broker.accept_later(connack(true, 0));
-            reader
-                .reconnect(broker.addr(), CONN_TIMEOUT, connect(1))
-                .await
-                .unwrap();
+            reader.connect(&url(&broker)).await.unwrap();
             peer = accept.join().unwrap().0;
             peer.send(&puback(pkid.get()));
             assert_eq!(peer.expect_packet("PUBLISH").pkid(), pkid.get());
