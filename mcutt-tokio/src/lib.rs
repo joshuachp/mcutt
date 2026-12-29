@@ -1,4 +1,6 @@
-//! Async client implementation using the [`tokio`] [`TcpStream`].
+//! Async client implementation using the [`tokio`] [`TcpStream`](tokio::net::TcpStream).
+//!
+//! With the `rustls` feature the connection can use TLS, see `Connection::create_tls`.
 //!
 //! The [`Connection`] can be used from a single task, or [split](Connection::split) to send and
 //! receive from different ones.
@@ -18,7 +20,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::net::ToSocketAddrs;
 use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, instrument, trace, warn};
@@ -38,13 +40,20 @@ use mcutt_session::{Liveness, Session, State, closed_error};
 use mcutt_store::{MemoryStore, Store};
 
 use self::shared::{LoseGuard, Output, Shared};
+use self::stream::{Stream, Transport};
 
 pub use mcutt_core;
 pub use mcutt_packets;
 pub use mcutt_session::{Backoff, Options};
 pub use mcutt_store;
+#[cfg(feature = "rustls")]
+pub use rustls;
+
+#[cfg(feature = "rustls")]
+pub use mcutt_session::tls::Tls;
 
 mod shared;
+mod stream;
 
 /// Bytes of the responses waiting to be written over which no other packet is read.
 ///
@@ -202,7 +211,11 @@ pub trait Receiver {
 }
 
 /// Opens the socket, trying the addresses in order.
-async fn connect_socket(addr: impl ToSocketAddrs, timeout: Duration) -> Result<TcpStream, Error> {
+async fn connect_socket(
+    addr: impl ToSocketAddrs,
+    timeout: Duration,
+    transport: &Transport,
+) -> Result<Stream, Error> {
     let addrs = tokio::net::lookup_host(addr)
         .await
         .map_err(|error| Error::from_io(&error, "while resolving the address"))?;
@@ -210,12 +223,12 @@ async fn connect_socket(addr: impl ToSocketAddrs, timeout: Duration) -> Result<T
     let mut last_error = Error::new(ErrorKind::Invalid, "socket addrs");
 
     for addr in addrs {
-        let res = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        let res = match tokio::time::timeout(timeout, Stream::connect(addr, transport)).await {
             Ok(res) => res,
             Err(elapsed) => Err(elapsed.into()),
         };
 
-        match res.and_then(|stream| stream.set_nodelay(true).map(|()| stream)) {
+        match res {
             Ok(stream) => return Ok(stream),
             Err(error) => {
                 debug!(%addr, %error, "couldn't connect to the address");
@@ -248,6 +261,43 @@ impl Connection {
     /// The timeout is for each one of the addresses, they are tried in order until one succeeds.
     pub async fn create(addr: impl ToSocketAddrs, timeout: Duration) -> Result<Self, Error> {
         Self::create_with_store(addr, timeout, MemoryStore::new()).await
+    }
+
+    /// Creates a new connection from a socket using TLS, with an empty [`MemoryStore`].
+    ///
+    /// It uses the default [`Options`], see [`Connection::create_tls_with_options`] to change them.
+    ///
+    /// The [`ClientConfig`](rustls::ClientConfig) needs a crypto provider, one must be enabled in the
+    /// features of `rustls` by the application.
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    ///
+    /// use mcutt_tokio::rustls::ClientConfig;
+    /// use mcutt_tokio::{Connection, Tls};
+    /// use rustls_platform_verifier::ConfigVerifierExt;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let config = Arc::new(ClientConfig::with_platform_verifier()?);
+    /// let tls = Tls::new(config, "broker.example.com".try_into()?);
+    ///
+    /// let connection =
+    ///     Connection::create_tls("broker.example.com:8883", Duration::from_secs(10), tls).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// See [`Connection::create_tls_with_options`].
+    #[cfg(feature = "rustls")]
+    pub async fn create_tls(
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        tls: Tls,
+    ) -> Result<Self, Error> {
+        Self::create_tls_with_options(addr, timeout, tls, MemoryStore::new(), Options::new()).await
     }
 }
 
@@ -288,15 +338,48 @@ where
         store: T,
         options: Options,
     ) -> Result<Self, Error> {
+        Self::open(addr, timeout, store, options, &Transport::Tcp).await
+    }
+
+    /// Creates a new connection from a socket using TLS, with the packets sent on the previous ones
+    /// and the limits for the packets.
+    ///
+    /// It's like [`Connection::create_with_options`], but it also completes the TLS handshake. The
+    /// timeout is for both opening the socket and the handshake, for each one of the addresses.
+    ///
+    /// The settings are used again by [`Connection::reconnect`].
+    ///
+    /// # Errors
+    ///
+    /// With [`InvalidData`](std::io::ErrorKind::InvalidData) if the handshake fails, for example if
+    /// the certificate of the Server is not valid. The reason is logged.
+    #[cfg(feature = "rustls")]
+    pub async fn create_tls_with_options(
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        tls: Tls,
+        store: T,
+        options: Options,
+    ) -> Result<Self, Error> {
+        Self::open(addr, timeout, store, options, &Transport::Tls(tls)).await
+    }
+
+    async fn open(
+        addr: impl ToSocketAddrs,
+        timeout: Duration,
+        store: T,
+        options: Options,
+        transport: &Transport,
+    ) -> Result<Self, Error> {
         let buf = FrameBuffer::with_capacity(options.get_max_receive_size())
             .ok_or(Error::new(ErrorKind::Invalid, "max receive size"))?;
 
-        let stream = connect_socket(addr, timeout).await?;
+        let stream = connect_socket(addr, timeout, transport).await?;
 
         Self::new(stream, buf, store, options)
     }
 
-    fn new(stream: TcpStream, buf: FrameBuffer, store: T, options: Options) -> Result<Self, Error> {
+    fn new(stream: Stream, buf: FrameBuffer, store: T, options: Options) -> Result<Self, Error> {
         let session = Session::new(store);
         let inflight = session.in_flight()?;
 
@@ -555,7 +638,7 @@ where
 #[derive(Debug)]
 pub struct ReaderHalf<T = MemoryStore> {
     /// The current socket, replaced only by the reader.
-    stream: Arc<TcpStream>,
+    stream: Arc<Stream>,
     buf: FrameBuffer,
     /// Ticks when a PINGREQ could be needed, see [`Liveness::interval`].
     ///
@@ -620,11 +703,11 @@ where
         }
 
         while self.buf.unfilled()?.is_some() {
-            let (unwritten, responses, deadline) = {
+            let (written, responses, deadline) = {
                 let output = self.shared.output()?;
 
                 (
-                    output.queue.unwritten(),
+                    output.is_written(),
                     output.queue.responses(),
                     output.deadline(),
                 )
@@ -637,7 +720,7 @@ where
 
                 () = self.shared.closed(epoch) => return Err(closed_error()),
                 () = tick(&mut self.keep_alive) => Event::Tick,
-                res = self.stream.writable(), if unwritten > 0 => Event::Writable(res),
+                res = self.stream.writable(), if !written => Event::Writable(res),
                 res = self.stream.readable(), if responses < MAX_RESPONSES => {
                     Event::Readable(res)
                 }
@@ -847,7 +930,8 @@ where
     /// [`ConnAck::session_present`] is `false` the Server lost the subscriptions, so the application
     /// must subscribe again.
     ///
-    /// The timeout is for each one of the addresses, and then for the CONNACK.
+    /// The timeout is for each one of the addresses, and then for the CONNACK. With TLS the settings
+    /// are the same of the previous connection.
     ///
     /// # Errors
     ///
@@ -871,11 +955,13 @@ where
         self.shared.state().ensure_lost()?;
         self.shared.check_connect(&connect)?;
 
+        let transport = self.stream.transport();
+
         let stream = tokio::select! {
             biased;
 
             () = self.shared.disconnected() => return Err(closed_error()),
-            res = connect_socket(addr, timeout) => Arc::new(res?),
+            res = connect_socket(addr, timeout, &transport) => Arc::new(res?),
         };
 
         let epoch = self

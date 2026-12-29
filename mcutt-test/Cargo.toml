@@ -10,3 +10,6 @@ description = "Mock MQTT broker for the tests of the mcutt clients"
 
 [dependencies]
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = { workspace = true }

@@ -1,17 +1,23 @@
 //! Mock MQTT broker for the tests of the mcutt clients.
 //!
-//! It talks to the client over a loopback TCP socket. Every packet the client sends is decoded here,
+//! It talks to the client over a loopback TCP socket, optionally with TLS. Every packet the client sends is decoded here,
 //! independently from `mcutt-packets`.
 
 #![allow(missing_docs)]
 
-use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener};
 use std::num::NonZero;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mcutt_packets::v3::publish::builder::PublishQos;
+
+use self::stream::PeerStream;
+use self::tls::ServerTls;
+
+mod stream;
+pub mod tls;
 
 /// Default timeout to wait for a packet from the client.
 pub const WAIT: Duration = Duration::from_millis(1000);
@@ -66,6 +72,7 @@ where
 /// Mock MQTT broker listening on the loopback.
 pub struct MockBroker {
     listener: TcpListener,
+    tls: Option<ServerTls>,
 }
 
 impl Default for MockBroker {
@@ -78,7 +85,21 @@ impl MockBroker {
     pub fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock broker");
 
-        Self { listener }
+        Self {
+            listener,
+            tls: None,
+        }
+    }
+
+    /// Creates a broker that accepts only TLS connections.
+    ///
+    /// The client completes the handshake before it's returned, so [`MockBroker::accept`] must be
+    /// called from another thread.
+    pub fn tls(tls: &ServerTls) -> Self {
+        Self {
+            tls: Some(tls.clone()),
+            ..Self::new()
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -90,7 +111,23 @@ impl MockBroker {
 
         stream.set_nodelay(true).expect("nodelay");
 
-        MockPeer { stream }
+        MockPeer {
+            stream: PeerStream::new(stream, self.tls.as_ref()),
+        }
+    }
+
+    /// Accepts a client from another thread, without sending anything.
+    pub fn accept_thread(&self) -> std::thread::JoinHandle<MockPeer> {
+        let broker = self.try_clone();
+
+        std::thread::spawn(move || broker.accept())
+    }
+
+    fn try_clone(&self) -> Self {
+        Self {
+            listener: self.listener.try_clone().expect("clone listener"),
+            tls: self.tls.clone(),
+        }
     }
 }
 
@@ -99,9 +136,7 @@ impl MockBroker {
     ///
     /// Used with a client that waits for the CONNACK. It returns the CONNECT too.
     pub fn accept_later(&self, connack: Vec<u8>) -> std::thread::JoinHandle<(MockPeer, RawPacket)> {
-        let broker = Self {
-            listener: self.listener.try_clone().expect("clone listener"),
-        };
+        let broker = self.try_clone();
 
         std::thread::spawn(move || {
             let mut peer = broker.accept();
@@ -116,14 +151,13 @@ impl MockBroker {
 
 /// Server side of a client connection.
 pub struct MockPeer {
-    stream: TcpStream,
+    stream: PeerStream,
 }
 
 impl MockPeer {
     /// Writes raw bytes to the client.
     pub fn send(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).expect("write to client");
-        self.stream.flush().expect("flush to client");
     }
 
     fn read_exact_until(&mut self, buf: &mut [u8], deadline: Instant) -> Result<(), ReadError> {
@@ -265,7 +299,7 @@ impl MockPeer {
     ///
     /// Used to unblock a client waiting in `recv` that correctly didn't surface a packet.
     pub fn send_delayed(&self, bytes: Vec<u8>, delay: Duration) {
-        let mut stream = self.stream.try_clone().expect("clone peer stream");
+        let stream = self.stream.clone();
 
         std::thread::spawn(move || {
             std::thread::sleep(delay);
@@ -275,7 +309,7 @@ impl MockPeer {
 
     /// Keeps sending the bytes from another thread, until the connection is closed.
     pub fn send_repeatedly(&self, bytes: Vec<u8>, interval: Duration) {
-        let mut stream = self.stream.try_clone().expect("clone peer stream");
+        let stream = self.stream.clone();
 
         std::thread::spawn(move || {
             while stream.write_all(&bytes).is_ok() {
@@ -323,7 +357,7 @@ impl MockPeer {
     ///
     /// The interval is an average: if a sleep is too long, the next reads don't wait.
     pub fn read_slowly(
-        mut self,
+        self,
         total: usize,
         chunk: usize,
         interval: Duration,
@@ -345,9 +379,14 @@ impl MockPeer {
         })
     }
 
+    /// Changes the TLS keys, the client must respond.
+    pub fn refresh_keys(&self) {
+        self.stream.refresh_keys();
+    }
+
     /// Closes the server side of the connection.
     pub fn shutdown(&self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        self.stream.shutdown();
     }
 }
 

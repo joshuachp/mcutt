@@ -10,12 +10,20 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Sync MQTT client of the mcutt library, using the standard library sockets"
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Enable the TLS connections using rustls, the application chooses the crypto provider
+rustls = ["dep:rustls", "mcutt-session/rustls"]
+
 [dependencies]
 mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
 mcutt-session = { workspace = true }
 mcutt-store = { workspace = true }
 mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
+rustls = { workspace = true, optional = true, features = ["std"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -35,6 +43,8 @@ eyre = { workspace = true }
 mcutt-test = { path = "../mcutt-test" }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
+rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+rustls-platform-verifier = { workspace = true }
 tracing-error = { workspace = true }
 tracing-subscriber = { workspace = true }
 

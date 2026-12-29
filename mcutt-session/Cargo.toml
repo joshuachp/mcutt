@@ -10,12 +10,21 @@ repository.workspace = true
 rust-version.workspace = true
 description = "State of an MQTT connection, without I/O, shared by the mcutt clients"
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# State of the TLS sessions
+rustls = ["dep:rustls", "mcutt-packets/std"]
+
 [dependencies]
 mcutt-core = { workspace = true, features = ["alloc"] }
 mcutt-packets = { workspace = true, features = ["alloc", "mqtt_3_1_1"] }
 mcutt-store = { workspace = true }
+rustls = { workspace = true, optional = true, features = ["std"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
 mcutt-packets = { workspace = true, features = ["std"] }
+mcutt-test = { path = "../mcutt-test" }
 pretty_assertions = { workspace = true }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use eyre::WrapErr;
 
-use crate::broker_addr;
+use crate::{broker_addr, broker_tls_addr};
 
 /// Connection accepted by the proxy.
 #[derive(Debug)]
@@ -33,6 +33,15 @@ pub struct Proxy {
 impl Proxy {
     /// Starts the proxy on a free port of the loopback.
     pub fn start() -> eyre::Result<Self> {
+        Self::start_with(broker_addr())
+    }
+
+    /// Starts the proxy for the broker using TLS, the bytes are forwarded without decrypting them.
+    pub fn start_tls() -> eyre::Result<Self> {
+        Self::start_with(broker_tls_addr())
+    }
+
+    fn start_with(broker: String) -> eyre::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").wrap_err("couldn't bind the proxy")?;
         let addr = listener.local_addr()?;
         let links = Links::default();
@@ -42,7 +51,7 @@ impl Proxy {
             move || {
                 for client in listener.incoming() {
                     // The client gets an error, since the socket is closed
-                    if let Err(error) = client.and_then(|client| forward(client, &links)) {
+                    if let Err(error) = client.and_then(|client| forward(client, &broker, &links)) {
                         eprintln!("couldn't forward the connection: {error}");
                     }
                 }
@@ -81,8 +90,8 @@ impl Proxy {
 }
 
 /// Copies the bytes between the client and the broker, in both directions.
-fn forward(client: TcpStream, links: &Mutex<Vec<Link>>) -> io::Result<()> {
-    let broker = TcpStream::connect(broker_addr())?;
+fn forward(client: TcpStream, broker: &str, links: &Mutex<Vec<Link>>) -> io::Result<()> {
+    let broker = TcpStream::connect(broker)?;
     client.set_nodelay(true)?;
     broker.set_nodelay(true)?;
 
