@@ -48,9 +48,22 @@ mcutt-store = { workspace = true, optional = true }
 mcutt-sync = { workspace = true, optional = true }
 mcutt-tokio = { workspace = true, optional = true }
 
-# Used by the examples in the crate documentation
+# Used by the benchmarks, and by the examples in the crate documentation
 [dev-dependencies]
+criterion = { workspace = true }
+eyre = { workspace = true }
+mcutt-test = { path = "../mcutt-test", features = ["broker"] }
+rusqlite = { workspace = true }
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-platform-verifier = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lib]
+# Its test harness doesn't accept the arguments of criterion
+bench = false
+
+[[bench]]
+name = "clients"
+harness = false
+required-features = ["rustls", "sqlite", "sync", "tokio"]

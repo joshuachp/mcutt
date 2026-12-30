@@ -1413,12 +1413,16 @@ checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 name = "mcutt"
 version = "0.3.0"
 dependencies = [
+ "criterion",
+ "eyre",
  "mcutt-core",
  "mcutt-embedded",
  "mcutt-packets",
  "mcutt-store",
  "mcutt-sync",
+ "mcutt-test",
  "mcutt-tokio",
+ "rusqlite",
  "rustls",
  "rustls-platform-verifier",
  "tempfile",
@@ -1451,7 +1455,6 @@ dependencies = [
  "mcutt-store",
  "mcutt-test",
  "pretty_assertions",
- "rand",
  "rand_core 0.6.4",
  "rstest",
  "smoltcp",
@@ -1509,8 +1512,6 @@ name = "mcutt-sync"
 version = "0.3.0"
 dependencies = [
  "color-eyre",
- "criterion",
- "eyre",
  "mcutt-core",
  "mcutt-packets",
  "mcutt-session",
@@ -1519,9 +1520,7 @@ dependencies = [
  "mio",
  "nix",
  "pretty_assertions",
- "rand",
  "rstest",
- "rusqlite",
  "rustls",
  "rustls-platform-verifier",
  "tempfile",
@@ -1549,17 +1548,13 @@ name = "mcutt-tokio"
 version = "0.3.0"
 dependencies = [
  "color-eyre",
- "criterion",
- "eyre",
  "mcutt-core",
  "mcutt-packets",
  "mcutt-session",
  "mcutt-store",
  "mcutt-test",
  "pretty_assertions",
- "rand",
  "rstest",
- "rusqlite",
  "rustls",
  "rustls-platform-verifier",
  "socket2",

@@ -22,7 +22,6 @@ mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
 mcutt-session = { workspace = true, features = ["std", "tracing"] }
 mcutt-store = { workspace = true, features = ["alloc"] }
-rand = { workspace = true }
 rustls = { workspace = true, optional = true, features = ["std"] }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
@@ -32,33 +31,13 @@ url = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 color-eyre = { workspace = true }
-criterion = { workspace = true }
-eyre = { workspace = true }
 mcutt-store = { workspace = true, features = ["sqlite", "vendored"] }
 mcutt-test = { path = "../mcutt-test", features = ["broker"] }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
-rusqlite = { workspace = true }
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-platform-verifier = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-error = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-[[bench]]
-name = "publish"
-harness = false
-
-[[bench]]
-name = "receive"
-harness = false
-
-[[bench]]
-name = "store"
-harness = false
-
-[[bench]]
-name = "tls"
-harness = false
-required-features = ["rustls"]

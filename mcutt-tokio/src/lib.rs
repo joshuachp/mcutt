@@ -192,10 +192,10 @@ use self::stream::Stream;
 pub use self::builder::ClientBuilder;
 pub use mcutt_core;
 pub use mcutt_packets;
+pub use mcutt_session::rand;
 pub use mcutt_session::{Backoff, BrokerUrl, NeedsStore, NeedsTls, Options, Percentage, TlsChosen};
 pub use mcutt_store;
 pub use mcutt_store::MemoryStore;
-pub use rand;
 #[cfg(feature = "rustls")]
 pub use rustls;
 pub use url;

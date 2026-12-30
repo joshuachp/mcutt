@@ -1,33 +1,26 @@
-//! Setup shared by the benchmarks.
-
-// Each benchmark uses only some of the helpers
-#![allow(dead_code)]
+//! Helpers for the tokio client.
 
 use std::hint::black_box;
 use std::time::Instant;
 
 use criterion::Bencher;
-use mcutt_tokio::mcutt_packets::v3::Qos;
-use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_tokio::mcutt_store::Store;
-use mcutt_tokio::{
-    BrokerUrl, Client, ClientBuilder, MemoryStore, Options, Receiver, Sender, TlsChosen,
+use mcutt::mcutt_packets::v3::Qos;
+use mcutt::mcutt_packets::v3::connect::KeepAlive;
+use mcutt::mcutt_packets::v3::packet::Packet;
+use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
+use mcutt::mcutt_store::Store;
+use mcutt::mcutt_tokio::{
+    BrokerUrl, Client, ClientBuilder, MemoryStore, Options, ReaderHalf, Receiver, Sender,
+    TlsChosen, WriterHalf,
 };
+use mcutt_test::qos1;
 use tokio::runtime::Runtime;
 
-pub const BROKER: &str = "mqtt://127.0.0.1";
+use super::{BROKER, message, publish_qos};
 
-/// Sizes of the payloads, they are less than the default limit for a packet.
-pub const PAYLOADS: [usize; 3] = [16, 1024, 64 * 1024];
-
-/// Creates the runtime used by all the benchmarks of a target.
+/// Creates the runtime used by a benchmark.
 pub fn runtime() -> Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime")
+    Runtime::new().expect("tokio runtime")
 }
 
 /// Connects to the broker without TLS.
@@ -40,11 +33,30 @@ pub async fn connect(client_id: &str, options: Options) -> eyre::Result<Client> 
     connect_with(builder, BROKER).await
 }
 
+/// Connects to the broker with TLS.
+pub async fn connect_tls(client_id: &str) -> eyre::Result<Client> {
+    let builder = Client::builder(client_id)
+        .store(MemoryStore::new())
+        .tls_config(super::tls::config()?);
+
+    connect_with(builder, super::tls::BROKER).await
+}
+
+/// Connects to the broker without TLS, using a store.
+pub async fn connect_store<T>(client_id: &str, store: T) -> eyre::Result<Client<T>>
+where
+    T: Store + Send,
+{
+    let builder = Client::builder(client_id).store(store).without_tls();
+
+    connect_with(builder, BROKER).await
+}
+
 /// Connects with a clean session, and without the keep alive.
 ///
 /// Many benchmarks never call `recv`, so the client wouldn't send the PINGREQ while it's idle and the
 /// broker would close the connection.
-pub async fn connect_with<T>(
+async fn connect_with<T>(
     builder: ClientBuilder<T, TlsChosen>,
     broker: &str,
 ) -> eyre::Result<Client<T>>
@@ -87,11 +99,7 @@ where
     T: Store + Send,
 {
     let pkid = client.reserve_pkid().unwrap();
-    let qos = match qos {
-        Qos::AtMostOnce => unreachable!("it's never acknowledged"),
-        Qos::AtLeastOnce => PublishQos::AtLeastOnce { pkid, dup: false },
-        Qos::ExactlyOnce => PublishQos::ExactlyOnce { pkid, dup: false },
-    };
+    let qos = publish_qos(qos, pkid);
 
     client.publish(black_box(message).qos(qos)).await.unwrap();
 
@@ -107,6 +115,33 @@ where
 
         return;
     }
+}
+
+/// Publishes messages with QoS 1 from another task, while receiving their acknowledgements.
+pub async fn publish_inflight<T>(reader: &mut ReaderHalf<T>, writer: &WriterHalf<T>, count: u64)
+where
+    T: Store + Send + 'static,
+{
+    let writer = writer.clone();
+    let send = tokio::spawn(async move {
+        for _ in 0..count {
+            let pkid = writer.reserve_pkid().unwrap();
+
+            writer
+                .publish(black_box(message()).qos(qos1(pkid)))
+                .await
+                .unwrap();
+        }
+    });
+
+    let mut acked = 0;
+    while acked < count {
+        if let Packet::PubAck(_) = reader.recv().await.unwrap() {
+            acked += 1;
+        }
+    }
+
+    send.await.unwrap();
 }
 
 /// Closes the connection of a benchmark.
