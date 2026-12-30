@@ -20,9 +20,10 @@ rustls = ["dep:rustls", "mcutt-session/rustls"]
 [dependencies]
 mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
-mcutt-session = { workspace = true, features = ["alloc", "tracing"] }
+mcutt-session = { workspace = true, features = ["std", "tracing"] }
 mcutt-store = { workspace = true, features = ["alloc"] }
 mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
+rand = { workspace = true }
 rustls = { workspace = true, optional = true, features = ["std"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
 url = { workspace = true, features = ["std"] }

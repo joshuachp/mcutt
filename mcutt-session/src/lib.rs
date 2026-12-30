@@ -7,6 +7,7 @@
 //! # Feature flags
 //!
 //! - `alloc`: Enables the types that need an allocator, like the URL of the broker.
+//! - `std`: Enables `Backoff::new`, with a random number generator seeded by the operating system.
 //! - `heapless`: Keeps the packets to send again in a queue with a fixed size.
 //! - `rustls`: Enables the state of the TLS sessions.
 //! - `tracing`: Logs with [tracing](https://docs.rs/tracing), that needs an allocator.
@@ -18,7 +19,7 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(feature = "rustls")]
+#[cfg(feature = "std")]
 extern crate std;
 
 use core::num::NonZero;
@@ -41,6 +42,7 @@ mod incoming;
 mod liveness;
 mod macros;
 mod options;
+mod percentage;
 mod queue;
 #[cfg(feature = "alloc")]
 mod settings;
@@ -60,6 +62,7 @@ pub use self::broker_url::BrokerUrl;
 pub use self::builder_state::NeedsStore;
 pub use self::liveness::Liveness;
 pub use self::options::Options;
+pub use self::percentage::Percentage;
 pub use self::queue::PkidQueue;
 #[cfg(feature = "alloc")]
 pub use self::settings::ConnectSettings;
