@@ -350,14 +350,25 @@ impl MockPeer {
 
     /// Writes some bytes at a time from another thread.
     pub fn send_slowly(
-        mut self,
+        self,
         bytes: Vec<u8>,
         chunk: usize,
         interval: Duration,
     ) -> std::thread::JoinHandle<Self> {
+        let chunks = bytes.chunks(chunk).map(<[u8]>::to_vec).collect();
+
+        self.send_chunks(chunks, interval)
+    }
+
+    /// Writes the chunks in order from another thread, waiting after each one.
+    pub fn send_chunks(
+        mut self,
+        chunks: Vec<Vec<u8>>,
+        interval: Duration,
+    ) -> std::thread::JoinHandle<Self> {
         std::thread::spawn(move || {
-            for chunk in bytes.chunks(chunk) {
-                self.send(chunk);
+            for chunk in chunks {
+                self.send(&chunk);
                 std::thread::sleep(interval);
             }
 

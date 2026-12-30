@@ -651,15 +651,21 @@ fn receives_packet_split_across_writes() {
 
         // In the fixed header, in the topic, and in the payload
         let mut start = 0;
-        for (i, end) in [1, 2, 6, 100, bytes.len()].into_iter().enumerate() {
-            let delay = DELAY * u32::try_from(i + 1).unwrap();
-            peer.send_delayed(bytes[start..end].to_vec(), delay);
-            start = end;
-        }
+        let chunks = [1, 2, 6, 100, bytes.len()]
+            .into_iter()
+            .map(|end| {
+                let chunk = bytes[start..end].to_vec();
+                start = end;
+                chunk
+            })
+            .collect();
+        let sender = peer.send_chunks(chunks, DELAY);
 
         assert_eq!(
             recv_publish(&mut client),
             ("a/b".to_string(), payload, None)
         );
+
+        sender.join().expect("broker thread");
     });
 }

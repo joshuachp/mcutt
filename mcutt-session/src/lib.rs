@@ -69,6 +69,7 @@ pub use self::settings::ConnectSettings;
 pub use self::state::{State, Status, closed_error};
 #[cfg(feature = "alloc")]
 pub use self::transport::{NeedsTls, TlsChosen, Transport};
+pub use rand;
 
 /// Maximum bytes for a single write on Windows, it's the default size of the send buffer.
 const WINDOWS_MAX_WRITE: usize = 64 * 1024;

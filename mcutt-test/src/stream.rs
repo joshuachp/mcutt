@@ -43,7 +43,16 @@ impl PeerStream {
     }
 
     pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.socket.set_read_timeout(timeout)
+        match self.socket.set_read_timeout(timeout) {
+            // macOS refuses to set the options of a socket closed in both directions. The next read
+            // doesn't wait: it returns the bytes left, the end of the stream or the error.
+            Err(error)
+                if cfg!(target_vendor = "apple") && error.kind() == ErrorKind::InvalidInput =>
+            {
+                Ok(())
+            }
+            res => res,
+        }
     }
 
     /// Reads some bytes, it returns 0 when the connection is closed.

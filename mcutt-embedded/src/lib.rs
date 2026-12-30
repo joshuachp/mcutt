@@ -210,10 +210,10 @@ pub use embedded_io_async;
 pub use embedded_tls;
 pub use mcutt_core;
 pub use mcutt_packets;
+pub use mcutt_session::rand;
 pub use mcutt_session::{Backoff, NeedsStore, Percentage, PkidQueue};
 pub use mcutt_store;
 pub use mcutt_store::HeaplessStore;
-pub use rand;
 
 mod builder;
 mod connector;
