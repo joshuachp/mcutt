@@ -79,7 +79,7 @@ impl<'a> Encode<SubscribeFilter<'a>> for TopicFilter<'a> {
         })
     }
 
-    fn write_sync<W>(
+    fn write<W>(
         writer: &mut W,
         value: &SubscribeFilter<'a>,
     ) -> Result<usize, mcutt_core::bytes::Error>
@@ -87,7 +87,7 @@ impl<'a> Encode<SubscribeFilter<'a>> for TopicFilter<'a> {
         W: WriteBytes,
     {
         // The filters are validated by the SUBSCRIBE before anything is written
-        let topic = Buff::write_sync(writer, value.topic.as_bytes())?;
+        let topic = Buff::write(writer, value.topic.as_bytes())?;
         writer.write_bytes(value.qos.as_bytes(), "while writing SUBSCRIBE topic filter")?;
 
         Ok(topic + size_of::<RequestedQos>())

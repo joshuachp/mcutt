@@ -47,11 +47,11 @@ impl Encode<()> for PingReq {
         Ok(0)
     }
 
-    fn write_sync<W>(writer: &mut W, _value: &()) -> Result<usize, mcutt_core::bytes::Error>
+    fn write<W>(writer: &mut W, _value: &()) -> Result<usize, mcutt_core::bytes::Error>
     where
         W: WriteBytes,
     {
-        FixedHeaderBuilder::new(ControlPacketType::PingReq).write_sync(writer)
+        FixedHeaderBuilder::new(ControlPacketType::PingReq).write(writer)
     }
 }
 
@@ -83,7 +83,7 @@ mod tests {
     fn should_encode_and_decode_pingreq() {
         let mut buf = Vec::new();
 
-        let written = PingReq::write_sync(&mut buf, &()).unwrap();
+        let written = PingReq::write(&mut buf, &()).unwrap();
         assert_eq!(buf.len(), written);
 
         PingReq::parse(&buf).unwrap();

@@ -81,7 +81,7 @@ impl<'a> Encode<SubAckBuilder<'a>> for SubAck {
         })
     }
 
-    fn write_sync<W>(writer: &mut W, value: &SubAckBuilder<'a>) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &SubAckBuilder<'a>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
@@ -89,9 +89,9 @@ impl<'a> Encode<SubAckBuilder<'a>> for SubAck {
 
         let mut written = FixedHeaderBuilder::new(ControlPacketType::SubAck)
             .remaining_length(remaining_length)?
-            .write_sync(writer)?;
+            .write(writer)?;
 
-        written += PacketId::write_sync(writer, &value.pkid)?;
+        written += PacketId::write(writer, &value.pkid)?;
 
         let bytes = value.return_codes.as_bytes();
         writer.write_bytes(bytes, "while writing SUBACK return codes")?;
@@ -213,7 +213,7 @@ mod tests {
 
         let mut buf = Vec::new();
 
-        let written = SubAck::write_sync(&mut buf, &suback).unwrap();
+        let written = SubAck::write(&mut buf, &suback).unwrap();
         assert_eq!(written, buf.len());
 
         let res = SubAck::consume(&buf).unwrap();

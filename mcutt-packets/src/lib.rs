@@ -24,7 +24,7 @@
 //! let mut buf = [0; 64];
 //!
 //! let publish = PublishBuilder::new("sensors/temperature", b"21.5");
-//! let written = Publish::write_sync(&mut SliceWriter::new(&mut buf), &publish)?;
+//! let written = Publish::write(&mut SliceWriter::new(&mut buf), &publish)?;
 //!
 //! // The rest are the bytes of the next packets
 //! let (packet, rest) = Packet::parse(&buf[..written])?;

@@ -54,7 +54,7 @@ impl Queue {
 
         let len = self.buf.len();
 
-        P::write_sync(&mut self.buf, value)
+        P::write(&mut self.buf, value)
             .map(drop)
             .inspect_err(|_| self.buf.truncate(len))
     }
@@ -480,7 +480,7 @@ where
 
         self.options.check_send_size::<Connect, _>(connect)?;
 
-        Connect::write_sync(&mut std::io::sink(), connect).map(drop)
+        Connect::write(&mut std::io::sink(), connect).map(drop)
     }
 
     /// Starts to send the CONNECT, returning the epoch of the connection.
@@ -727,7 +727,7 @@ where
         }
 
         // An invalid one would make every reconnection fail
-        Publish::write_sync(&mut std::io::sink(), publish)?;
+        Publish::write(&mut std::io::sink(), publish)?;
 
         debug!("connection lost, storing the PUBLISH");
 

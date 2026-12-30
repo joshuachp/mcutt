@@ -113,13 +113,13 @@ impl Encode<str> for MqttStr {
             .ok_or(Error::new(ErrorKind::Overflow, "string length"))
     }
 
-    fn write_sync<W>(writer: &mut W, value: &str) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &str) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
         Self::validate_value(value)?;
 
-        Buff::write_sync(writer, value.as_bytes())
+        Buff::write(writer, value.as_bytes())
             .map_err(|error| Error::new(error.kind(), "writing MQTT string"))
     }
 }

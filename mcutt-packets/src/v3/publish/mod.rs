@@ -121,13 +121,13 @@ impl Encode<PublishAck> for PublishAck {
         PacketId::encode_len(&value.pkid())
     }
 
-    fn write_sync<W>(writer: &mut W, value: &PublishAck) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &PublishAck) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
         match value {
-            PublishAck::PubAck(pkid) => ack::PubAck::write_sync(writer, pkid),
-            PublishAck::PubRec(pkid) => rec::PubRec::write_sync(writer, pkid),
+            PublishAck::PubAck(pkid) => ack::PubAck::write(writer, pkid),
+            PublishAck::PubRec(pkid) => rec::PubRec::write(writer, pkid),
         }
     }
 }
@@ -175,15 +175,15 @@ impl Encode<Response> for Response {
         PacketId::encode_len(&value.pkid())
     }
 
-    fn write_sync<W>(writer: &mut W, value: &Response) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &Response) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
         match value {
-            Response::PubAck(pkid) => ack::PubAck::write_sync(writer, pkid),
-            Response::PubRec(pkid) => rec::PubRec::write_sync(writer, pkid),
-            Response::PubRel(pkid) => rel::PubRel::write_sync(writer, pkid),
-            Response::PubComp(pkid) => comp::PubComp::write_sync(writer, pkid),
+            Response::PubAck(pkid) => ack::PubAck::write(writer, pkid),
+            Response::PubRec(pkid) => rec::PubRec::write(writer, pkid),
+            Response::PubRel(pkid) => rel::PubRel::write(writer, pkid),
+            Response::PubComp(pkid) => comp::PubComp::write(writer, pkid),
         }
     }
 }
@@ -255,7 +255,7 @@ impl<'a> Encode<PublishBuilder<'a>> for Publish<'a> {
             .ok_or(Error::new(ErrorKind::Overflow, "PUBLISH encode len"))
     }
 
-    fn write_sync<W>(writer: &mut W, value: &PublishBuilder<'a>) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &PublishBuilder<'a>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
@@ -265,13 +265,13 @@ impl<'a> Encode<PublishBuilder<'a>> for Publish<'a> {
 
         let mut written = FixedHeaderBuilder::with_flags(ControlPacketType::Publish, value.flags())
             .remaining_length(rem_len)?
-            .write_sync(writer)?;
+            .write(writer)?;
 
         // Already validated
-        written += Buff::write_sync(writer, value.topic.as_bytes())?;
+        written += Buff::write(writer, value.topic.as_bytes())?;
 
         if let Some(pkid) = &value.pkid() {
-            written += PacketId::write_sync(writer, pkid)?;
+            written += PacketId::write(writer, pkid)?;
         }
 
         writer.write_bytes(value.payload, "while writing PUBLISH payload")?;
@@ -338,7 +338,7 @@ mod tests {
 
         let mut buf = Vec::new();
 
-        let len = Publish::write_sync(&mut buf, &publish).unwrap();
+        let len = Publish::write(&mut buf, &publish).unwrap();
 
         assert_eq!(buf.len(), len);
 
@@ -369,7 +369,7 @@ mod tests {
         ] {
             let mut buf = Vec::new();
 
-            let len = Response::write_sync(&mut buf, &response).unwrap();
+            let len = Response::write(&mut buf, &response).unwrap();
 
             assert_eq!(buf, [header, 2, 0, 10]);
             assert_eq!(len, buf.len());
@@ -388,7 +388,7 @@ mod tests {
             let publish = PublishBuilder::new("a/b", &[42]).retain().qos(qos);
 
             let mut buf = Vec::new();
-            Publish::write_sync(&mut buf, &publish).unwrap();
+            Publish::write(&mut buf, &publish).unwrap();
 
             assert_eq!(buf[..2], [header, len]);
 

@@ -214,7 +214,7 @@ where
     }
 }
 
-fn write_sync_array<const N: usize, W>(writer: &mut W, value: &u32) -> Result<usize, Error>
+fn write_array<const N: usize, W>(writer: &mut W, value: &u32) -> Result<usize, Error>
 where
     W: WriteBytes,
 {
@@ -230,15 +230,15 @@ impl Encode<u32> for RemainingLength<[u8]> {
         Self::len_from_u32(value)
     }
 
-    fn write_sync<W>(writer: &mut W, value: &u32) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &u32) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
         match value {
-            0..=127 => write_sync_array::<1, _>(writer, value),
-            128..=16_383 => write_sync_array::<2, _>(writer, value),
-            16_384..=2_097_151 => write_sync_array::<3, _>(writer, value),
-            2_097_152..=268_435_455 => write_sync_array::<4, _>(writer, value),
+            0..=127 => write_array::<1, _>(writer, value),
+            128..=16_383 => write_array::<2, _>(writer, value),
+            16_384..=2_097_151 => write_array::<3, _>(writer, value),
+            2_097_152..=268_435_455 => write_array::<4, _>(writer, value),
             _ => Err(Error::new(ErrorKind::OutOfRange, "remaining length")),
         }
     }
@@ -249,7 +249,7 @@ impl<const N: usize> Encode<u32> for RemainingLength<[u8; N]> {
         Ok(N)
     }
 
-    fn write_sync<W>(writer: &mut W, value: &u32) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &u32) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
@@ -259,7 +259,7 @@ impl<const N: usize> Encode<u32> for RemainingLength<[u8; N]> {
             return Err(Error::new(ErrorKind::OutOfRange, "remaining length array"));
         }
 
-        write_sync_array::<N, _>(writer, value)
+        write_array::<N, _>(writer, value)
     }
 }
 
@@ -324,8 +324,8 @@ mod tests {
 
             let mut buf = Vec::new();
 
-            let written = RemainingLengthSlice::write_sync(&mut buf, exp)
-                .unwrap_or_else(|_| panic!("case {exp}"));
+            let written =
+                RemainingLengthSlice::write(&mut buf, exp).unwrap_or_else(|_| panic!("case {exp}"));
 
             assert_eq!(written, case.len());
         }
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn should_check_too_big() {
-        let err = RemainingLengthArray::<4>::write_sync(&mut Vec::new(), &u32::MAX).unwrap_err();
+        let err = RemainingLengthArray::<4>::write(&mut Vec::new(), &u32::MAX).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::OutOfRange);
     }

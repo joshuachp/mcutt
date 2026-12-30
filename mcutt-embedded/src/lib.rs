@@ -460,7 +460,7 @@ where
 
         let connect = config.connect;
         options.check_send_size::<Connect, _>(&connect)?;
-        Connect::write_sync(&mut Sink, &connect)?;
+        Connect::write(&mut Sink, &connect)?;
 
         // Otherwise it would fail only after the Server accepted the connection
         if !config.connect.is_clean_session() && config.connect.client_id().len() > T::MAX_CLIENT_ID

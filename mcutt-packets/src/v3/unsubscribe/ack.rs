@@ -49,15 +49,15 @@ impl<'a> Encode<NonZero<u16>> for UnsubAck<'a> {
         PacketId::encode_len(value)
     }
 
-    fn write_sync<W>(writer: &mut W, value: &NonZero<u16>) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &NonZero<u16>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
         let mut written = FixedHeaderBuilder::new(ControlPacketType::UnsubAck)
             .remaining_length(Self::encode_len(value)?)?
-            .write_sync(writer)?;
+            .write(writer)?;
 
-        written += PacketId::write_sync(writer, value)?;
+        written += PacketId::write(writer, value)?;
 
         Ok(written)
     }
@@ -99,7 +99,7 @@ mod tests {
 
         let mut buf = Vec::new();
 
-        let written = UnsubAck::write_sync(&mut buf, &pkid).unwrap();
+        let written = UnsubAck::write(&mut buf, &pkid).unwrap();
         assert_eq!(written, buf.len());
 
         let res = UnsubAck::consume(&buf).unwrap();

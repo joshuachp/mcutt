@@ -33,11 +33,11 @@ impl FixedHeaderBuilder {
         Ok(self)
     }
 
-    pub(crate) fn write_sync<W>(self, writer: &mut W) -> Result<usize, Error>
+    pub(crate) fn write<W>(self, writer: &mut W) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
-        super::FixedHeaderSlice::write_sync(writer, &self)
+        super::FixedHeaderSlice::write(writer, &self)
     }
 
     fn default_flags(packet_type: ControlPacketType) -> TypeFlags {

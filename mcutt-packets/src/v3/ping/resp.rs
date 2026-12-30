@@ -38,11 +38,11 @@ impl Encode<()> for PingResp {
         Ok(0)
     }
 
-    fn write_sync<W>(writer: &mut W, _value: &()) -> Result<usize, mcutt_core::bytes::Error>
+    fn write<W>(writer: &mut W, _value: &()) -> Result<usize, mcutt_core::bytes::Error>
     where
         W: WriteBytes,
     {
-        FixedHeaderBuilder::new(ControlPacketType::PingResp).write_sync(writer)
+        FixedHeaderBuilder::new(ControlPacketType::PingResp).write(writer)
     }
 }
 
@@ -72,7 +72,7 @@ mod tests {
     fn should_encode_and_decode_pingresp() {
         let mut buf = Vec::new();
 
-        let written = PingResp::write_sync(&mut buf, &()).unwrap();
+        let written = PingResp::write(&mut buf, &()).unwrap();
         assert_eq!(buf.len(), written);
 
         PingResp::parse(&buf).unwrap();
