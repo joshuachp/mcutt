@@ -18,6 +18,7 @@ use embassy_time::{Duration, Instant, TimeoutError, with_deadline};
 use embedded_io_async::Write;
 use heapless::Deque;
 use mcutt_core::bytes::{Encode, ErrorKind, Sink, SliceWriter};
+use mcutt_core::logging::{debug, warn};
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::ping::PingReq;
@@ -27,7 +28,6 @@ use mcutt_session::{
     Liveness, Options, Resend, Session, State as ConnState, Status, closed_error, write_chunk,
 };
 
-use crate::macros::{debug, warning};
 use crate::{BoundedStore, Error, WriterHalf};
 
 type MqttError = mcutt_core::bytes::Error;
@@ -222,7 +222,7 @@ impl<T: BoundedStore> State<T> {
             return Ok(());
         };
 
-        debug!("sending response {response:?}");
+        debug!("sending response {:?}", response);
 
         self.traffic
             .responses
@@ -591,7 +591,7 @@ where
         T: BoundedStore,
     {
         self.try_drain(shared).await.inspect_err(|err| {
-            warning!("closing the connection on error: {err}");
+            warn!("closing the connection on error: {}", err);
 
             shared.lose();
         })

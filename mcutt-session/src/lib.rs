@@ -12,6 +12,9 @@
 //! - `rustls`: Enables the state of the TLS sessions.
 //! - `tracing`: Logs with [tracing](https://docs.rs/tracing), that needs an allocator.
 //! - `log`: Logs with [log](https://docs.rs/log).
+//! - `defmt`: Logs with [defmt](https://docs.rs/defmt), and implements its `Format` for the types.
+//!
+//! Only one crate is used to log, the first enabled of `tracing`, `log` and `defmt`.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs, missing_debug_implementations)]
@@ -25,6 +28,7 @@ extern crate std;
 use core::num::NonZero;
 
 use mcutt_core::bytes::{Error, ErrorKind};
+use mcutt_core::logging::warn;
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
@@ -40,7 +44,6 @@ mod builder_state;
 pub mod frame;
 mod incoming;
 mod liveness;
-mod macros;
 mod options;
 mod percentage;
 mod queue;
@@ -54,7 +57,6 @@ mod transport;
 
 use self::frame::SkippedPublish;
 use self::incoming::PendingAck;
-use self::macros::warning;
 
 pub use self::backoff::Backoff;
 #[cfg(feature = "alloc")]
@@ -93,6 +95,7 @@ pub fn write_chunk(buf: &[u8]) -> &[u8] {
 
 /// What to do with a received packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[must_use]
 pub struct Handled {
     /// Whether the packet must be returned to the application.
@@ -133,6 +136,7 @@ impl Handled {
 
 /// Packet stored to send on a new connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[must_use]
 pub enum Resend<'a> {
     /// PUBLISH, with the DUP flag if it was already sent.
@@ -147,6 +151,7 @@ pub type AllocSession<T> = Session<T, alloc::collections::VecDeque<NonZero<u16>>
 
 /// PUBLISH packets of the previous connections, after [`Session::connected`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Resumed {
     /// The ones removed from the store, they are not in flight anymore.
     pub discarded: usize,
@@ -191,7 +196,7 @@ where
     pub fn into_store(mut self) -> T {
         if let Err(err) = self.release_acked() {
             // It will only be sent again
-            warning!([%err,], "couldn't remove an acknowledged packet", "err={err}");
+            warn!("couldn't remove an acknowledged packet: {}", err);
         }
 
         self.store
@@ -708,18 +713,10 @@ where
     pub fn skip(&mut self, publish: &SkippedPublish) -> Result<Option<Response>, Error> {
         let SkippedPublish { size, ack } = *publish;
 
-        match ack {
-            Some(ack) => warning!(
-                [size, %ack,],
-                "skipping a PUBLISH that is too big, the message is lost",
-                "size={size} ack={ack}"
-            ),
-            None => warning!(
-                [size,],
-                "skipping a PUBLISH that is too big, the message is lost",
-                "size={size}"
-            ),
-        }
+        warn!(
+            "skipping a PUBLISH of {} bytes that is too big, the message is lost: {:?}",
+            size, ack
+        );
 
         match ack {
             None => Ok(None),
@@ -737,10 +734,9 @@ where
         let state = self.store.state(pkid)?;
 
         if state != Some(expected) {
-            warning!(
-                [pkid, ?expected, ?state,],
-                "ignoring acknowledgement for a packet not in flight",
-                "pkid={pkid} expected={expected:?} state={state:?}"
+            warn!(
+                "ignoring acknowledgement for packet {} not in flight: expected {:?}, state {:?}",
+                pkid, expected, state
             );
 
             return Ok(Handled::SKIP);
@@ -766,19 +762,17 @@ where
                 Ok(Handled::DELIVER.respond(response))
             }
             Some(EntryState::PubComp) => {
-                warning!(
-                    [pkid,],
-                    "PUBREC already received, sending the PUBREL again",
-                    "pkid={pkid}"
+                warn!(
+                    "PUBREC already received for packet {}, sending the PUBREL again",
+                    pkid
                 );
 
                 Ok(Handled::SKIP.respond(response))
             }
             state => {
-                warning!(
-                    [pkid, ?state,],
-                    "ignoring PUBREC for a packet not in flight",
-                    "pkid={pkid} state={state:?}"
+                warn!(
+                    "ignoring PUBREC for packet {} not in flight: {:?}",
+                    pkid, state
                 );
 
                 Ok(Handled::SKIP)

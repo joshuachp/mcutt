@@ -116,6 +116,22 @@ impl<const N: usize> FixedHeaderArray<N> {
     }
 }
 
+#[cfg(feature = "defmt")]
+impl<R: ?Sized> defmt::Format for FixedHeader<R>
+where
+    R: defmt::Format,
+{
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(
+            f,
+            "{} {} {}",
+            self.packet_type(),
+            self.flags(),
+            &self.remaining_length
+        );
+    }
+}
+
 impl Display for FixedHeaderSlice {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
@@ -273,6 +289,7 @@ impl<'a, const N: usize> Decode<'a> for FixedHeaderArray<N> {
 ///
 /// Represented as a 4-bit unsigned value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(u8)]
 pub enum ControlPacketType {
     /// Client request to connect to Server.
@@ -436,6 +453,13 @@ impl TypeFlags {
         } else {
             Qos::AtMostOnce
         }
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for TypeFlags {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "{=u8:04b}", self.bits());
     }
 }
 

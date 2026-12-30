@@ -10,8 +10,6 @@
 Async MQTT client of the [`mcutt`][mcutt] library for embedded systems, that works without the standard
 library and never allocates. It uses the [embassy](https://embassy.dev) timers, and any executor.
 
-It's also available from the [`mcutt`][mcutt] crate, with the `embedded` feature.
-
 ## Features
 
 - QoS 0, 1 and 2, the application acknowledges the messages after processing them
@@ -27,6 +25,8 @@ It's also available from the [`mcutt`][mcutt] crate, with the `embedded` feature
 - Explicit reconnection, with a helper for the backoff
 - Will message, username and password
 - Cancel safe receive, and no task needed only for the client
+- Logs with [log](https://docs.rs/log) or [defmt](https://docs.rs/defmt), with the features with the same
+  name
 
 See the [main README][support] for the supported versions of the protocol.
 

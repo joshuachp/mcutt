@@ -10,6 +10,7 @@ use mcutt_core::bytes::{Decode, Encode, Input, Parsed, WriteBytes};
 ///
 /// It indicates that the server is alive.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PingResp {}
 
 impl Display for PingResp {

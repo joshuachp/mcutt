@@ -4,6 +4,7 @@ use mcutt_core::bytes::{Error, ErrorKind};
 
 /// State of the MQTT connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum State {
     /// The CONNECT was not sent yet.
     Init,
@@ -78,6 +79,7 @@ pub fn closed_error() -> Error {
 /// Each transition returns the new value, the client must replace the current one with it while
 /// holding the same lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Status {
     state: State,
     /// Changed by every new Network Connection.

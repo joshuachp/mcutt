@@ -65,6 +65,23 @@ impl<'a> Display for Subscribe<'a> {
     }
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for Subscribe<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "Subscribe {} [", self.pkid);
+
+        for (i, filter) in self.filters().enumerate() {
+            if i != 0 {
+                defmt::write!(f, ", ");
+            }
+
+            defmt::write!(f, "{}", filter);
+        }
+
+        defmt::write!(f, "]");
+    }
+}
+
 impl<'a> Input<SubscribeBuilder<'a>> for Subscribe<'a> {
     type Validated = ();
 

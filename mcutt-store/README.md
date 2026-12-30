@@ -19,6 +19,8 @@ enable the stores of this one.
 - `SqliteStore`, that keeps the packets in an SQLite database when the application restarts, with the
   `sqlite` feature
 - `HeaplessStore`, that has a fixed size and never allocates, with the `heapless` feature
+- Logs of the `SqliteStore` with [tracing](https://docs.rs/tracing) or [log](https://docs.rs/log)
+- `Format` of [defmt](https://docs.rs/defmt) for the types, with the `defmt` feature
 - `no_std` without the `sqlite` feature
 
 The `sqlite` feature links the SQLite of the system, version 3.45.3 or later. Enable `vendored` to

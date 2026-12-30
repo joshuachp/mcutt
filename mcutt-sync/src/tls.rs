@@ -5,9 +5,9 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use mcutt_core::logging::warn;
 use mcutt_session::tls::{Tls, TlsSession};
 use rustls::ClientConnection;
-use tracing::warn;
 
 use crate::stream::split_socket;
 
@@ -59,7 +59,7 @@ fn handshake(
         }
 
         if let Err(error) = conn.process_new_packets() {
-            warn!(%error, "TLS handshake failed");
+            warn!("TLS handshake failed: {}", error);
 
             // Sends the alert with the reason
             let _ = conn.write_tls(socket);
@@ -91,7 +91,7 @@ impl TlsStream {
     ) -> io::Result<(Self, Self)> {
         let mut conn = ClientConnection::new(Arc::clone(tls.config()), tls.server_name().clone())
             .map_err(|error| {
-            warn!(%error, "invalid TLS configuration");
+            warn!("invalid TLS configuration: {}", error);
 
             io::Error::new(ErrorKind::InvalidInput, error)
         })?;

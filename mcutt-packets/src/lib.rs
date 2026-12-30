@@ -47,6 +47,7 @@
 //! - `std` _(default)_: Enables the features that need the standard library, like writing the packets to any
 //!   `std::io::Write`. It also enables `alloc`.
 //! - `alloc`: Enables the features that need an allocator.
+//! - `defmt`: Implements the `Format` of [defmt](https://docs.rs/defmt) for the packets.
 //!
 //! Without `std` the crate is `no_std`.
 

@@ -6,8 +6,9 @@ use embassy_net::tcp::{self, State, TcpSocket};
 use embassy_net::{IpAddress, Stack, dns};
 use embassy_time::Duration;
 use embedded_io_async::{ErrorType, Write};
+use mcutt_core::logging::debug;
 
-use crate::macros::{debug, impl_debug};
+use crate::macros::impl_debug;
 use crate::shared::with_timeout;
 use crate::{Connector, Split};
 
@@ -18,6 +19,7 @@ const ABORT_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The TCP connection can't be opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum TcpError {
     /// The host couldn't be resolved.
@@ -137,7 +139,7 @@ impl<'b> TcpConnector<'b> {
             match self.connect_addr(addr, timeout).await {
                 Ok(()) => return Ok(()),
                 Err(error) => {
-                    debug!("couldn't connect to {addr}: {error:?}");
+                    debug!("couldn't connect to {}: {:?}", addr, error);
 
                     last_error = TcpError::Connect(error);
                 }

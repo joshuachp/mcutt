@@ -1,20 +1,20 @@
-//! An MQTT client library, with a sync and an async client, and one for embedded systems.
+//! An MQTT client library, with a sync and an async client.
 //!
 //! The library is split in different crates, exported by this one:
 //!
 //! - [`mcutt_sync`]: the sync client, using the [mio](https://docs.rs/mio) sockets.
 //! - [`mcutt_tokio`]: the async client, using the [tokio](https://tokio.rs) sockets.
-//! - [`mcutt_embedded`]: the async client for embedded systems, that never allocates.
 //! - [`mcutt_store`]: storage of the packets waiting for an acknowledgement.
 //! - [`mcutt_packets`]: encoding and decoding of the MQTT packets.
 //! - [`mcutt_core`]: types and traits shared by the other crates.
 //!
-//! The sync and tokio clients have the same API, the [embedded](#embedded-client) one is similar. Each
-//! one is enabled by a [feature](#feature-flags).
+//! The two clients have the same API, each one is enabled by a [feature](#feature-flags).
+//!
+//! The client for embedded systems, that never allocates, is only in its own crate:
+//! [mcutt-embedded](https://docs.rs/mcutt-embedded).
 //!
 //! [`mcutt_sync`]: https://docs.rs/mcutt-sync
 //! [`mcutt_tokio`]: https://docs.rs/mcutt-tokio
-//! [`mcutt_embedded`]: https://docs.rs/mcutt-embedded
 //! [`mcutt_store`]: https://docs.rs/mcutt-store
 //!
 //! # Connecting to a broker
@@ -167,47 +167,6 @@
 //! # }
 //! ```
 //!
-//! # Embedded client
-//!
-//! It needs the `embedded` feature, and works without the standard library and without an allocator: the
-//! sizes of all the buffers are chosen when it's created. It uses the
-//! [embassy](https://embassy.dev) timers, and any socket that implements the `Connector` trait.
-//!
-//! The `embassy-net` feature has the connector for the TCP sockets of embassy-net, and `embedded-tls` the
-//! one for TLS. Without other features, none of the dependencies needs an allocator.
-//!
-//! ```
-//! # #[cfg(feature = "embassy-net")]
-//! # {
-//! use mcutt::mcutt_embedded::embassy_net::Stack;
-//! use mcutt::mcutt_embedded::embassy_sync::blocking_mutex::raw::NoopRawMutex;
-//! use mcutt::mcutt_embedded::{Client, HeaplessStore, Receiver, TcpConnector};
-//!
-//! async fn mqtt(stack: Stack<'_>) -> Result<(), mcutt::mcutt_core::bytes::Error> {
-//!     let (mut rx, mut tx) = ([0; 1024], [0; 1024]);
-//!     let broker = ("broker.example.com", 1883);
-//!     let mut connector = TcpConnector::new(stack, broker, &mut rx, &mut tx);
-//!
-//!     // Up to 8 messages not acknowledged, with 64 bytes of topic and 512 of payload
-//!     let mut client = Client::builder("client-id")
-//!         .store(HeaplessStore::<8, 64, 512, 8>::new())
-//!         .build::<NoopRawMutex, 1024, 1024>()?;
-//!
-//!     if let Ok(mut connection) = client.connect(&mut connector).await {
-//!         while let Ok(packet) = connection.recv().await {
-//!             // Process the packet, and acknowledge it if it's a PUBLISH
-//! #           let _ = packet;
-//!         }
-//!     }
-//!
-//!     Ok(())
-//! }
-//! # }
-//! ```
-//!
-//! See the documentation of [`mcutt_embedded`] for the complete examples, that connect again and send
-//! messages from the other tasks.
-//!
 //! # TLS
 //!
 //! The sync and tokio clients support TLS using [rustls](https://docs.rs/rustls), with the `rustls`
@@ -279,11 +238,9 @@
 //!
 //! - `sync` _(default)_: Enables the sync client, using the [mio](https://docs.rs/mio) sockets.
 //! - `tokio`: Enables the async client, using the tokio sockets.
-//! - `embedded`: Enables the async client for embedded systems, that never allocates.
-//! - `embassy-net`: Enables the TCP connector of the embedded client, using embassy-net.
-//! - `embedded-tls`: Enables the TLS connector of the embedded client, using embedded-tls.
-//! - `log`: Logs with the [log](https://docs.rs/log) crate in the embedded client. The other ones use
-//!   [tracing](https://docs.rs/tracing).
+//! - `tracing` _(default)_: Logs with [tracing](https://docs.rs/tracing), that needs an allocator. It's the
+//!   only one with the spans.
+//! - `log`: Logs with [log](https://docs.rs/log).
 //! - `rustls`: Enables the TLS connections of the sync and tokio clients. It needs `sync` or `tokio`.
 //! - `sqlite`: Enables the store that uses an SQLite database. It links the SQLite of the system by
 //!   default.
@@ -296,16 +253,16 @@
 //! - `alloc`: Enables the types that need an allocator, and the store of the packets. It's enabled by
 //!   `std`.
 //!
-//! Without `std` the crate is `no_std`: disable the default features to use only the packets, or the
-//! embedded client.
+//! Only one crate is used to log, `tracing` if both are enabled. Disable the default features to use `log`, or
+//! to not log.
+//!
+//! Without `std` the crate is `no_std`: disable the default features to use only the packets.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs, missing_debug_implementations)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub use mcutt_core;
-#[cfg(feature = "embedded")]
-pub use mcutt_embedded;
 pub use mcutt_packets;
 #[cfg(feature = "alloc")]
 pub use mcutt_store;

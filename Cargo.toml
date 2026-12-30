@@ -25,7 +25,7 @@ keywords = ["mqtt", "iot", "networking"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/joshuachp/mcutt"
-rust-version = "1.91"
+rust-version = "1.95"
 version = "0.3.0"
 
 [workspace.dependencies]
@@ -34,6 +34,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 color-eyre = "0.6.5"
 criterion = "0.8.2"
 critical-section = "1.2.0"
+defmt = "1.0.1"
 embassy-futures = "0.1.2"
 embassy-net = { version = "0.9.1", default-features = false }
 embassy-sync = "0.8.0"
@@ -45,12 +46,11 @@ heapless = "0.9.1"
 insta = "1.46.1"
 log = "0.4.29"
 mcutt-core = { version = "0.3.0", path = "mcutt-core", default-features = false }
-mcutt-embedded = { version = "0.3.0", path = "mcutt-embedded" }
 mcutt-packets = { version = "0.3.0", path = "mcutt-packets", default-features = false }
 mcutt-session = { version = "0.3.0", path = "mcutt-session" }
 mcutt-store = { version = "0.3.0", path = "mcutt-store" }
-mcutt-sync = { version = "0.3.0", path = "mcutt-sync" }
-mcutt-tokio = { version = "0.3.0", path = "mcutt-tokio" }
+mcutt-sync = { version = "0.3.0", path = "mcutt-sync", default-features = false }
+mcutt-tokio = { version = "0.3.0", path = "mcutt-tokio", default-features = false }
 memchr = { version = "2.7.6", default-features = false }
 mio = "1.1.1"
 nix = "0.32.0"

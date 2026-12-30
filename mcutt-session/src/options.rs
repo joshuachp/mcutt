@@ -9,6 +9,7 @@ use mcutt_packets::v3::common::fixed::remaining_length::RemainingLengthSlice;
 ///
 /// The sizes are for the whole packet, with the fixed header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Options {
     max_inflight: NonZero<u16>,
     max_receive_size: usize,

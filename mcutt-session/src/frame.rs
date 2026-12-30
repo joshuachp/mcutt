@@ -24,6 +24,7 @@ pub enum Frame<'a> {
 
 /// PUBLISH that was discarded, since it's bigger than the buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SkippedPublish {
     /// Size of the whole packet.
     pub size: usize,

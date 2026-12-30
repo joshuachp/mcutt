@@ -13,14 +13,17 @@ description = "Encoding and decoding of the MQTT packets for the mcutt client li
 [features]
 default = ["std", "mqtt_3_1_1"]
 # Enable the deps alloc features
-alloc = ["mcutt-core/alloc", "memchr?/alloc", "zerocopy?/alloc"]
+alloc = ["defmt?/alloc", "mcutt-core/alloc", "memchr?/alloc", "zerocopy?/alloc"]
 # Enable the std system features
 std = ["alloc", "mcutt-core/std", "memchr?/std", "zerocopy?/std"]
 # Packets of the MQTT version 3.1.1
 mqtt_3_1_1 = ["dep:bitflags", "dep:memchr", "dep:zerocopy", "dep:zerocopy-derive"]
+# Implement the Format of defmt for the packets
+defmt = ["dep:defmt", "mcutt-core/defmt"]
 
 [dependencies]
 bitflags = { workspace = true, optional = true }
+defmt = { workspace = true, optional = true }
 mcutt-core = { workspace = true }
 memchr = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true, features = ["derive"] }

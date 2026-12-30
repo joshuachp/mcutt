@@ -19,6 +19,8 @@ Most applications should use the [`mcutt`][mcutt] crate instead of this one.
 - Limits, detection of dead connections and backoff
 - State of the TLS sessions, with the `rustls` feature
 - `no_std` without the `rustls` feature, the allocator is optional
+- Logs with [tracing](https://docs.rs/tracing), [log](https://docs.rs/log) or
+  [defmt](https://docs.rs/defmt), with the features with the same name
 
 See the [main README][support] for the supported versions of the protocol.
 

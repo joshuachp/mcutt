@@ -69,6 +69,23 @@ impl<'a> Display for Unsubscribe<'a> {
     }
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for Unsubscribe<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "Unsubscribe {} [", self.pkid);
+
+        for (i, filter) in self.filters().enumerate() {
+            if i != 0 {
+                defmt::write!(f, ", ");
+            }
+
+            defmt::write!(f, "{}", filter);
+        }
+
+        defmt::write!(f, "]");
+    }
+}
+
 impl<'a, T, S> Input<UnsubscribeBuilder<T>> for Unsubscribe<'a>
 where
     for<'t> &'t T: IntoIterator<Item = &'t S>,

@@ -30,6 +30,7 @@ const MAX_FRAGMENT: usize = 16 * 1024;
 
 /// The TLS connection can't be opened.
 #[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum TlsError {
     /// The TCP connection can't be opened.

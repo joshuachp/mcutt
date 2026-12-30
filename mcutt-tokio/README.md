@@ -24,6 +24,7 @@ It's also available from the [`mcutt`][mcutt] crate, with the `tokio` feature.
 - Will message, username and password
 - Limits for the messages in flight and for the size of the packets
 - Cancel safe receive, and no task spawned by the client
+- Logs with [tracing](https://docs.rs/tracing) by default, or with [log](https://docs.rs/log)
 
 See the [main README][support] for the supported versions of the protocol.
 

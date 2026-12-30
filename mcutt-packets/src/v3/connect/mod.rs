@@ -60,6 +60,32 @@ impl Debug for Connect<'_> {
     }
 }
 
+/// The password is not logged.
+#[cfg(feature = "defmt")]
+impl defmt::Format for Connect<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        let Self {
+            fixed: _,
+            header,
+            client_id,
+            will,
+            username,
+            password,
+        } = self;
+
+        defmt::write!(
+            f,
+            "Connect {{ flags: {}, keepalive: {}, client_id: {}, will: {}, username: {}, password: {} }}",
+            header.flags,
+            header.keep_alive,
+            client_id.0,
+            will,
+            username,
+            password.map(|_| "...")
+        );
+    }
+}
+
 impl<'a> Input<ConnectBuilder<'a>> for Connect<'a> {
     type Validated = ();
 
@@ -357,6 +383,13 @@ bitflags! {
     }
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for ConnectFlags {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "{=u8:08b}", self.bits());
+    }
+}
+
 /// Interval in second for the client keep alive.
 ///
 /// It is the maximum time interval that is permitted to elapse between the point at which the
@@ -377,6 +410,13 @@ impl KeepAlive {
     /// Read the keep alive value as a [`Duration`]
     pub fn read(&self) -> Duration {
         Duration::from_secs(self.seconds.get().into())
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for KeepAlive {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "{=u16}s", self.seconds.get());
     }
 }
 
@@ -405,6 +445,7 @@ impl Default for KeepAlive {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 struct WillMsg<'a> {
     topic: &'a MqttStr,
     message: &'a Buff,

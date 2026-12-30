@@ -2,6 +2,7 @@
 
 /// Percentage, between 0 and 100.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Percentage(u8);
 
 impl Percentage {

@@ -154,6 +154,10 @@
 //!
 //! - `rustls`: Enables the TLS connections, using [rustls](https://docs.rs/rustls). The application must
 //!   choose the crypto provider.
+//! - `tracing` _(default)_: Logs with [tracing](https://docs.rs/tracing). It's the only one with the spans.
+//! - `log`: Logs with [log](https://docs.rs/log).
+//!
+//! Only one crate is used to log, `tracing` if both are enabled.
 //!
 //! The store that uses an SQLite database is enabled by the `sqlite` feature of [`mcutt_store`].
 
@@ -169,9 +173,9 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
-use tracing::{debug, info, instrument, trace, warn};
 
 use mcutt_core::bytes::{Decode, Error, ErrorKind};
+use mcutt_core::logging::{debug, info, trace, warn};
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::packet::Packet;
@@ -380,7 +384,7 @@ async fn connect_socket(
         match res {
             Ok(stream) => return Ok(stream),
             Err(error) => {
-                debug!(%addr, %error, "couldn't connect to the address");
+                debug!("couldn't connect to {}: {}", addr, error);
 
                 last_error = Error::from_io(&error, "while opening socket");
             }
@@ -589,13 +593,13 @@ where
     }
 
     /// Sends a PUBLISH packet
-    #[instrument(skip_all, fields(payload_bytes = publish.payload_len()))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, fields(payload_bytes = publish.payload_len())))]
     async fn publish(&self, publish: PublishBuilder<'_>) -> Result<(), Error> {
         self.shared.publish_wait(&publish).await
     }
 
     /// Subscribes to one or more topic
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     async fn subscribe(&self, filters: &[SubscribeFilter<'_>]) -> Result<NonZero<u16>, Error> {
         let pkid = self
             .shared
@@ -611,13 +615,13 @@ where
             })
             .await?;
 
-        debug!(pkid, "SUBSCRIBE packet sent");
+        debug!("SUBSCRIBE packet sent with pkid {}", pkid);
 
         Ok(pkid)
     }
 
     /// Unsubscribe to one or more topics
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     async fn unsubscribe<F, S>(&self, filters: F) -> Result<NonZero<u16>, Error>
     where
         for<'f> &'f F: IntoIterator<Item = &'f S>,
@@ -638,13 +642,13 @@ where
             })
             .await?;
 
-        debug!(pkid, "UNSUBSCRIBE packet sent");
+        debug!("UNSUBSCRIBE packet sent with pkid {}", pkid);
 
         Ok(pkid)
     }
 
     /// Acknowledges the last PUBLISH received.
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     async fn ack(&self, ack: PublishAck) -> Result<(), Error> {
         self.shared
             .send(|output| {
@@ -656,13 +660,13 @@ where
             })
             .await?;
 
-        debug!(%ack, "PUBLISH acknowledged");
+        debug!("PUBLISH acknowledged: {}", ack);
 
         Ok(())
     }
 
     /// Sends the DISCONNECT and closes the Network Connection [MQTT-3.14.4-1].
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     async fn disconnect(&self) -> Result<(), Error> {
         self.shared.disconnect().await
     }
@@ -992,7 +996,7 @@ where
     ///
     /// If the future is dropped before it completes the connection is closed, and this method can be
     /// called again.
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub async fn connect(&mut self, broker: &BrokerUrl) -> Result<ConnAck, Error> {
         self.shared.state().ensure_can_connect()?;
 
@@ -1034,7 +1038,7 @@ where
     T: Store + Send,
 {
     /// Receives from the socket.
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     async fn recv(&mut self) -> Result<Packet<'_>, Error> {
         self.shared.state().ensure_connected()?;
         self.shared.output()?.session.start_recv()?;
@@ -1042,7 +1046,7 @@ where
         // Malformed packets, protocol violations and transient errors MUST close the Network
         // Connection [MQTT-4.8.0-1] [MQTT-4.8.0-2]
         if let Err(err) = self.read_next().await {
-            warn!(%err, "closing the connection on error");
+            warn!("closing the connection on error: {}", err);
 
             self.shared.lose(self.shared.status().epoch());
 
@@ -1051,7 +1055,7 @@ where
 
         let pkt = Packet::consume(self.buf.packet()?)?;
 
-        info!(%pkt, "packet received");
+        info!("packet received: {}", pkt);
 
         Ok(pkt)
     }

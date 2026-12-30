@@ -7,8 +7,8 @@ use core::num::NonZero;
 use std::path::Path;
 
 use mcutt_core::bytes::{Error, ErrorKind};
+use mcutt_core::logging::{error, warn};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, TransactionBehavior, params};
-use tracing::{error, warn};
 
 use crate::pkid_set::PkidSet;
 use crate::{EntryRef, EntryState, PublishRef, Store, StoredQos};
@@ -68,7 +68,7 @@ impl From<rusqlite::Error> for SqliteError {
 /// It must not be an I/O error, since after one of them a packet could have been sent.
 fn failed(msg: &'static str) -> impl FnOnce(rusqlite::Error) -> Error {
     move |error| {
-        error!(%error, "SQLite store: {msg}");
+        error!("SQLite store: {}: {}", msg, error);
 
         Error::new(ErrorKind::Store, msg)
     }
@@ -143,7 +143,10 @@ impl SqliteStore {
             conn.pragma_update(None, "synchronous", "NORMAL")?;
         } else {
             // With the other modes, NORMAL could corrupt the database
-            warn!(mode, "the write-ahead log is not supported");
+            warn!(
+                "the write-ahead log is not supported, the journal mode is {}",
+                mode
+            );
         }
 
         Self::from_connection(conn)

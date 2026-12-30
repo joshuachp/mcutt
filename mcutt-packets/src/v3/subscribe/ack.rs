@@ -19,6 +19,7 @@ use super::builder::SubAckBuilder;
 ///
 /// <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html#_Toc398718068>
 #[derive(Debug, KnownLayout, Immutable, TryFromBytes, IntoBytes, ByteEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct SubAck {
     pkid: PacketId,
@@ -142,6 +143,7 @@ impl<'a> Decode<'a> for SubAck {
 
 /// Return code for a SUBACK.
 #[derive(Debug, Clone, Copy, TryFromBytes, ByteEq, IntoBytes, KnownLayout, Immutable)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(u8)]
 pub enum SubAckCode {
     /// Success with a maximum QoS of 0.

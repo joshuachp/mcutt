@@ -20,6 +20,9 @@
 //! - `vendored`: Compiles the native libraries from source, instead of using the ones of the system. It
 //!   needs a C compiler.
 //! - `bindgen`: Generates the bindings of the native libraries while building. It needs `libclang`.
+//! - `tracing`: Logs with [tracing](https://docs.rs/tracing) in `SqliteStore`.
+//! - `log`: Logs with [log](https://docs.rs/log) in `SqliteStore`, if `tracing` is not enabled.
+//! - `defmt`: Implements the `Format` of [defmt](https://docs.rs/defmt) for the types.
 //!
 //! The `vendored` and `bindgen` features are for the dependencies enabled by the other features. They
 //! do nothing by themselves.
@@ -281,6 +284,7 @@ where
 
 /// Entry for a packet identifier in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum EntryRef<'a> {
     /// Reserved by the application, no packet was sent.
     Reserved,
@@ -317,6 +321,7 @@ impl EntryRef<'_> {
 /// Owned [`EntryRef`].
 #[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Entry {
     /// See [`EntryRef::Reserved`].
     Reserved,
@@ -370,6 +375,7 @@ impl From<EntryRef<'_>> for Entry {
 
 /// What a packet identifier in use is waiting for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum EntryState {
     /// The packet to be sent.
     Reserved,
@@ -400,6 +406,7 @@ impl EntryState {
 
 /// QoS of a stored PUBLISH, one with QoS 0 is never acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum StoredQos {
     /// At least once delivery.
     AtLeastOnce,
@@ -428,6 +435,21 @@ pub struct PublishRef<'a> {
     pub qos: StoredQos,
     /// Whether the retain flag is set.
     pub retain: bool,
+}
+
+/// Only the length of the payload is logged.
+#[cfg(feature = "defmt")]
+impl defmt::Format for PublishRef<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(
+            f,
+            "PublishRef topic({=str}) {} retain({=bool}) payload({=usize} bytes)",
+            self.topic,
+            self.qos,
+            self.retain,
+            self.payload.len()
+        );
+    }
 }
 
 impl<'a> PublishRef<'a> {
@@ -481,6 +503,14 @@ pub struct StoredPublish {
     pub qos: StoredQos,
     /// Whether the retain flag is set.
     pub retain: bool,
+}
+
+/// Logged like a [`PublishRef`].
+#[cfg(all(feature = "alloc", feature = "defmt"))]
+impl defmt::Format for StoredPublish {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        self.as_publish_ref().format(f);
+    }
 }
 
 #[cfg(feature = "alloc")]

@@ -70,6 +70,7 @@ impl<'a> Publish<'a> {
 
 /// Acknowledgement for a received PUBLISH with QoS 1 or 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum PublishAck {
     /// PUBACK for a PUBLISH with QoS 1.
     PubAck(NonZero<u16>),
@@ -135,6 +136,7 @@ impl Encode<PublishAck> for PublishAck {
 ///
 /// The other acknowledgements are sent by the application, see [`PublishAck`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[must_use]
 pub enum Response {
     /// PUBACK for a PUBLISH that is not delivered to the application.
@@ -195,6 +197,21 @@ impl<'a> Display for Publish<'a> {
         }
 
         write!(f, " payload({} bytes)", self.payload.len())
+    }
+}
+
+/// Only the length of the payload is logged.
+#[cfg(feature = "defmt")]
+impl defmt::Format for Publish<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(
+            f,
+            "Publish topic({}) {} {} payload({=usize} bytes)",
+            self.topic,
+            self.qos(),
+            self.packet_id,
+            self.payload.len()
+        );
     }
 }
 

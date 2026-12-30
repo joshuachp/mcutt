@@ -3,9 +3,9 @@
 use alloc::sync::Arc;
 use std::io::{self, ErrorKind, Read, Write};
 
+use mcutt_core::logging::{debug, warn};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
-use tracing::{debug, warn};
 
 /// Settings of the TLS connections.
 ///
@@ -177,14 +177,14 @@ impl TlsSession {
         self.conn.send_close_notify();
 
         if let Err(error) = self.flush(io) {
-            debug!(%error, "couldn't send the TLS close");
+            debug!("couldn't send the TLS close: {}", error);
         }
     }
 }
 
 /// Logs the reason of the error, since only the kind is returned to the application.
 fn tls_error(error: rustls::Error) -> io::Error {
-    warn!(%error, "invalid TLS session");
+    warn!("invalid TLS session: {}", error);
 
     io::Error::new(ErrorKind::InvalidData, error)
 }

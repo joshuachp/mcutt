@@ -12,6 +12,7 @@ use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind, Input, Parsed, WriteBy
 ///
 /// It's the first packet sent from the client.
 #[derive(Debug, Clone, Copy, KnownLayout, Immutable, TryFromBytes, IntoBytes, ByteEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct ConnAck {
     /// Flags for the connack packet
@@ -143,6 +144,7 @@ impl<'a> Decode<'a> for ConnAck {
 
 /// Connection return code in the [`ConnAck`] packet.
 #[derive(Debug, Clone, Copy, KnownLayout, Immutable, TryFromBytes, IntoBytes, ByteEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(u8)]
 pub enum ReturnCode {
     /// Connection accepted.
@@ -222,5 +224,12 @@ bitflags! {
         /// Session Present to 0 in the CONNACK packet in addition to setting a zero return code in
         /// the CONNACK packet
         const SESSION_PRESENT = 0b0000_0001;
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for ConnAckFlags {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "{=u8:08b}", self.bits());
     }
 }

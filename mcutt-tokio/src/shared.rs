@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mcutt_core::bytes::{Encode, Error, ErrorKind};
+use mcutt_core::logging::{debug, info, trace, warn};
 use mcutt_packets::v3::connect::Connect;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
@@ -20,7 +21,6 @@ use mcutt_session::{
 use mcutt_store::Store;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
-use tracing::{debug, info, trace, warn};
 
 use crate::stream::{Stream, Written};
 
@@ -66,7 +66,7 @@ impl Queue {
         self.push::<Response, _>(&response)?;
         self.responses += self.buf.len() - len;
 
-        debug!(?response, "sending response");
+        debug!("sending response {:?}", response);
 
         Ok(())
     }
@@ -130,7 +130,7 @@ impl<T> Output<T> {
             && let Err(error) = stream.shutdown()
         {
             // The connection could already be closed by the peer
-            debug!(%error, "couldn't shutdown the socket");
+            debug!("couldn't shutdown the socket: {}", error);
         }
     }
 
@@ -348,7 +348,7 @@ where
     /// The connection is lost on error, since a packet could be partially written.
     fn write(&self, output: &mut Output<T>) -> Result<bool, Error> {
         self.try_write_queue(output).inspect_err(|err| {
-            warn!(%err, "closing the connection on error");
+            warn!("closing the connection on error: {}", err);
 
             // The output is locked, so it's the current one
             self.lose_locked(output, self.status().epoch());
@@ -709,7 +709,7 @@ where
 
         let _ = self.drain(epoch).await;
 
-        debug!(qos = %publish.publish_qos(), "PUBLISH packet sent");
+        debug!("PUBLISH packet sent: {}", publish.publish_qos());
 
         Ok(())
     }

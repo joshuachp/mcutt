@@ -5,6 +5,8 @@ use std::net::{Shutdown, SocketAddr};
 #[cfg(feature = "rustls")]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(feature = "rustls")]
+use mcutt_core::logging::warn;
 use mcutt_session::Transport;
 #[cfg(feature = "rustls")]
 use mcutt_session::tls::{Tls, TlsSession};
@@ -167,7 +169,7 @@ impl TlsStream {
         let (socket, conn) = tokio_rustls::TlsConnector::from(Arc::clone(tls.config()))
             .connect(tls.server_name().clone(), socket)
             .await
-            .inspect_err(|error| tracing::warn!(%error, "TLS handshake failed"))?
+            .inspect_err(|error| warn!("TLS handshake failed: {}", error))?
             .into_inner();
 
         Ok(Self {

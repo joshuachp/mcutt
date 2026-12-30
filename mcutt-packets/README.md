@@ -16,6 +16,7 @@ It doesn't open any connection, so it can also be used by itself with another tr
 - Encoding and decoding of all the MQTT packets
 - Builders for the packets sent by a client
 - `no_std`, without the default `std` feature. The allocator is optional, with the `alloc` feature
+- `Format` of [defmt](https://docs.rs/defmt) for the packets, with the `defmt` feature
 
 See the [main README][support] for the supported versions of the protocol.
 

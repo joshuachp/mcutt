@@ -48,6 +48,14 @@ impl Debug for Buff {
     }
 }
 
+/// Only the length is logged, since it holds the password and the message of the Will.
+#[cfg(feature = "defmt")]
+impl defmt::Format for Buff {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "{=usize} bytes", self.data.len());
+    }
+}
+
 impl Input<[u8]> for Buff {
     type Validated = u16;
 

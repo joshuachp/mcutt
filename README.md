@@ -29,31 +29,37 @@ embedded systems, that uses [embassy](https://embassy.dev) and never allocates.
   embedded client
 - Will message, username and password
 - Limits for the messages in flight and for the size of the packets
+- Logs with [tracing](https://docs.rs/tracing) or [log](https://docs.rs/log), and
+  [defmt](https://docs.rs/defmt) for the embedded client
 
 ## Usage
 
-Each client is enabled by a feature of the `mcutt` crate, and is also available as a separate crate:
+Each client has its own crate. The sync and tokio ones are also in the `mcutt` crate, enabled by a feature:
 
 | Client   | Feature            | Crate                                            |
 | -------- | ------------------ | ------------------------------------------------ |
 | Sync     | `sync` _(default)_ | [mcutt-sync](https://docs.rs/mcutt-sync)         |
 | Tokio    | `tokio`            | [mcutt-tokio](https://docs.rs/mcutt-tokio)       |
-| Embedded | `embedded`         | [mcutt-embedded](https://docs.rs/mcutt-embedded) |
+| Embedded | -                  | [mcutt-embedded](https://docs.rs/mcutt-embedded) |
 
 ```sh
 # Sync client
 cargo add mcutt
 # Tokio client
-cargo add mcutt --no-default-features --features tokio
+cargo add mcutt --no-default-features --features tokio,tracing
 # Embedded client, with the TCP sockets of embassy-net
-cargo add mcutt --no-default-features --features embassy-net
+cargo add mcutt-embedded --features embassy-net
 ```
 
-Add the `rustls` feature to use TLS with the sync and tokio clients, or `embedded-tls` with the embedded
-one. The `sqlite` feature enables the store in an SQLite database. See the documentation for all the
-[feature flags](https://docs.rs/mcutt/latest/mcutt/#feature-flags).
+Add the `rustls` feature to use TLS with the sync and tokio clients, or the `embedded-tls` one of
+`mcutt-embedded`. The `sqlite` feature enables the store in an SQLite database.
 
-The minimum supported Rust version is 1.91.
+The sync and tokio clients use `tracing` for the logs by default. Without the default features there are
+none, unless `tracing` or `log` is enabled. See the documentation for all the
+[feature flags](https://docs.rs/mcutt/latest/mcutt/#feature-flags). The embedded client has the `log` and
+`defmt` features.
+
+The minimum supported Rust version is 1.95.
 
 ## Support
 

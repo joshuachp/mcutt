@@ -8,6 +8,7 @@ use mcutt_packets::v3::connect::ack::ReturnCode;
 
 /// Error of an operation of the client.
 #[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum Error {
     /// The socket failed.
@@ -61,6 +62,7 @@ impl core::error::Error for Error {}
 ///
 /// The type parameter is the error of the [`Connector`](crate::Connector).
 #[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum ConnectError<E> {
     /// The connector couldn't open the connection.
