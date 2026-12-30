@@ -145,6 +145,10 @@
 //!
 //! - `rustls`: Enables the TLS connections, using [rustls](https://docs.rs/rustls). The application must
 //!   choose the crypto provider.
+//! - `tracing` _(default)_: Logs with [tracing](https://docs.rs/tracing). It's the only one with the spans.
+//! - `log`: Logs with [log](https://docs.rs/log).
+//!
+//! Only one crate is used to log, `tracing` if both are enabled.
 //!
 //! The store that uses an SQLite database is enabled by the `sqlite` feature of [`mcutt_store`].
 
@@ -159,9 +163,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tracing::{debug, info, instrument, trace, warn};
-
 use mcutt_core::bytes::{Decode, Encode, Error, ErrorKind};
+use mcutt_core::logging::{debug, info, trace, warn};
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::connect::{Connect, KeepAlive};
@@ -361,7 +364,7 @@ fn connect_socket(
         match open(addr) {
             Ok(sockets) => return Ok(sockets),
             Err(error) => {
-                debug!(%addr, %error, "couldn't connect to the address");
+                debug!("couldn't connect to {}: {}", addr, error);
 
                 last_error = Error::from_io(&error, "while opening socket");
             }
@@ -711,7 +714,7 @@ impl<T> Shared<T> {
     /// Closes the Network Connection if the closure accepts the state, the client can't reconnect.
     ///
     /// No other packet can be sent after it returns `true`. It's `false` if it was already closed.
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     fn close_if(&self, accept: impl FnOnce(State) -> bool) -> bool {
         let closed = self.update(|status| status.close().filter(|_| accept(status.state())));
 
@@ -728,7 +731,7 @@ impl<T> Shared<T> {
     /// Closes the Network Connection after an error, the client can reconnect.
     ///
     /// It does nothing if it's already closed, or replaced by a new one.
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     fn lose(&self, epoch: u64) {
         if !self.update(|status| status.lose(epoch)) {
             return;
@@ -753,14 +756,14 @@ impl<T> Shared<T> {
 
         if let Err(error) = stream.shutdown() {
             // The connection could already be closed by the peer
-            debug!(%error, "couldn't shutdown the socket");
+            debug!("couldn't shutdown the socket: {}", error);
         }
     }
 
     /// Closes the Network Connection if the result is an error.
     fn close_on_err<O>(&self, epoch: u64, res: Result<O, Error>) -> Result<O, Error> {
         res.inspect_err(|err| {
-            warn!(%err, "closing the connection on error");
+            warn!("closing the connection on error: {}", err);
 
             self.lose(epoch);
         })
@@ -773,7 +776,7 @@ impl<T> Shared<T> {
     fn close_on_write_err<O>(&self, epoch: u64, res: Result<O, Error>) -> Result<O, Error> {
         res.inspect_err(|err| {
             if err.is_io() {
-                warn!(%err, "closing the connection on write error");
+                warn!("closing the connection on write error: {}", err);
 
                 self.lose(epoch);
             }
@@ -781,7 +784,7 @@ impl<T> Shared<T> {
     }
 
     /// Sends a PINGREQ packet, if the connection is open.
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     fn ping(&self) -> Result<(), Error> {
         if self.state() != State::Connected {
             return Ok(());
@@ -931,7 +934,7 @@ impl<T> Shared<T> {
     fn respond(&self, response: Response) -> Result<(), Error> {
         self.write_packet::<Response, _>(&response)?;
 
-        debug!(?response, "response sent");
+        debug!("response sent: {:?}", response);
 
         Ok(())
     }
@@ -956,7 +959,7 @@ where
     }
 
     /// Sends a PUBLISH packet, calling the closure if it needs a slot.
-    #[instrument(skip_all, fields(payload_bytes = publish.payload_len()))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all, fields(payload_bytes = publish.payload_len())))]
     fn publish_with<'s, F>(&'s self, publish: PublishBuilder, acquire: F) -> Result<(), Error>
     where
         F: FnOnce(&'s Semaphore) -> Result<Permit<'s>, Error>,
@@ -979,7 +982,7 @@ where
             self.send::<Publish, _>(&publish)?;
         }
 
-        debug!(qos = %publish.publish_qos(), "PUBLISH packet sent");
+        debug!("PUBLISH packet sent: {}", publish.publish_qos());
 
         Ok(())
     }
@@ -1015,7 +1018,7 @@ where
     }
 
     /// Subscribes to one or more topic
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     fn subscribe(&self, filters: &[SubscribeFilter<'_>]) -> Result<NonZero<u16>, Error> {
         self.ensure_connected()?;
 
@@ -1026,13 +1029,13 @@ where
             self.send::<Subscribe, _>(&packet)
         })?;
 
-        debug!(pkid, "SUBSCRIBE packet sent");
+        debug!("SUBSCRIBE packet sent with pkid {}", pkid);
 
         Ok(pkid)
     }
 
     /// Unsubscribe to one or more topics
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     fn unsubscribe<F, S>(&self, filters: F) -> Result<NonZero<u16>, Error>
     where
         for<'f> &'f F: IntoIterator<Item = &'f S>,
@@ -1047,23 +1050,23 @@ where
             self.send::<Unsubscribe, _>(&packet)
         })?;
 
-        debug!(pkid, "UNSUBSCRIBE packet sent");
+        debug!("UNSUBSCRIBE packet sent with pkid {}", pkid);
 
         Ok(pkid)
     }
 
     /// Acknowledges the last PUBLISH received.
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     fn ack(&self, ack: PublishAck) -> Result<(), Error> {
         lock(&self.session)?.ack(ack, || self.send::<PublishAck, _>(&ack))?;
 
-        debug!(%ack, "PUBLISH acknowledged");
+        debug!("PUBLISH acknowledged: {}", ack);
 
         Ok(())
     }
 
     /// Sends the DISCONNECT and closes the Network Connection [MQTT-3.14.4-1].
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     fn disconnect(&self) -> Result<(), Error> {
         loop {
             match self.state() {
@@ -1154,7 +1157,7 @@ impl<T> ReaderHalf<T> {
     }
 
     /// Starts the keep alive, see [`Liveness`].
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     fn set_keep_alive(&mut self, keep_alive: KeepAlive) -> Result<(), Error> {
         self.liveness = Liveness::new(keep_alive);
 
@@ -1166,7 +1169,7 @@ impl<T> ReaderHalf<T> {
     /// Reads until the current packet is complete.
     ///
     /// Keeps track of the bytes read, the rest of the packet could still have to arrive.
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     fn read(&mut self) -> Result<(), Error> {
         let Some(inner) = &mut self.inner else {
             return Err(closed_error());
@@ -1323,7 +1326,7 @@ where
     ///
     /// It's not an error if the Server refused the connection, check the
     /// [`ConnAck::return_code`]. The connection is closed, and this method can be called again.
-    #[instrument(skip_all)]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     pub fn connect(&mut self, broker: &BrokerUrl) -> Result<ConnAck, Error> {
         self.shared.state().ensure_can_connect()?;
 
@@ -1356,7 +1359,7 @@ where
         if let Some(inner) = &mut self.inner
             && let Err(error) = registry.deregister(inner)
         {
-            debug!(%error, "couldn't deregister the previous socket");
+            debug!("couldn't deregister the previous socket: {}", error);
         }
 
         registry
@@ -1479,7 +1482,7 @@ where
     T: Store,
 {
     /// Receives from the socket.
-    #[instrument(skip(self))]
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     fn recv(&mut self) -> Result<Packet<'_>, Error> {
         // Only the reader starts a new connection
         let status = self.shared.status();
@@ -1494,7 +1497,7 @@ where
 
         let pkt = Packet::consume(self.buf.packet()?)?;
 
-        info!(%pkt, "packet received");
+        info!("packet received: {}", pkt);
 
         Ok(pkt)
     }

@@ -13,9 +13,20 @@ description = "Generic types and traits shared by the mcutt MQTT crates"
 [features]
 default = ["std"]
 # Enable the types that need an allocator
-alloc = []
+alloc = ["defmt?/alloc"]
 # Enable the std system features
-std = ["alloc"]
+std = ["alloc", "log?/std", "tracing?/std"]
+# Log with tracing, it needs an allocator
+tracing = ["dep:tracing"]
+# Log with the log crate
+log = ["dep:log"]
+# Implement the Format of defmt for the errors
+defmt = ["dep:defmt"]
+
+[dependencies]
+defmt = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

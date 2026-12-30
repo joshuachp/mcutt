@@ -36,6 +36,13 @@ impl Display for PacketId {
     }
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for PacketId {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "PacketId({=u16})", self.pkid.get());
+    }
+}
+
 impl Input<NonZero<u16>> for PacketId {
     type Validated = ();
 

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tracing::error;
+use mcutt_core::logging::error;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Threading::{
     CancelWaitableTimer, CreateWaitableTimerExW, INFINITE, RegisterWaitForSingleObject,
@@ -152,7 +152,10 @@ impl Drop for Wait {
         let res = unsafe { UnregisterWaitEx(self.handle, INVALID_HANDLE_VALUE) };
 
         if res == 0 {
-            error!(error = %io::Error::last_os_error(), "couldn't unregister the timer callback");
+            error!(
+                "couldn't unregister the timer callback: {}",
+                io::Error::last_os_error()
+            );
 
             // The callback could still be called, leak the context so it's always valid
             std::mem::forget(Arc::clone(&self.shared));
@@ -169,6 +172,6 @@ unsafe extern "system" fn on_tick(context: *mut c_void, _timed_out: u8) {
     shared.expired.store(true, Ordering::Release);
 
     if let Err(error) = shared.waker.wake() {
-        error!(%error, "couldn't wake up the poll for the timer");
+        error!("couldn't wake up the poll for the timer: {}", error);
     }
 }

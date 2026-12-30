@@ -16,6 +16,7 @@ all-features = true
 [features]
 # Enable the types that need an allocator
 alloc = [
+  "defmt?/alloc",
   "dep:percent-encoding",
   "dep:url",
   "mcutt-core/alloc",
@@ -27,22 +28,23 @@ std = ["alloc", "mcutt-core/std", "mcutt-packets/std", "rand/std", "rand/sys_rng
 # Keep the packets to send again in a queue with a fixed size
 heapless = ["dep:heapless"]
 # State of the TLS sessions
-rustls = ["std", "tracing", "dep:rustls"]
+rustls = ["std", "dep:rustls"]
 # Log with tracing, it needs an allocator
-tracing = ["dep:tracing"]
+tracing = ["mcutt-core/tracing", "mcutt-store/tracing"]
 # Log with the log crate
-log = ["dep:log"]
+log = ["mcutt-core/log", "mcutt-store/log"]
+# Log with defmt, and implement its Format for the types
+defmt = ["dep:defmt", "mcutt-core/defmt", "mcutt-packets/defmt", "mcutt-store/defmt"]
 
 [dependencies]
+defmt = { workspace = true, optional = true }
 heapless = { workspace = true, optional = true }
-log = { workspace = true, optional = true }
 mcutt-core = { workspace = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 mcutt-store = { workspace = true }
 percent-encoding = { workspace = true, optional = true, features = ["alloc"] }
 rand = { workspace = true }
 rustls = { workspace = true, optional = true, features = ["std"] }
-tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]

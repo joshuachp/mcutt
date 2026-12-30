@@ -7,6 +7,7 @@ use super::topic::RequestedQos;
 
 /// Topic to subscribe to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SubscribeFilter<'a> {
     /// Topic to subscribe on
     pub topic: &'a str,
@@ -17,6 +18,7 @@ pub struct SubscribeFilter<'a> {
 
 /// Creates a subscribe packet.
 #[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SubscribeBuilder<'a> {
     pub(crate) pkid: NonZero<u16>,
     pub(crate) filters: &'a [SubscribeFilter<'a>],

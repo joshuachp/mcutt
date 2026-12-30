@@ -12,6 +12,7 @@ use mcutt_core::bytes::{Decode, Encode, Error, Input, Parsed, WriteBytes};
 ///
 /// <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html#_Toc398718058>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PubComp<'a> {
     pkid: &'a PacketId,
 }

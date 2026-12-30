@@ -15,22 +15,28 @@ all-features = true
 
 [features]
 # Enable the store in memory and the owned types, that need an allocator
-alloc = ["mcutt-core/alloc", "mcutt-packets/alloc"]
+alloc = ["defmt?/alloc", "mcutt-core/alloc", "mcutt-packets/alloc"]
 # Enable the store with a fixed size, that never allocates
 heapless = ["dep:heapless"]
 # Enable the store that uses an SQLite database, it needs the std
-sqlite = ["alloc", "dep:rusqlite", "dep:tracing", "mcutt-core/std", "mcutt-packets/std"]
+sqlite = ["alloc", "dep:rusqlite", "mcutt-core/std", "mcutt-packets/std"]
 # Compile the native libraries of the enabled dependencies, instead of using the ones of the system
 vendored = ["rusqlite?/bundled"]
 # Generate the bindings of the native libraries of the enabled dependencies, it needs libclang
 bindgen = ["rusqlite?/buildtime_bindgen"]
+# Log with tracing in the SQLite store
+tracing = ["mcutt-core/tracing"]
+# Log with the log crate in the SQLite store
+log = ["mcutt-core/log"]
+# Implement the Format of defmt for the types
+defmt = ["dep:defmt", "mcutt-core/defmt", "mcutt-packets/defmt"]
 
 [dependencies]
+defmt = { workspace = true, optional = true }
 heapless = { workspace = true, optional = true }
 mcutt-core = { workspace = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 rusqlite = { workspace = true, optional = true, features = ["cache"] }
-tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

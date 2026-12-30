@@ -5,6 +5,7 @@ use core::num::NonZero;
 
 /// Creates a subscribe packet.
 #[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct UnsubscribeBuilder<T> {
     pub(crate) pkid: NonZero<u16>,
     pub(crate) filters: T,

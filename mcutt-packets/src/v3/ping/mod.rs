@@ -19,6 +19,7 @@ pub mod resp;
 /// 2. Request that the Server responds to confirm that it is alive.
 /// 3. Exercise the network to indicate that the Network Connection is active.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PingReq {}
 
 impl Display for PingReq {

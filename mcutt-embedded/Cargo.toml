@@ -19,9 +19,21 @@ embassy-net = ["dep:embassy-net"]
 # Enable the connector for TLS, over the one of embassy-net
 embedded-tls = ["embassy-net", "dep:embedded-tls"]
 # Log with the log crate
-log = ["dep:log", "mcutt-session/log"]
+log = ["mcutt-core/log", "mcutt-session/log"]
+# Log with defmt, and implement its Format for the types
+defmt = [
+  "dep:defmt",
+  "embassy-net?/defmt",
+  "embedded-io-async/defmt",
+  "embedded-tls?/defmt",
+  "mcutt-core/defmt",
+  "mcutt-packets/defmt",
+  "mcutt-session/defmt",
+  "mcutt-store/defmt",
+]
 
 [dependencies]
+defmt = { workspace = true, optional = true }
 embassy-futures = { workspace = true }
 embassy-net = { workspace = true, optional = true, features = ["dns", "medium-ip", "proto-ipv4", "tcp"] }
 embassy-sync = { workspace = true }
@@ -29,7 +41,6 @@ embassy-time = { workspace = true }
 embedded-io-async = { workspace = true }
 embedded-tls = { workspace = true, optional = true }
 heapless = { workspace = true }
-log = { workspace = true, optional = true }
 mcutt-core = { workspace = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 mcutt-session = { workspace = true, features = ["heapless"] }

@@ -15,6 +15,7 @@ use super::builder::SubscribeFilter;
 ///
 /// The server may or may not support wild card characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct TopicFilter<'a> {
     /// The Topic to subscribe.
     topic: &'a MqttStr,
@@ -119,6 +120,7 @@ impl<'a> Decode<'a> for TopicFilter<'a> {
 ///
 /// <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html#_Toc398718099>
 #[derive(Debug, Clone, Copy, TryFromBytes, IntoBytes, KnownLayout, Immutable, ByteEq, ByteHash)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(u8)]
 pub enum RequestedQos {
     /// QoS 0: At most once delivery

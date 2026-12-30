@@ -156,6 +156,16 @@ where
     }
 }
 
+#[cfg(feature = "defmt")]
+impl<B: ?Sized> defmt::Format for RemainingLength<B>
+where
+    B: Borrow<[u8]>,
+{
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "RemainingLength({})", self.read());
+    }
+}
+
 impl<B: ?Sized> Input<u32> for RemainingLength<B> {
     type Validated = usize;
 

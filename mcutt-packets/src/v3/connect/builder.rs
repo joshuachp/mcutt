@@ -13,6 +13,19 @@ pub(crate) struct Will<'a> {
     pub(crate) message: &'a [u8],
 }
 
+/// Only the length of the message is logged.
+#[cfg(feature = "defmt")]
+impl defmt::Format for Will<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(
+            f,
+            "Will {{ topic: {=str}, message: {=usize} bytes }}",
+            self.topic,
+            self.message.len()
+        );
+    }
+}
+
 /// Constructs a connect packet
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ConnectBuilder<'b> {
@@ -44,6 +57,32 @@ impl Debug for ConnectBuilder<'_> {
             .field("username", username)
             .field("password", &password.map(|_| "..."))
             .finish()
+    }
+}
+
+/// The password is not logged.
+#[cfg(feature = "defmt")]
+impl defmt::Format for ConnectBuilder<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        let Self {
+            client_id,
+            flags,
+            keepalive,
+            will,
+            username,
+            password,
+        } = self;
+
+        defmt::write!(
+            f,
+            "ConnectBuilder {{ client_id: {}, flags: {}, keepalive: {}, will: {}, username: {}, password: {} }}",
+            client_id,
+            flags,
+            keepalive,
+            will,
+            username,
+            password.map(|_| "...")
+        );
     }
 }
 

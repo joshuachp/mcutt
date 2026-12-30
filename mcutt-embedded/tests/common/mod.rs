@@ -24,6 +24,32 @@ use tokio::net::tcp::{ReadHalf, WriteHalf};
 
 pub use mcutt_test::*;
 
+/// Discards the logs of `defmt`, that needs a global logger to link.
+#[cfg(feature = "defmt")]
+mod logger {
+    #[defmt::global_logger]
+    struct Logger;
+
+    // SAFETY: nothing is written, so there is no state to protect
+    unsafe impl defmt::Logger for Logger {
+        fn acquire() {}
+
+        unsafe fn flush() {}
+
+        unsafe fn release() {}
+
+        unsafe fn write(_bytes: &[u8]) {}
+    }
+
+    defmt::timestamp!("");
+
+    /// Called by the crates that panic with `defmt`, it fails the test.
+    #[defmt::panic_handler]
+    fn panic() -> ! {
+        panic!("a dependency panicked, the message was logged with defmt")
+    }
+}
+
 /// Stack of the threads, the buffers of the clients are stored in it.
 const STACK: usize = 256 * 1024 * 1024;
 

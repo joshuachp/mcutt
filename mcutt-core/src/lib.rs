@@ -11,6 +11,12 @@
 //! - `std` _(default)_: Enables the I/O errors, and writing the packets to any `std::io::Write`. It also
 //!   enables `alloc`.
 //! - `alloc`: Enables the types that need an allocator.
+//! - `tracing`: Used by the other crates to log with [tracing](https://docs.rs/tracing), that needs an
+//!   allocator.
+//! - `log`: Used by the other crates to log with [log](https://docs.rs/log).
+//! - `defmt`: Implements the `Format` of [defmt](https://docs.rs/defmt) for the errors. The
+//!   other crates also use it to log, if `tracing` and `log` are not enabled. Then the build can't have the
+//!   sync and tokio clients, the SQLite store and rustls, since they don't support it.
 //!
 //! Without `std` the crate is `no_std`.
 
@@ -22,5 +28,7 @@
 extern crate alloc;
 
 pub mod bytes;
+#[doc(hidden)]
+pub mod logging;
 #[cfg(feature = "alloc")]
 pub mod slab;

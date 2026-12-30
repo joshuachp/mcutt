@@ -17,6 +17,7 @@ use super::unsubscribe::ack::UnsubAck;
 
 /// Packets that can be received from a connection.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Packet<'a> {
     /// CONNACK Packet, received after a connect.
     ConnAck(&'a ConnAck),

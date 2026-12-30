@@ -14,17 +14,23 @@ description = "Sync MQTT client of the mcutt library, using the mio sockets"
 all-features = true
 
 [features]
+default = ["tracing"]
 # Enable the TLS connections using rustls, the application chooses the crypto provider
 rustls = ["dep:rustls", "mcutt-session/rustls"]
+# Log with tracing
+tracing = ["dep:tracing", "mcutt-core/tracing", "mcutt-session/tracing"]
+# Log with the log crate
+log = ["mcutt-core/log", "mcutt-session/log"]
 
 [dependencies]
 mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
-mcutt-session = { workspace = true, features = ["std", "tracing"] }
+mcutt-session = { workspace = true, features = ["std"] }
 mcutt-store = { workspace = true, features = ["alloc"] }
 mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
 rustls = { workspace = true, optional = true, features = ["std"] }
-tracing = { workspace = true, features = ["std", "attributes"] }
+# Only for the spans, the events are logged with the macros of mcutt-core
+tracing = { workspace = true, optional = true, features = ["std", "attributes"] }
 url = { workspace = true, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -1,23 +1,4 @@
-//! Logging, if it's enabled, and the [`Debug`](core::fmt::Debug) implementations.
-
-macro_rules! debug {
-    ($($arg:tt)*) => {{
-        #[cfg(feature = "log")]
-        log::debug!($($arg)*);
-        // The variables are always used
-        #[cfg(not(feature = "log"))]
-        let _ = format_args!($($arg)*);
-    }};
-}
-
-macro_rules! warning {
-    ($($arg:tt)*) => {{
-        #[cfg(feature = "log")]
-        log::warn!($($arg)*);
-        #[cfg(not(feature = "log"))]
-        let _ = format_args!($($arg)*);
-    }};
-}
+//! The [`Debug`](core::fmt::Debug) implementations.
 
 /// Implements [`Debug`](core::fmt::Debug) without the buffers and the socket, that could not implement it.
 macro_rules! impl_debug {
@@ -30,4 +11,4 @@ macro_rules! impl_debug {
     )*};
 }
 
-pub(crate) use {debug, impl_debug, warning};
+pub(crate) use impl_debug;

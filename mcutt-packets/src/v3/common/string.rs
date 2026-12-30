@@ -63,6 +63,13 @@ impl Display for MqttStr {
     }
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for MqttStr {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "{=str}", self.as_str());
+    }
+}
+
 impl Input<str> for MqttStr {
     type Validated = ();
 

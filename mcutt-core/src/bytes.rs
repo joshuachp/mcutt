@@ -2,6 +2,7 @@
 
 /// Error information
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum ErrorKind {
     /// Value is out of range.
@@ -22,7 +23,7 @@ pub enum ErrorKind {
     Store,
     #[cfg(feature = "std")]
     /// Std io error
-    StdIo(std::io::ErrorKind),
+    StdIo(#[cfg_attr(feature = "defmt", defmt(Debug2Format))] std::io::ErrorKind),
 }
 
 impl core::fmt::Display for ErrorKind {
@@ -44,6 +45,7 @@ impl core::fmt::Display for ErrorKind {
 
 /// Error returned while encoding a packet.
 #[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub struct Error {
     kind: ErrorKind,

@@ -10,6 +10,7 @@ use crate::v3::common::fixed::TypeFlags;
 ///
 /// A PUBLISH has a packet identifier only for QoS 1 and 2, so it's part of the QoS.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum PublishQos {
     /// At most once delivery.
     #[default]
@@ -84,6 +85,21 @@ pub struct PublishBuilder<'a> {
     pub(crate) topic: &'a str,
     // TODO: make this a generic for a trait like WriteTo, to write this into the writer
     pub(crate) payload: &'a [u8],
+}
+
+/// Only the length of the payload is logged.
+#[cfg(feature = "defmt")]
+impl defmt::Format for PublishBuilder<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(
+            f,
+            "PublishBuilder topic({=str}) {} retain({=bool}) payload({=usize} bytes)",
+            self.topic,
+            self.qos,
+            self.retain,
+            self.payload.len()
+        );
+    }
 }
 
 impl<'a> PublishBuilder<'a> {

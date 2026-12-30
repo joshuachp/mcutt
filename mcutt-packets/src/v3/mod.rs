@@ -13,6 +13,7 @@ pub mod unsubscribe;
 
 /// Quality of service for a various message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Qos {
     /// At most once delivery.
     AtMostOnce,

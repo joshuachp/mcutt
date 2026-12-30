@@ -10,7 +10,7 @@ set: [errexit, nounset, pipefail]
 
 vars:
   MAIN_CRATE: "mcutt"
-  MSRV: 1.91
+  MSRV: 1.95
 
 env:
   IS_CRATE:
@@ -58,6 +58,7 @@ tasks:
       - check-sql
       - cargo-fmt
       - check-zizmor
+      - update-test-features
 
   check-placeholders:
     if: '[[ "$IS_TEMPLATE" != "true" ]]'
@@ -122,6 +123,13 @@ tasks:
         sh: "[[ $CI = true ]] && echo github || echo plain"
     cmd: zizmor --format "$OUT_FORMAT" ./.github
 
+  update-test-features:
+    if: '[[ "$IS_CRATE" = "true" ]]'
+    desc: "Update the list of the features to test on Windows, and fail if it changed"
+    cmds:
+      - cmd: ./scripts/ci/update-test-features.sh
+      - cmd: git diff --exit-code -- ./assets/test-features.txt
+
   cargo-clippy:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Check cargo clippy"
@@ -137,14 +145,27 @@ tasks:
   cargo-features:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Check each feature"
-    cmd: cargo hack --each-feature check --locked --workspace
+    cmds:
+      - cargo hack --each-feature check --locked --workspace
+      # Log with the features that have more messages, without tracing
+      - cargo check --locked -p mcutt --no-default-features --features "log,rustls,sqlite,sync,tokio"
 
   cargo-test:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Run all the unit test"
+    env:
+      # All the features but defmt, that doesn't link on Windows
+      FEATURES:
+        sh: cat ./assets/test-features.txt
     cmds:
-      - cargo nextest run --locked --all-features --workspace
-      - cargo test --locked --all-features --doc --workspace
+      - cmd: cargo nextest run --locked --all-features --workspace
+        platforms: [linux, darwin]
+      - cmd: cargo test --locked --all-features --doc --workspace
+        platforms: [linux, darwin]
+      - cmd: cargo nextest run --locked --features "$FEATURES" --workspace
+        platforms: [windows]
+      - cmd: cargo test --locked --features "$FEATURES" --doc --workspace
+        platforms: [windows]
 
   cargo-msrv:
     if: '[[ "$IS_CRATE" = "true" ]]'
@@ -159,7 +180,9 @@ tasks:
       - for:
           - aarch64-unknown-none
           - thumbv7em-none-eabi
-        cmd: cargo check --target {{.ITEM}} -p mcutt-embedded
+        cmd: |
+          cargo hack check --target {{.ITEM}} -p mcutt-embedded --feature-powerset
+          cargo check --target {{.ITEM}} -p mcutt --no-default-features
 
   cargo-minimal-versions:
     desc: "Check if the minimal versions are correct"

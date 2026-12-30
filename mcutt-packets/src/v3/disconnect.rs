@@ -9,6 +9,7 @@ use super::common::fixed::builder::FixedHeaderBuilder;
 ///
 /// It indicates that the Client is disconnecting cleanly.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Disconnect {}
 
 impl Input<()> for Disconnect {

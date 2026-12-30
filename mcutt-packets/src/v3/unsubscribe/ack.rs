@@ -12,6 +12,7 @@ use mcutt_core::bytes::{Encode, Input, Parsed};
 /// The UNSUBACK Packet is sent by the Server to the Client to confirm receipt of an UNSUBSCRIBE
 /// Packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct UnsubAck<'a> {
     pkid: &'a PacketId,
 }

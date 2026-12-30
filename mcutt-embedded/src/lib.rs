@@ -157,7 +157,11 @@
 //!
 //! - `embassy-net`: Enables the `TcpConnector`, for the TCP sockets of embassy-net.
 //! - `embedded-tls`: Enables the `TlsConnector`, for TLS over the `TcpConnector`.
-//! - `log`: Logs with the [log](https://docs.rs/log) crate.
+//! - `log`: Logs with [log](https://docs.rs/log).
+//! - `defmt`: Logs with [defmt](https://docs.rs/defmt), and implements its `Format` for the types. It
+//!   also enables the one of embassy-net and embedded-tls, if they are used.
+//!
+//! Only one crate is used to log, `log` if both are enabled.
 
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -174,6 +178,7 @@ use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::{Read, Write};
 use heapless::Deque;
 use mcutt_core::bytes::{Decode, Encode, ErrorKind, Sink};
+use mcutt_core::logging::{debug, warn};
 use mcutt_packets::v3::connect::Connect;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::packet::Packet;
@@ -188,7 +193,7 @@ use mcutt_session::frame::{Frame, FrameBuffer};
 use mcutt_store::{EntryRef, Store};
 
 use self::builder::Config;
-use self::macros::{debug, impl_debug, warning};
+use self::macros::impl_debug;
 use self::shared::{LoseGuard, Output, OutputMutex, Shared, TxBuffer};
 
 pub use self::builder::ClientBuilder;
@@ -948,7 +953,7 @@ where
             .inspect_err(|err| {
                 // The PUBLISH can never be acknowledged. The Server sends the PUBREL on the next connection
                 if err.mqtt_kind() == Some(ErrorKind::Store) {
-                    warning!("closing the connection on error: {err}");
+                    warn!("closing the connection on error: {}", err);
 
                     self.shared.lose();
                 }
@@ -974,7 +979,7 @@ where
         // Malformed packets, protocol violations and transient errors MUST close the Network Connection
         // [MQTT-4.8.0-1] [MQTT-4.8.0-2]
         if let Err(err) = self.read_next().await {
-            warning!("closing the connection on error: {err}");
+            warn!("closing the connection on error: {}", err);
 
             self.writer.shared.lose();
 

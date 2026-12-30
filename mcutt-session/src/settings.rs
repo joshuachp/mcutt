@@ -5,12 +5,12 @@ use alloc::vec::Vec;
 use core::fmt::Debug;
 
 use mcutt_core::bytes::Error;
+use mcutt_core::logging::warn;
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 
 use crate::BrokerUrl;
-use crate::macros::warning;
 
 /// Message published by the Server if the Client is disconnected for an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,11 +90,7 @@ impl ConnectSettings {
     /// Logs a warning if the URL has some credentials, but the client will not send any.
     pub fn warn_unused_credentials(&self, broker: &BrokerUrl) {
         if broker.username().is_some() && self.credentials.is_none() {
-            warning!(
-                [],
-                "the credentials of the URL are not used, set them in the builder of the client",
-                ""
-            );
+            warn!("the credentials of the URL are not used, set them in the builder of the client");
         }
     }
 
