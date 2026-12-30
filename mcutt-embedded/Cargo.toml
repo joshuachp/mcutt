@@ -34,6 +34,7 @@ mcutt-core = { workspace = true }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 mcutt-session = { workspace = true, features = ["heapless"] }
 mcutt-store = { workspace = true, features = ["heapless"] }
+rand = { workspace = true }
 
 [dev-dependencies]
 critical-section = { workspace = true, features = ["std"] }

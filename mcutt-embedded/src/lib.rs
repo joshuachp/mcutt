@@ -68,7 +68,8 @@
 //!             }
 //!         }
 //!
-//!         // Or use the `Backoff`
+//!         // Or use `Backoff::with_rng`, with the hardware random number generator or a `SmallRng`
+//!         // seeded from it
 //!         Timer::after(Duration::from_secs(5)).await;
 //!     }
 //! }
@@ -209,9 +210,10 @@ pub use embedded_io_async;
 pub use embedded_tls;
 pub use mcutt_core;
 pub use mcutt_packets;
-pub use mcutt_session::{Backoff, NeedsStore, PkidQueue};
+pub use mcutt_session::{Backoff, NeedsStore, Percentage, PkidQueue};
 pub use mcutt_store;
 pub use mcutt_store::HeaplessStore;
+pub use rand;
 
 mod builder;
 mod connector;

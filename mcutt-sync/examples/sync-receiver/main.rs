@@ -1,4 +1,3 @@
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 
 use mcutt_sync::mcutt_core::bytes::{Error, ErrorKind};
@@ -14,11 +13,6 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const BROKER: &str = "mqtt://127.0.0.1";
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
-
-/// Returns a random number for the jitter, it doesn't need to be secure.
-fn random() -> u32 {
-    RandomState::new().build_hasher().finish() as u32
-}
 
 /// Subscribes if the broker doesn't have the session, then receives until the connection is lost.
 fn receive(client: &mut Client, connack: ConnAck) -> Result<(), Error> {
@@ -76,7 +70,7 @@ fn main() -> color_eyre::Result<()> {
         }
 
         connack = loop {
-            std::thread::sleep(backoff.next_delay(random()));
+            std::thread::sleep(backoff.next_delay());
 
             let res = client.connect(&broker);
 

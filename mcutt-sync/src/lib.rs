@@ -93,7 +93,6 @@
 //! long to wait between the attempts:
 //!
 //! ```no_run
-//! use std::hash::{BuildHasher, Hasher, RandomState};
 //! use std::time::Duration;
 //!
 //! use mcutt_sync::mcutt_core::bytes::Error;
@@ -105,11 +104,6 @@
 //!     // Like in the first example
 //! #   let _ = (client, connack);
 //! #   Ok(())
-//! }
-//!
-//! /// It doesn't need to be secure.
-//! fn random() -> u32 {
-//!     RandomState::new().build_hasher().finish() as u32
 //! }
 //!
 //! fn run(mut client: Client, broker: BrokerUrl) {
@@ -129,7 +123,7 @@
 //!             Err(err) => eprintln!("couldn't connect: {err}"),
 //!         }
 //!
-//!         std::thread::sleep(backoff.next_delay(random()));
+//!         std::thread::sleep(backoff.next_delay());
 //!     }
 //! }
 //! ```
@@ -195,9 +189,10 @@ use self::writer::SocketWriter;
 pub use self::builder::ClientBuilder;
 pub use mcutt_core;
 pub use mcutt_packets;
-pub use mcutt_session::{Backoff, BrokerUrl, NeedsStore, NeedsTls, Options, TlsChosen};
+pub use mcutt_session::{Backoff, BrokerUrl, NeedsStore, NeedsTls, Options, Percentage, TlsChosen};
 pub use mcutt_store;
 pub use mcutt_store::MemoryStore;
+pub use rand;
 #[cfg(feature = "rustls")]
 pub use rustls;
 pub use url;

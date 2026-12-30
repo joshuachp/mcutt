@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::num::NonZero;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,11 +17,6 @@ const BROKER: &str = "mqtt://127.0.0.1";
 
 /// Messages waiting for the PUBACK.
 type Unacked = Mutex<HashMap<NonZero<u16>, u64>>;
-
-/// Returns a random number for the jitter, it doesn't need to be secure.
-fn random() -> u32 {
-    RandomState::new().build_hasher().finish() as u32
-}
 
 /// Receives the packets, reconnecting when the connection is lost.
 ///
@@ -48,7 +42,7 @@ async fn receive(mut reader: ReaderHalf, broker: &BrokerUrl, unacked: &Unacked) 
         }
 
         loop {
-            tokio::time::sleep(backoff.next_delay(random())).await;
+            tokio::time::sleep(backoff.next_delay()).await;
 
             let res = reader.connect(broker).await;
 
