@@ -48,8 +48,10 @@ mcutt-store = { workspace = true, optional = true }
 mcutt-sync = { workspace = true, optional = true }
 mcutt-tokio = { workspace = true, optional = true }
 
-# Used by the benchmarks, and by the examples in the crate documentation
+# Used by the benchmarks and the examples, also the ones in the crate documentation
 [dev-dependencies]
+clap = { workspace = true }
+color-eyre = { workspace = true }
 criterion = { workspace = true }
 eyre = { workspace = true }
 mcutt-test = { path = "../mcutt-test", features = ["broker"] }
@@ -57,11 +59,46 @@ rusqlite = { workspace = true }
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-platform-verifier = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true, features = ["std"] }
+tracing-error = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lib]
 # Its test harness doesn't accept the arguments of criterion
 bench = false
+
+[[example]]
+name = "sync-full"
+required-features = ["sync"]
+
+[[example]]
+name = "sync-mtls"
+required-features = ["rustls", "sync"]
+
+[[example]]
+name = "sync-receiver"
+required-features = ["sync"]
+
+[[example]]
+name = "sync-sender"
+required-features = ["sync"]
+
+[[example]]
+name = "tokio-full"
+required-features = ["tokio"]
+
+[[example]]
+name = "tokio-mtls"
+required-features = ["rustls", "tokio"]
+
+[[example]]
+name = "tokio-receiver"
+required-features = ["tokio"]
+
+[[example]]
+name = "tokio-sender"
+required-features = ["tokio"]
 
 [[bench]]
 name = "clients"

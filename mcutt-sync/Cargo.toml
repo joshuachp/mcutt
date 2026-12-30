@@ -41,7 +41,6 @@ windows-sys = { workspace = true, features = [
 nix = { workspace = true, features = ["pthread", "signal"] }
 
 [dev-dependencies]
-color-eyre = { workspace = true }
 mcutt-store = { workspace = true, features = ["sqlite", "vendored"] }
 mcutt-test = { path = "../mcutt-test", features = ["broker"] }
 pretty_assertions = { workspace = true }
@@ -49,5 +48,3 @@ rstest = { workspace = true }
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-platform-verifier = { workspace = true }
 tempfile = { workspace = true }
-tracing-error = { workspace = true }
-tracing-subscriber = { workspace = true }

@@ -5,6 +5,7 @@ services:
     ports:
       - "1883:1883" #default mqtt port
       - "8883:8883" #mqtt port with tls
+      - "8884:8884" #mqtt port with tls and client certificates
       - "9001:9001" #default mqtt port for websockets
     volumes:
       - data:/mosquitto/data:rw

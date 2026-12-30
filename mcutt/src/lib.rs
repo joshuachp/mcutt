@@ -244,6 +244,10 @@
 //! The certificate of the broker must be valid for the host of the URL. An `mqtts` URL is an error for a
 //! client created with `without_tls`. An `mqtt` URL is **never encrypted**, even with `tls_config`.
 //!
+//! For mutual TLS, set the certificate of the client in the `ClientConfig` using `with_client_auth_cert`.
+//! See the [`sync-mtls`](https://github.com/joshuachp/mcutt/tree/main/mcutt/examples/sync-mtls) and
+//! [`tokio-mtls`](https://github.com/joshuachp/mcutt/tree/main/mcutt/examples/tokio-mtls) examples.
+//!
 //! # Persistence
 //!
 //! With the `sqlite` feature, the messages with QoS 1 and 2 can be stored in an SQLite database. They are

@@ -185,6 +185,11 @@ tasks:
     desc: "Run the e2e-test"
     cmd: ./scripts/ci/e2e-test.sh
 
+  e2e-examples:
+    if: '[[ "$IS_CRATE" = "true" ]]'
+    desc: "Run all the examples against the MQTT broker"
+    cmd: ./scripts/ci/e2e-examples.sh
+
   bench:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Run the benchmarks, the arguments after `--` are passed to criterion (not run in the CI)"

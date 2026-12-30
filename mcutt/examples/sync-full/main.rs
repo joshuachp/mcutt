@@ -1,0 +1,347 @@
+//! Sends and receives from two threads, using all the QoS, a will and the authentication.
+//!
+//! Start the broker of the repository with `./scripts/ci/start-broker.sh`, since it has the user of
+//! this example. Then run it more than once, also together with the `tokio-full` example: each
+//! instance receives the messages of the other ones.
+//!
+//! ```sh
+//! cargo run -p mcutt --example sync-full -- [--count <N>] [client id]
+//! ```
+//!
+//! The client id must be different for each instance, by default it has the process id.
+//!
+//! Press Enter to disconnect, or use `--count` to do it after sending some messages. With Ctrl-C the
+//! connection is closed without a DISCONNECT, so it's the broker that tells the other instances, by
+//! publishing the will.
+
+use std::collections::HashMap;
+use std::num::NonZero;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::Parser;
+use color_eyre::eyre::ensure;
+use mcutt::mcutt_core::bytes::{Error, ErrorKind};
+use mcutt::mcutt_packets::v3::Qos;
+use mcutt::mcutt_packets::v3::connect::KeepAlive;
+use mcutt::mcutt_packets::v3::connect::ack::ConnAck;
+use mcutt::mcutt_packets::v3::packet::Packet;
+use mcutt::mcutt_packets::v3::publish::Publish;
+use mcutt::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+use mcutt::mcutt_packets::v3::subscribe::ack::SubAckCode;
+use mcutt::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
+use mcutt::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt::mcutt_sync::{
+    Backoff, BrokerUrl, Client, MemoryStore, ReaderHalf, Receiver, Sender, WriterHalf,
+};
+use tracing::level_filters::LevelFilter;
+use tracing::{info, warn};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+const BROKER: &str = "mqtt://127.0.0.1";
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+const INTERVAL: Duration = Duration::from_secs(1);
+
+// The user is in assets/broker/config/pwfile. Without TLS the password is sent in clear.
+const USERNAME: &str = "mcutt";
+const PASSWORD: &str = "mcutt-example";
+
+/// Each client publishes to `mcutt/example/<client id>/messages` and `mcutt/example/<client id>/status`.
+const TOPIC_PREFIX: &str = "mcutt/example/";
+const ALL_MESSAGES: &str = "mcutt/example/+/messages";
+const ALL_STATUS: &str = "mcutt/example/+/status";
+
+const ONLINE: &[u8] = b"online";
+const OFFLINE: &[u8] = b"offline";
+
+/// Exchanges messages with the other instances.
+#[derive(Debug, Parser)]
+struct Args {
+    /// Client id, different for each instance. By default it has the process id
+    client_id: Option<String>,
+    /// Number of messages to send before exiting, by default it waits for Enter
+    #[arg(short = 'n', long)]
+    count: Option<NonZero<u64>>,
+}
+
+/// Number of the messages waiting for the PUBACK or PUBREC.
+type Unacked = Mutex<HashMap<NonZero<u16>, u64>>;
+
+fn status_topic(client_id: &str) -> String {
+    format!("{TOPIC_PREFIX}{client_id}/status")
+}
+
+/// Logs a message of another client.
+fn handle_publish(client_id: &str, publish: &Publish<'_>) {
+    let Some((from, kind)) = publish
+        .topic()
+        .strip_prefix(TOPIC_PREFIX)
+        .and_then(|topic| topic.split_once('/'))
+    else {
+        return;
+    };
+
+    // The broker also sends back the messages of this client
+    if from == client_id {
+        return;
+    }
+
+    match (kind, publish.payload()) {
+        ("status", OFFLINE) => info!(from, "client offline"),
+        ("status", ONLINE) => info!(from, "client online"),
+        (_, payload) => {
+            let payload = String::from_utf8_lossy(payload);
+
+            info!(from, qos = ?publish.qos(), %payload, "message received");
+        }
+    }
+}
+
+/// Receives until the connection is lost.
+fn receive(
+    reader: &mut ReaderHalf,
+    writer: &WriterHalf,
+    client_id: &str,
+    unacked: &Unacked,
+) -> Result<(), Error> {
+    // It's needed only without a session, see `ConnAck::session_present`. But the broker sends the
+    // retained messages again for each SUBSCRIBE, and a status with QoS 0 is not stored for the clients
+    // that are not connected.
+    writer.subscribe(&[
+        SubscribeFilter {
+            topic: ALL_MESSAGES,
+            qos: RequestedQos::ExactlyOnce,
+        },
+        SubscribeFilter {
+            topic: ALL_STATUS,
+            qos: RequestedQos::AtLeastOnce,
+        },
+    ])?;
+
+    // On every connection, since the broker published the will if the previous one was lost.
+    //
+    // With QoS 1 or 2 it could wait for an acknowledgement, that only this thread can receive.
+    writer.publish(PublishBuilder::new(&status_topic(client_id), ONLINE).retain())?;
+
+    loop {
+        let ack = match reader.recv()? {
+            Packet::Publish(publish) => {
+                handle_publish(client_id, &publish);
+
+                publish.ack()
+            }
+            // Before the next packet, the identifier can be reserved again after it
+            Packet::PubAck(puback) => {
+                let number = unacked.lock().unwrap().remove(&puback.pkid().read());
+                info!(?number, "message with QoS 1 sent");
+
+                None
+            }
+            // The broker has the message, the client continues with the PUBREL by itself
+            Packet::PubRec(pubrec) => {
+                let number = unacked.lock().unwrap().remove(&pubrec.pkid().read());
+                info!(?number, "message with QoS 2 sent");
+
+                None
+            }
+            Packet::SubAck(suback) => {
+                for code in suback.return_codes() {
+                    if matches!(code, SubAckCode::Failure) {
+                        warn!("the broker refused a subscription");
+                    }
+                }
+
+                None
+            }
+            _ => None,
+        };
+
+        // Acknowledge the PUBLISH once it's processed
+        if let Some(ack) = ack {
+            writer.ack(ack)?;
+        }
+    }
+}
+
+/// Thread that receives the packets, reconnecting when the connection is lost.
+///
+/// It returns only after the connection is closed by the application.
+fn receive_thread(
+    mut reader: ReaderHalf,
+    writer: &WriterHalf,
+    broker: &BrokerUrl,
+    mut connack: ConnAck,
+    client_id: &str,
+    unacked: &Unacked,
+) {
+    let mut backoff = Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
+
+    loop {
+        info!(%connack, "connected");
+
+        if let Err(err) = receive(&mut reader, writer, client_id, unacked) {
+            warn!(%err, "connection lost");
+        }
+
+        connack = loop {
+            std::thread::sleep(backoff.next_delay());
+
+            let res = reader.connect(broker);
+
+            match res.and_then(|connack| connack.error_for_code()) {
+                Ok(connack) => break connack,
+                // Closed by the application
+                Err(err) if err.kind() == ErrorKind::Closed => return,
+                Err(err) => warn!(%err, "couldn't reconnect"),
+            }
+        };
+
+        backoff.reset();
+    }
+}
+
+/// Thread that sends a message every second, with a different QoS each time.
+///
+/// With a `count` it returns after the broker has all the messages.
+fn send_thread(
+    writer: &WriterHalf,
+    client_id: &str,
+    unacked: &Unacked,
+    count: Option<NonZero<u64>>,
+) -> Result<(), Error> {
+    let topic = format!("{TOPIC_PREFIX}{client_id}/messages");
+
+    for number in 0..count.map_or(u64::MAX, NonZero::get) {
+        std::thread::sleep(INTERVAL);
+
+        let payload = format!("message {number}");
+        let publish = PublishBuilder::new(&topic, payload.as_bytes());
+
+        if number % 3 == 0 {
+            // It has no identifier, and it's not stored while the connection is lost
+            if let Err(err) = writer.publish(publish) {
+                warn!(number, %err, "message with QoS 0 not sent");
+            }
+
+            continue;
+        }
+
+        // The message is associated to the identifier before it's sent
+        let pkid = writer.reserve_pkid()?;
+        unacked.lock().unwrap().insert(pkid, number);
+
+        let qos = if number % 3 == 1 {
+            PublishQos::AtLeastOnce { pkid, dup: false }
+        } else {
+            PublishQos::ExactlyOnce { pkid, dup: false }
+        };
+
+        // It's stored while the connection is lost, up to the maximum in flight
+        match writer.publish(publish.qos(qos)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::MaxInflight => {
+                warn!(number, "too many messages stored, skipping one");
+
+                unacked.lock().unwrap().remove(&pkid);
+                writer.release_pkid(pkid)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    while !unacked.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    Ok(())
+}
+
+/// Tells the other clients that this one is offline, then disconnects.
+fn close(writer: &WriterHalf, client_id: &str) -> Result<(), Error> {
+    // The session is kept by the broker, so it would store the messages for this client
+    if let Err(err) = writer.unsubscribe([ALL_MESSAGES, ALL_STATUS]) {
+        warn!(%err, "couldn't unsubscribe");
+    }
+
+    // The broker discards the will after a DISCONNECT. It's retained to replace the online status.
+    let topic = status_topic(client_id);
+    let publish = PublishBuilder::new(&topic, OFFLINE).retain();
+    if let Err(err) = writer.publish(publish) {
+        warn!(%err, "couldn't publish the status");
+    }
+
+    writer.disconnect()
+}
+
+fn main() -> color_eyre::Result<()> {
+    let args = Args::parse();
+
+    color_eyre::install()?;
+
+    tracing_subscriber::registry()
+        .with(LevelFilter::INFO)
+        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_error::ErrorLayer::default())
+        .try_init()?;
+
+    let broker: BrokerUrl = BROKER.parse()?;
+
+    // Each instance needs its own, the broker closes the connection of a client with the same one
+    let client_id = args
+        .client_id
+        .unwrap_or_else(|| format!("mcutt-sync-{}", std::process::id()));
+
+    // It's a level of the topics
+    ensure!(
+        !client_id.is_empty() && !client_id.contains(['/', '+', '#']),
+        "the client id can't be empty or contain '/', '+' or '#'"
+    );
+
+    // Without a clean session, so no message with QoS 1 or 2 is lost if the connection is
+    let mut client = Client::builder(client_id.as_str())
+        .store(MemoryStore::new())
+        .without_tls()
+        .keep_alive(KeepAlive::try_from(KEEP_ALIVE)?)
+        .username_password(USERNAME, PASSWORD)
+        .will(status_topic(&client_id), OFFLINE, Qos::AtLeastOnce, true)
+        .build()?;
+
+    let connack = client.connect(&broker)?.error_for_code()?;
+
+    let unacked = Arc::new(Unacked::default());
+    let (reader, writer) = client.split();
+
+    // The threads are stopped when the main one returns
+    std::thread::spawn({
+        let writer = writer.clone();
+        let client_id = client_id.clone();
+        let unacked = Arc::clone(&unacked);
+
+        move || receive_thread(reader, &writer, &broker, connack, &client_id, &unacked)
+    });
+    let send = std::thread::spawn({
+        let writer = writer.clone();
+        let client_id = client_id.clone();
+        let unacked = Arc::clone(&unacked);
+
+        move || {
+            send_thread(&writer, &client_id, &unacked, args.count)
+                .inspect_err(|err| warn!(%err, "couldn't send the messages"))
+        }
+    });
+
+    if args.count.is_some() {
+        send.join().expect("the thread should not panic")?;
+    } else {
+        info!(client_id, "press Enter to disconnect");
+
+        std::io::stdin().read_line(&mut String::new())?;
+    }
+
+    close(&writer, &client_id)?;
+
+    let unacked = unacked.lock().unwrap().len();
+    info!(unacked, "disconnected");
+
+    Ok(())
+}

@@ -77,9 +77,13 @@ Cargo features.
 
 There are also complete examples for each client, that show how to reconnect when the connection is lost:
 
-- [Sync client](https://github.com/joshuachp/mcutt/tree/main/mcutt-sync/examples), to run with a broker
-- [Tokio client](https://github.com/joshuachp/mcutt/tree/main/mcutt-tokio/examples), to run with a broker
+- [Sync and tokio clients](https://github.com/joshuachp/mcutt/tree/main/mcutt/examples), to run with a broker
 - [Embedded client](https://docs.rs/mcutt-embedded), in the documentation of its crate
+
+The `sync-full` and `tokio-full` examples send and receive at the same time, using all the QoS, a will and
+the authentication. Run more than one, also of different clients, to exchange messages between them.
+
+The `sync-mtls` and `tokio-mtls` examples use mutual TLS, to authenticate the client with a certificate.
 
 ## License
 

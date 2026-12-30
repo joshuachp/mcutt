@@ -44,3 +44,19 @@ jobs:
       - name: broker logs
         if: always()
         run: ./scripts/ci/e2e-post.sh
+
+  e2e-examples:
+    name: e2e-examples
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - uses: $/.github/actions/install-deps
+      - run: ./scripts/ci/e2e-examples.sh
+      - name: broker logs
+        if: always()
+        run: ./scripts/ci/e2e-post.sh
