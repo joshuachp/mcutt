@@ -14,7 +14,7 @@ use tokio::task::JoinSet;
 
 use crate::common::sync_client::bench_batch;
 use crate::common::tokio_client::{bench_async, runtime};
-use crate::common::{PAYLOADS, message, sync_client, tokio_client};
+use crate::common::{MAX_SEND, PAYLOADS, message, sync_client, tokio_client};
 
 const SYNC_ID: &str = "mcutt-bench-sync";
 const SYNC_TLS_ID: &str = "mcutt-bench-sync-tls";
@@ -49,13 +49,15 @@ fn packet(c: &mut Criterion) {
 
 fn payload(c: &mut Criterion) {
     let rt = runtime();
-    let sync = sync_client::connect(SYNC_ID, Options::new()).unwrap();
-    let sync_tls = sync_client::connect_tls(SYNC_TLS_ID).unwrap();
+    // The biggest payload is over the default with the headers
+    let options = Options::new().max_send_size(MAX_SEND);
+    let sync = sync_client::connect(SYNC_ID, options).unwrap();
+    let sync_tls = sync_client::connect_tls(SYNC_TLS_ID, options).unwrap();
     let tokio = rt
-        .block_on(tokio_client::connect(TOKIO_ID, Options::new()))
+        .block_on(tokio_client::connect(TOKIO_ID, options))
         .unwrap();
     let tokio_tls = rt
-        .block_on(tokio_client::connect_tls(TOKIO_TLS_ID))
+        .block_on(tokio_client::connect_tls(TOKIO_TLS_ID, options))
         .unwrap();
 
     let mut group = c.benchmark_group("publish payload");
@@ -219,4 +221,8 @@ fn writers(c: &mut Criterion) {
     tokio_client::disconnect(&rt, &tokio);
 }
 
-criterion_group!(benches, packet, payload, round_trip, inflight, writers);
+criterion_group! {
+    name = benches;
+    config = crate::config();
+    targets = packet, payload, round_trip, inflight, writers
+}

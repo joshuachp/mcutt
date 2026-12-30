@@ -5,6 +5,7 @@ use std::net::{Shutdown, TcpStream};
 use std::time::Instant;
 
 use mcutt_session::Transport;
+use mcutt_session::client::Written;
 
 #[cfg(feature = "rustls")]
 use crate::tls::TlsStream;
@@ -34,6 +35,27 @@ impl Stream {
         }
 
         split_socket(socket).map(|(writer, reader)| (Self::Tcp(writer), Self::Tcp(reader)))
+    }
+
+    /// Writes without waiting.
+    ///
+    /// With TLS the bytes accepted could still have to be written, see [`Stream::has_pending`]. The buffer
+    /// can be empty to write only them.
+    pub(crate) fn try_write(&self, buf: &[u8]) -> io::Result<Written> {
+        match self {
+            Self::Tcp(socket) => Written::from_io((&*socket).write(buf), buf),
+            #[cfg(feature = "rustls")]
+            Self::Tls(stream) => stream.try_write(buf),
+        }
+    }
+
+    /// Returns whether there are bytes accepted by [`Stream::try_write`] still to be written.
+    pub(crate) fn has_pending(&self) -> bool {
+        match self {
+            Self::Tcp(_) => false,
+            #[cfg(feature = "rustls")]
+            Self::Tls(stream) => stream.has_pending(),
+        }
     }
 
     /// Shuts down both the read and write halves of the connection.
@@ -71,24 +93,6 @@ impl Read for Stream {
             Self::Tcp(socket) => socket.read(buf),
             #[cfg(feature = "rustls")]
             Self::Tls(stream) => stream.read(buf),
-        }
-    }
-}
-
-impl Write for &Stream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(socket) => (&*socket).write(buf),
-            #[cfg(feature = "rustls")]
-            Stream::Tls(stream) => (&*stream).write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Stream::Tcp(socket) => (&*socket).flush(),
-            #[cfg(feature = "rustls")]
-            Stream::Tls(stream) => (&*stream).flush(),
         }
     }
 }

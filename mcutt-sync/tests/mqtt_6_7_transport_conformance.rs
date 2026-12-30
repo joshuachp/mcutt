@@ -7,6 +7,7 @@ use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_sync::{Receiver, Sender};
 use pretty_assertions::assert_eq;
+use rstest::rstest;
 
 use self::common::*;
 
@@ -36,23 +37,22 @@ server_side! {
 }
 
 /// [MQTT-7.1.2-1] The Client MUST support an ordered, lossless, stream of bytes (TCP).
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_7_1_2_1_client_tcp_transport() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        client.publish(PublishBuilder::new("a/b", b"ping")).unwrap();
-        let p = peer.expect_packet("PUBLISH").publish();
-        assert_eq!(p.payload, b"ping");
+    client.publish(PublishBuilder::new("a/b", b"ping")).unwrap();
+    let p = peer.expect_packet("PUBLISH").publish();
+    assert_eq!(p.payload, b"ping");
 
-        peer.send(&publish_qos0("c/d", b"pong"));
-        let pkt = client.recv().unwrap();
-        let Packet::Publish(p) = pkt else {
-            panic!("expected PUBLISH, got {pkt}");
-        };
-        assert_eq!((p.topic(), p.payload()), ("c/d", b"pong".as_slice()));
+    peer.send(&publish_qos0("c/d", b"pong"));
+    let pkt = client.recv().unwrap();
+    let Packet::Publish(p) = pkt else {
+        panic!("expected PUBLISH, got {pkt}");
+    };
+    assert_eq!((p.topic(), p.payload()), ("c/d", b"pong".as_slice()));
 
-        client.disconnect().unwrap();
-        assert_eq!(peer.expect_packet("DISCONNECT").header, 0xE0);
-    });
+    client.disconnect().unwrap();
+    assert_eq!(peer.expect_packet("DISCONNECT").header, 0xE0);
 }

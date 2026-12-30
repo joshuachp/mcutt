@@ -13,28 +13,11 @@ use mcutt_tokio::mcutt_packets::v3::packet::Packet;
 use mcutt_tokio::mcutt_packets::v3::publish::PublishAck;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::mcutt_store::{MemoryStore, Store};
-use mcutt_tokio::{BrokerUrl, ClientBuilder, NeedsStore, Options, Receiver, Sender, TlsChosen};
+use mcutt_tokio::{
+    BrokerUrl, ClientBuilder, NeedsStore, Options, Receiver, Sender, TlsChosen, WriterHalf,
+};
 
 pub use mcutt_test::*;
-
-/// Runs the test in a runtime, failing if it doesn't complete in time.
-///
-/// The [`MockPeer`] blocks the thread, so the runtime needs other ones for the spawned tasks.
-pub fn timed<T, F, Fut>(f: F) -> T
-where
-    T: Send + 'static,
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = T>,
-{
-    mcutt_test::timed(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio runtime")
-            .block_on(f())
-    })
-}
 
 /// Client type used in the tests.
 pub type Client = mcutt_tokio::Client;
@@ -43,13 +26,13 @@ pub type Client = mcutt_tokio::Client;
 pub type Connected = Client;
 
 /// Checks that the client closed the connection by itself, it's dropped only after it.
-pub fn assert_closed(client: Connected, peer: &mut MockPeer) {
-    peer.assert_closed();
+pub async fn assert_closed(client: Connected, peer: &mut AsyncPeer) {
+    peer.assert_closed().await;
     drop(client);
 }
 
 /// Returns the URL of the broker.
-pub fn url(broker: &MockBroker) -> BrokerUrl {
+pub fn url(broker: &AsyncBroker) -> BrokerUrl {
     broker.url().parse().expect("valid URL")
 }
 
@@ -71,21 +54,21 @@ pub fn builder_for(client_id: &str) -> Builder {
 /// Connects a new client to a new broker and returns the CONNECT that was sent.
 ///
 /// The broker answers with a successful CONNACK.
-pub async fn connected(builder: Builder) -> (MockBroker, Client, MockPeer, RawPacket) {
+pub async fn connected(builder: Builder) -> (AsyncBroker, Client, AsyncPeer, RawPacket) {
     connected_with(builder.store(MemoryStore::new()), false).await
 }
 
 async fn connected_with<T: Store + Send>(
     builder: ClientBuilder<T, TlsChosen>,
     session_present: bool,
-) -> (MockBroker, mcutt_tokio::Client<T>, MockPeer, RawPacket) {
-    let broker = MockBroker::new();
+) -> (AsyncBroker, mcutt_tokio::Client<T>, AsyncPeer, RawPacket) {
+    let broker = AsyncBroker::new();
     let accept = broker.accept_later(connack(session_present, 0));
 
     let mut client = builder.build().expect("valid settings");
     client.connect(&url(&broker)).await.expect("client connect");
 
-    let (peer, connect) = accept.join().expect("broker thread");
+    let (peer, connect) = accept.await.expect("broker thread");
 
     (broker, client, peer, connect)
 }
@@ -96,8 +79,8 @@ async fn connected_with<T: Store + Send>(
 pub async fn connect_answered(
     builder: Builder,
     answer: Vec<u8>,
-) -> (Result<ConnAck, Error>, MockPeer) {
-    let broker = MockBroker::new();
+) -> (Result<ConnAck, Error>, AsyncPeer) {
+    let broker = AsyncBroker::new();
     let accept = broker.accept_later(answer);
 
     let mut client = builder
@@ -106,11 +89,11 @@ pub async fn connect_answered(
         .expect("valid settings");
     let res = client.connect(&url(&broker)).await;
 
-    (res, accept.join().expect("broker thread").0)
+    (res, accept.await.expect("broker thread").0)
 }
 
 /// Connects a default client with a valid client id and a clean session.
-pub async fn default_client() -> (MockBroker, Client, MockPeer) {
+pub async fn default_client() -> (AsyncBroker, Client, AsyncPeer) {
     let (broker, client, peer, _connect) = connected(builder().clean_session()).await;
 
     (broker, client, peer)
@@ -123,7 +106,7 @@ pub const CLIENT_ID: &str = "mcutt-test";
 pub async fn resume<T: Store + Send>(
     store: T,
     session_present: bool,
-) -> (MockBroker, mcutt_tokio::Client<T>, MockPeer) {
+) -> (AsyncBroker, mcutt_tokio::Client<T>, AsyncPeer) {
     connect_with_store(store, builder(), session_present).await
 }
 
@@ -132,7 +115,7 @@ pub async fn connect_with_store<T: Store + Send>(
     store: T,
     builder: Builder,
     session_present: bool,
-) -> (MockBroker, mcutt_tokio::Client<T>, MockPeer) {
+) -> (AsyncBroker, mcutt_tokio::Client<T>, AsyncPeer) {
     let (broker, client, peer, _connect) =
         connected_with(builder.store(store), session_present).await;
 
@@ -140,7 +123,7 @@ pub async fn connect_with_store<T: Store + Send>(
 }
 
 /// Connects a client with the limits, a new store and a clean session.
-pub async fn client_with(options: Options) -> (MockBroker, Client, MockPeer) {
+pub async fn client_with(options: Options) -> (AsyncBroker, Client, AsyncPeer) {
     let builder = builder().clean_session().options(options);
     let (broker, client, peer, _connect) = connected(builder).await;
 
@@ -148,18 +131,16 @@ pub async fn client_with(options: Options) -> (MockBroker, Client, MockPeer) {
 }
 
 /// The broker sends the bytes: the client MUST reject them and close the Network Connection.
-pub fn assert_rejected_and_closed(bytes: Vec<u8>) {
-    timed(move || async move {
-        let (_broker, mut client, mut peer) = default_client().await;
+pub async fn assert_rejected_and_closed(bytes: Vec<u8>) {
+    let (_broker, mut client, mut peer) = default_client().await;
 
-        peer.send(&bytes);
+    peer.send(&bytes).await;
 
-        assert!(
-            client.recv().await.is_err(),
-            "the client must reject the packet: {bytes:02x?}"
-        );
-        peer.assert_closed();
-    });
+    assert!(
+        client.recv().await.is_err(),
+        "the client must reject the packet: {bytes:02x?}"
+    );
+    peer.assert_closed().await;
 }
 
 /// Reserves a packet identifier and publishes to `a/b` with it.
@@ -178,9 +159,31 @@ pub async fn send_publish<S: Sender + Sync>(
     pkid
 }
 
+/// Publishes to `a/b` from another task, checking that it waits.
+pub async fn publish_later<const N: usize>(
+    writer: &WriterHalf,
+    payloads: [&'static [u8]; N],
+    qos: fn(NonZero<u16>) -> PublishQos,
+) -> tokio::task::JoinHandle<[NonZero<u16>; N]> {
+    let writer = writer.clone();
+    let publish = tokio::spawn(async move {
+        let mut pkids = [NonZero::<u16>::MIN; N];
+        for (pkid, payload) in pkids.iter_mut().zip(payloads) {
+            *pkid = send_publish(&writer, payload, qos).await;
+        }
+
+        pkids
+    });
+
+    tokio::time::sleep(SHORT).await;
+    assert!(!publish.is_finished(), "the publish must be waiting");
+
+    publish
+}
+
 /// Receives a PINGRESP, so the identifier of the acknowledgement received before it is released.
-pub async fn recv_ping(client: &mut Client, peer: &mut MockPeer) {
-    peer.send(&pingresp());
+pub async fn recv_ping(client: &mut Client, peer: &mut AsyncPeer) {
+    peer.send(&pingresp()).await;
 
     let pkt = client.recv().await.expect("recv PINGRESP");
     assert!(
@@ -236,5 +239,54 @@ pub async fn recv_until_sentinel(client: &mut Client) -> Vec<Received> {
             }
             other => out.push(Received::Other(other.to_string())),
         }
+    }
+}
+
+/// Publishes from many tasks, checking that no packet is lost and the order of each task.
+///
+/// The packets have different sizes, so they start at any position of the queue.
+pub async fn assert_writers_in_order(writer: WriterHalf, peer: &mut AsyncPeer) {
+    const TASKS: u8 = 16;
+    const MESSAGES: u16 = 150;
+
+    fn payload(task: u8, message: u16) -> Vec<u8> {
+        let len = 3 + usize::from(message) * 7919 * (usize::from(task) + 1) % 60_000;
+        let [high, low] = message.to_be_bytes();
+        let mut payload = vec![task; len];
+        payload[1..3].copy_from_slice(&[high, low]);
+
+        payload
+    }
+
+    let tasks: Vec<_> = (0..TASKS)
+        .map(|task| {
+            let writer = writer.clone();
+
+            tokio::spawn(async move {
+                for message in 0..MESSAGES {
+                    writer
+                        .publish(PublishBuilder::new("a/b", &payload(task, message)))
+                        .await
+                        .expect("send PUBLISH");
+                }
+            })
+        })
+        .collect();
+
+    let mut next = [0; TASKS as usize];
+    for _ in 0..usize::from(TASKS) * usize::from(MESSAGES) {
+        let received = peer.expect_packet("PUBLISH").await.publish().payload;
+        let task = received[0];
+        let message = &mut next[usize::from(task)];
+
+        assert!(
+            received == payload(task, *message),
+            "task {task}, message {message}"
+        );
+        *message += 1;
+    }
+
+    for task in tasks {
+        task.await.expect("writer task");
     }
 }

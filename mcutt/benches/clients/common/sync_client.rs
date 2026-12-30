@@ -15,7 +15,7 @@ use mcutt::mcutt_sync::{
 };
 use mcutt_test::qos1;
 
-use super::{BROKER, message, publish_qos};
+use super::{BROKER, MAX_SEND, message, publish_qos};
 
 /// Connects to the broker without TLS.
 pub fn connect(client_id: &str, options: Options) -> eyre::Result<Client> {
@@ -28,10 +28,11 @@ pub fn connect(client_id: &str, options: Options) -> eyre::Result<Client> {
 }
 
 /// Connects to the broker with TLS.
-pub fn connect_tls(client_id: &str) -> eyre::Result<Client> {
+pub fn connect_tls(client_id: &str, options: Options) -> eyre::Result<Client> {
     let builder = Client::builder(client_id)
         .store(MemoryStore::new())
-        .tls_config(super::tls::config()?);
+        .tls_config(super::tls::config()?)
+        .options(options);
 
     connect_with(builder, super::tls::BROKER)
 }
@@ -41,7 +42,10 @@ pub fn connect_store<T>(client_id: &str, store: T) -> eyre::Result<Client<T>>
 where
     T: Store + Send,
 {
-    let builder = Client::builder(client_id).store(store).without_tls();
+    let builder = Client::builder(client_id)
+        .store(store)
+        .without_tls()
+        .options(Options::new().max_send_size(MAX_SEND));
 
     connect_with(builder, BROKER)
 }

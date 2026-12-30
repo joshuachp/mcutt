@@ -22,9 +22,12 @@ tracing = ["dep:tracing"]
 log = ["dep:log"]
 # Implement the Format of defmt for the errors
 defmt = ["dep:defmt"]
+# Enable the traits for the sockets of the embedded clients
+embedded-io-async = ["dep:embedded-io-async"]
 
 [dependencies]
 defmt = { workspace = true, optional = true }
+embedded-io-async = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 

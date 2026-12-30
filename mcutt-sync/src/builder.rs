@@ -164,8 +164,8 @@ impl<T, L> ClientBuilder<T, L> {
 
     /// Sets the limits for the packets.
     ///
-    /// The default is at most 64 PUBLISH with QoS 1 or 2 in flight, and 256 KiB for each packet sent
-    /// or received.
+    /// The default is at most 64 PUBLISH with QoS 1 or 2 in flight, 64 KiB for each packet sent
+    /// and 256 KiB for each one received.
     pub fn options(mut self, options: Options) -> Self {
         self.options = options;
         self
@@ -177,8 +177,9 @@ impl<L> ClientBuilder<NeedsStore, L> {
     ///
     /// With a [`MemoryStore`](mcutt_store::MemoryStore) they are lost when the application exits.
     ///
-    /// It can have the packets of a previous client. The PUBLISH and PUBREL packets not acknowledged are sent again by [`Client::connect`], with
-    /// the same identifiers and before any other packet [MQTT-4.4.0-1]. Their acknowledgements are
+    /// It can have the packets of a previous client. The PUBLISH and PUBREL packets not acknowledged are
+    /// sent again after [`Client::connect`], with the same identifiers and before any other packet
+    /// [MQTT-4.4.0-1]. Their acknowledgements are
     /// returned by [`Receiver::recv`](crate::Receiver::recv). Use [`Store::unacked`] and
     /// [`Store::get`] before this call to know which ones they are, for example after the application
     /// restarts. To replace a connection that was lost, [`Client::connect`] is enough.

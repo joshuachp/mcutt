@@ -33,18 +33,6 @@ impl State {
         }
     }
 
-    /// Checks that a PUBLISH with QoS 1 or 2 can be sent, or stored until the Client reconnects.
-    ///
-    /// # Errors
-    ///
-    /// If the Client never connected, or the application closed the connection.
-    pub fn ensure_can_publish(self) -> Result<(), Error> {
-        match self {
-            State::Init | State::Closed => self.ensure_connected(),
-            State::Connecting | State::Connected | State::Lost => Ok(()),
-        }
-    }
-
     /// Checks that the Client can open a new Network Connection.
     ///
     /// # Errors
@@ -237,24 +225,17 @@ mod tests {
     fn checks_of_every_state() {
         use ErrorKind::{Closed, Invalid};
 
-        // Errors to send, to publish and to connect
-        for (state, send, publish, connect, open) in [
-            (State::Init, Some(Invalid), Some(Invalid), None, false),
-            (State::Connecting, Some(Closed), None, Some(Invalid), true),
-            (State::Connected, None, None, Some(Invalid), true),
-            (State::Lost, Some(Closed), None, None, false),
-            (
-                State::Closed,
-                Some(Closed),
-                Some(Closed),
-                Some(Closed),
-                false,
-            ),
+        // Errors to send and to connect
+        for (state, send, connect, open) in [
+            (State::Init, Some(Invalid), None, false),
+            (State::Connecting, Some(Closed), Some(Invalid), true),
+            (State::Connected, None, Some(Invalid), true),
+            (State::Lost, Some(Closed), None, false),
+            (State::Closed, Some(Closed), Some(Closed), false),
         ] {
             let kind = |res: Result<(), Error>| res.err().map(|err| err.kind());
 
             assert_eq!(kind(state.ensure_connected()), send, "{state:?}");
-            assert_eq!(kind(state.ensure_can_publish()), publish, "{state:?}");
             assert_eq!(kind(state.ensure_can_connect()), connect, "{state:?}");
             assert_eq!(state.is_open(), open, "{state:?}");
             assert_eq!(status(state).ensure_open(EPOCH).is_ok(), open, "{state:?}");

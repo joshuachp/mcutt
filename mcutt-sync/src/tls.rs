@@ -1,11 +1,12 @@
 //! Socket using TLS, shared by the two halves of the connection.
 
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use mcutt_core::logging::warn;
+use mcutt_session::client::Written;
 use mcutt_session::tls::{Tls, TlsSession};
 use rustls::ClientConnection;
 
@@ -120,6 +121,16 @@ impl TlsStream {
         &mut self.socket
     }
 
+    /// Writes without waiting, or only the bytes already encrypted if the buffer is empty.
+    pub(crate) fn try_write(&self, buf: &[u8]) -> io::Result<Written> {
+        self.session().try_write(&mut &self.socket, buf)
+    }
+
+    /// Returns whether there are encrypted bytes still to be written.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.session().wants_write()
+    }
+
     /// Shuts down both the read and write halves of the connection.
     pub(crate) fn shutdown(&self) -> io::Result<()> {
         self.session().close(&mut &self.socket);
@@ -131,15 +142,5 @@ impl TlsStream {
 impl Read for TlsStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.session().read(&mut &self.socket, buf)
-    }
-}
-
-impl Write for &TlsStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.session().write(&mut &self.socket, buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.session().flush(&mut &self.socket)
     }
 }

@@ -289,6 +289,8 @@ pub enum EntryRef<'a> {
     /// Reserved by the application, no packet was sent.
     Reserved,
     /// PUBLISH accepted while there was no connection, it was never sent.
+    ///
+    /// The clients only store a PUBLISH when it's sent, so it's in the stores of the previous versions.
     Queued(PublishRef<'a>),
     /// PUBLISH sent and not acknowledged by a PUBACK or PUBREC.
     Publish(PublishRef<'a>),

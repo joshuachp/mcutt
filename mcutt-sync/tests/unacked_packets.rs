@@ -8,106 +8,102 @@ use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_sync::{Receiver, Sender};
 use pretty_assertions::assert_eq;
+use rstest::rstest;
 
 use self::common::*;
 
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn publish_needs_a_reserved_pkid() {
-    timed(|| {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let publish = PublishBuilder::new("a/b", b"payload").qos(qos1(pkid(1)));
-        let res = client.publish(publish);
-        peer.assert_rejected(res, "not reserved");
+    let publish = PublishBuilder::new("a/b", b"payload").qos(qos1(pkid(1)));
+    let res = client.publish(publish);
+    peer.assert_rejected(res, "not reserved");
 
-        let id = client.reserve_pkid().unwrap();
-        client.release_pkid(id).unwrap();
-        let res = client.publish(publish);
-        peer.assert_rejected(res, "released");
+    let id = client.reserve_pkid().unwrap();
+    client.release_pkid(id).unwrap();
+    let res = client.publish(publish);
+    peer.assert_rejected(res, "released");
 
-        let id = send_publish(&client, b"payload", qos1);
-        assert_eq!(peer.expect_packet("PUBLISH").pkid(), id.get());
-        assert!(client.release_pkid(id).is_err(), "already sent");
-    });
+    let id = send_publish(&client, b"payload", qos1);
+    assert_eq!(peer.expect_packet("PUBLISH").pkid(), id.get());
+    assert!(client.release_pkid(id).is_err(), "already sent");
 }
 
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn invalid_publish_keeps_the_reservation() {
-    timed(|| {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let id = client.reserve_pkid().unwrap();
+    let id = client.reserve_pkid().unwrap();
 
-        let res = client.publish(PublishBuilder::new("#", b"").qos(qos1(id)));
-        peer.assert_rejected(res, "invalid topic");
+    let res = client.publish(PublishBuilder::new("#", b"").qos(qos1(id)));
+    peer.assert_rejected(res, "invalid topic");
 
-        client
-            .publish(PublishBuilder::new("a/b", b"").qos(qos1(id)))
-            .unwrap();
-        assert_eq!(peer.expect_packet("PUBLISH").pkid(), id.get());
-    });
+    client
+        .publish(PublishBuilder::new("a/b", b"").qos(qos1(id)))
+        .unwrap();
+    assert_eq!(peer.expect_packet("PUBLISH").pkid(), id.get());
 }
 
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn acks_not_matching_a_packet_are_skipped() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        let id = send_publish(&client, b"payload", qos1);
-        peer.expect_packet("PUBLISH");
+    let id = send_publish(&client, b"payload", qos1);
+    peer.expect_packet("PUBLISH");
 
-        // Unknown identifier, and the wrong acknowledgements for a QoS 1
-        peer.send(&puback(id.get() + 1));
-        peer.send(&pubrec(id.get()));
-        peer.send(&pubcomp(id.get()));
-        peer.send(&suback(id.get(), &[0]));
-        peer.send(&unsuback(id.get()));
-        peer.send(&puback(id.get()));
+    // Unknown identifier, and the wrong acknowledgements for a QoS 1
+    peer.send(&puback(id.get() + 1));
+    peer.send(&pubrec(id.get()));
+    peer.send(&pubcomp(id.get()));
+    peer.send(&suback(id.get(), &[0]));
+    peer.send(&unsuback(id.get()));
+    peer.send(&puback(id.get()));
 
-        let Packet::PubAck(ack) = client.recv().unwrap() else {
-            panic!("only the PUBACK must be received");
-        };
-        assert_eq!(ack.pkid().read(), id);
-        peer.assert_no_packet(SHORT);
-    });
+    let Packet::PubAck(ack) = client.recv().unwrap() else {
+        panic!("only the PUBACK must be received");
+    };
+    assert_eq!(ack.pkid().read(), id);
+    peer.assert_no_packet(SHORT);
 }
 
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn repeated_pubrec_is_answered_but_not_received() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        let id = send_publish(&client, b"payload", qos2);
-        peer.expect_packet("PUBLISH");
+    let id = send_publish(&client, b"payload", qos2);
+    peer.expect_packet("PUBLISH");
 
-        peer.send(&pubrec(id.get()));
-        peer.send(&pubrec(id.get()));
-        peer.send(&pubcomp(id.get()));
+    peer.send(&pubrec(id.get()));
+    peer.send(&pubrec(id.get()));
+    peer.send(&pubcomp(id.get()));
 
-        assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
-        assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
+    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
 
-        for _ in 0..2 {
-            let rel = peer.expect_packet("PUBREL");
-            assert_eq!((rel.header, rel.pkid()), (0x62, id.get()));
-        }
-    });
+    for _ in 0..2 {
+        let rel = peer.expect_packet("PUBREL");
+        assert_eq!((rel.header, rel.pkid()), (0x62, id.get()));
+    }
 }
 
 /// The application must be able to find the message of an acknowledgement, before its identifier is
 /// used for another one.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn pkid_not_reused_while_handling_the_ack() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        let id = send_publish(&client, b"payload", qos1);
-        peer.send(&puback(id.get()));
-        assert!(matches!(client.recv().unwrap(), Packet::PubAck(_)));
+    let id = send_publish(&client, b"payload", qos1);
+    peer.send(&puback(id.get()));
+    assert!(matches!(client.recv().unwrap(), Packet::PubAck(_)));
 
-        assert_ne!(client.reserve_pkid().unwrap(), id);
+    assert_ne!(client.reserve_pkid().unwrap(), id);
 
-        recv_ping(&mut client, &mut peer);
-        assert_eq!(client.reserve_pkid().unwrap(), id);
-    });
+    recv_ping(&mut client, &mut peer);
+    assert_eq!(client.reserve_pkid().unwrap(), id);
 }

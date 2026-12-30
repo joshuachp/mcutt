@@ -1,6 +1,6 @@
 //! Socket of a connection, that could use TLS.
 
-use std::io::{self, ErrorKind};
+use std::io;
 use std::net::{Shutdown, SocketAddr};
 #[cfg(feature = "rustls")]
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -8,21 +8,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(feature = "rustls")]
 use mcutt_core::logging::warn;
 use mcutt_session::Transport;
+use mcutt_session::client::Written;
 #[cfg(feature = "rustls")]
 use mcutt_session::tls::{Tls, TlsSession};
 use socket2::SockRef;
 use tokio::net::TcpStream;
-
-/// Result of a write that didn't fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Written {
-    /// Bytes of the buffer that must not be written again.
-    pub(crate) accepted: usize,
-    /// Some bytes were written to the socket, they could be of a previous write.
-    pub(crate) progress: bool,
-    /// The socket is full.
-    pub(crate) blocked: bool,
-}
 
 /// Socket shared by the halves of the connection.
 ///
@@ -85,9 +75,7 @@ impl Stream {
         match self {
             Self::Tcp(socket) => socket.try_read(buf),
             #[cfg(feature = "rustls")]
-            Self::Tls(stream) => stream
-                .session()
-                .read(&mut SocketIo::new(&stream.socket), buf),
+            Self::Tls(stream) => stream.session().read(&mut SocketIo(&stream.socket), buf),
         }
     }
 
@@ -96,41 +84,12 @@ impl Stream {
     /// With TLS the bytes accepted could still have to be written, see [`Stream::has_pending`]. The
     /// buffer can be empty to write only them.
     pub(crate) fn try_write(&self, buf: &[u8]) -> io::Result<Written> {
-        let (res, progress, pending) = match self {
-            Self::Tcp(socket) => {
-                let res = socket.try_write(buf);
-                let progress = res.is_ok();
-
-                (res, progress, false)
-            }
+        match self {
+            Self::Tcp(socket) => Written::from_io(socket.try_write(buf), buf),
             #[cfg(feature = "rustls")]
-            Self::Tls(stream) => {
-                let mut session = stream.session();
-                let mut io = SocketIo::new(&stream.socket);
-
-                let res = if buf.is_empty() {
-                    session.flush(&mut io).map(|()| 0)
-                } else {
-                    session.write(&mut io, buf)
-                };
-
-                (res, io.written, session.wants_write())
-            }
-        };
-
-        match res {
-            Ok(0) if !buf.is_empty() => Err(ErrorKind::WriteZero.into()),
-            Ok(accepted) => Ok(Written {
-                accepted,
-                progress,
-                blocked: pending,
-            }),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(Written {
-                accepted: 0,
-                progress,
-                blocked: true,
-            }),
-            Err(error) => Err(error),
+            Self::Tls(stream) => stream
+                .session()
+                .try_write(&mut SocketIo(&stream.socket), buf),
         }
     }
 
@@ -147,7 +106,7 @@ impl Stream {
     pub(crate) fn shutdown(&self) -> io::Result<()> {
         #[cfg(feature = "rustls")]
         if let Self::Tls(stream) = self {
-            stream.session().close(&mut SocketIo::new(&stream.socket));
+            stream.session().close(&mut SocketIo(&stream.socket));
         }
 
         SockRef::from(self.socket()).shutdown(Shutdown::Both)
@@ -186,43 +145,23 @@ impl TlsStream {
 
 /// Reads and writes the socket without waiting.
 #[cfg(feature = "rustls")]
-struct SocketIo<'a> {
-    socket: &'a TcpStream,
-    /// Whether some bytes were written.
-    written: bool,
-}
-
-#[cfg(feature = "rustls")]
-impl<'a> SocketIo<'a> {
-    fn new(socket: &'a TcpStream) -> Self {
-        Self {
-            socket,
-            written: false,
-        }
-    }
-}
+struct SocketIo<'a>(&'a TcpStream);
 
 #[cfg(feature = "rustls")]
 impl io::Read for SocketIo<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.try_read(buf)
+        self.0.try_read(buf)
     }
 }
 
 #[cfg(feature = "rustls")]
 impl io::Write for SocketIo<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let written = self.socket.try_write(buf)?;
-        self.written |= written > 0;
-
-        Ok(written)
+        self.0.try_write(buf)
     }
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        let written = self.socket.try_write_vectored(bufs)?;
-        self.written |= written > 0;
-
-        Ok(written)
+        self.0.try_write_vectored(bufs)
     }
 
     fn flush(&mut self) -> io::Result<()> {

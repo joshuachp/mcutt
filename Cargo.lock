@@ -1566,6 +1566,7 @@ name = "mcutt-core"
 version = "0.3.0"
 dependencies = [
  "defmt 1.2.0",
+ "embedded-io-async",
  "log",
  "pretty_assertions",
  "tracing",
@@ -1593,6 +1594,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rstest",
  "smoltcp",
+ "socket2",
  "tokio",
 ]
 
@@ -1660,7 +1662,6 @@ dependencies = [
  "tempfile",
  "tracing",
  "url",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1673,6 +1674,8 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-platform-verifier",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]

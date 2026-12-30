@@ -2,8 +2,10 @@
 //!
 //! Most applications should use the [mcutt](https://docs.rs/mcutt) crate, that exports this one.
 //!
+//! - [`bip_buffer`]: the circular buffer of the packets to send, that never needs an allocator.
 //! - [`bytes`]: the [`Encode`](bytes::Encode) and [`Decode`](bytes::Decode) traits of the packets, where
 //!   they are [written](bytes::WriteBytes), and the [`Error`](bytes::Error) returned by all the crates.
+//! - [`shared`]: the traits to lock the state of a client, and to wait for it to change.
 //! - `slab`: stores values by index, with the `alloc` feature.
 //!
 //! # Feature flags
@@ -27,8 +29,11 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod bip_buffer;
 pub mod bytes;
 #[doc(hidden)]
 pub mod logging;
+pub mod net;
+pub mod shared;
 #[cfg(feature = "alloc")]
 pub mod slab;

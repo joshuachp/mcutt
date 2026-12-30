@@ -5,6 +5,69 @@ use core::num::NonZero;
 use mcutt_core::bytes::{Encode, Error, ErrorKind};
 use mcutt_packets::v3::common::fixed::remaining_length::RemainingLengthSlice;
 
+/// Size of the biggest packet of the protocol, with the fixed header.
+pub const MAX_PACKET_SIZE: usize = 1 + 4 + 268_435_455;
+
+/// Returns the size of a packet, with the fixed header.
+///
+/// The other values of the packet are not validated.
+///
+/// # Errors
+///
+/// With [`ErrorKind::PacketTooBig`] if it's bigger than [`MAX_PACKET_SIZE`].
+pub fn packet_len<P, V>(value: &V) -> Result<usize, Error>
+where
+    P: Encode<V>,
+    V: ?Sized,
+{
+    let remaining = P::encode_len(value)?;
+
+    u32::try_from(remaining)
+        .ok()
+        .and_then(|remaining| RemainingLengthSlice::encode_len(&remaining).ok())
+        .and_then(|bytes| remaining.checked_add(1 + bytes))
+        .ok_or(TOO_BIG)
+}
+
+const TOO_BIG: Error = Error::new(ErrorKind::PacketTooBig, "can't be sent");
+
+/// Size of the buffer for the packets to send, as a multiple of [`Options::max_send_size`].
+///
+/// The packets of many tasks or threads are written together, so a bigger buffer can contain more of them
+/// while the socket is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SendBuffer(usize);
+
+impl SendBuffer {
+    /// The smallest buffer, the biggest packet always fits in it when it's empty.
+    pub const MIN: Self = Self(2);
+    /// Default for [`Options::send_buffer`].
+    pub const DEFAULT: Self = Self(9);
+
+    /// Returns the size for a number of packets, or [`None`] if they are less than [`SendBuffer::MIN`].
+    #[must_use]
+    pub const fn new(packets: usize) -> Option<Self> {
+        if packets < Self::MIN.0 {
+            return None;
+        }
+
+        Some(Self(packets))
+    }
+
+    /// Returns the number of packets.
+    #[must_use]
+    pub const fn packets(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for SendBuffer {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Limits of a connection.
 ///
 /// The sizes are for the whole packet, with the fixed header.
@@ -14,6 +77,7 @@ pub struct Options {
     max_inflight: NonZero<u16>,
     max_receive_size: usize,
     max_send_size: usize,
+    send_buffer: SendBuffer,
 }
 
 impl Options {
@@ -22,7 +86,7 @@ impl Options {
     /// Default for [`Options::max_receive_size`].
     pub const DEFAULT_MAX_RECEIVE_SIZE: usize = 256 * 1024;
     /// Default for [`Options::max_send_size`].
-    pub const DEFAULT_MAX_SEND_SIZE: usize = 256 * 1024;
+    pub const DEFAULT_MAX_SEND_SIZE: usize = 64 * 1024;
 
     /// Returns the default options.
     #[must_use]
@@ -31,6 +95,7 @@ impl Options {
             max_inflight: Self::DEFAULT_MAX_INFLIGHT,
             max_receive_size: Self::DEFAULT_MAX_RECEIVE_SIZE,
             max_send_size: Self::DEFAULT_MAX_SEND_SIZE,
+            send_buffer: SendBuffer::DEFAULT,
         }
     }
 
@@ -39,8 +104,7 @@ impl Options {
     /// A PUBLISH is in flight until the PUBACK for QoS 1, and the PUBCOMP for QoS 2. Use
     /// `NonZero::<u16>::MAX` to disable the limit, since there can't be more packet identifiers.
     ///
-    /// The packets sent again on a new connection are never limited, but they are counted. So are the
-    /// ones published while the connection is lost, that are stored until the client reconnects.
+    /// The packets sent again on a new connection are never limited, but they are counted.
     #[must_use]
     pub const fn max_inflight(mut self, max: NonZero<u16>) -> Self {
         self.max_inflight = max;
@@ -65,12 +129,40 @@ impl Options {
     /// A bigger CONNECT, PUBLISH, SUBSCRIBE or UNSUBSCRIBE is an error with
     /// [`ErrorKind::PacketTooBig`], and nothing is sent.
     ///
+    /// It's also the unit of the [send buffer](Options::send_buffer), allocated once for each client.
+    ///
     /// The packets already in the store are always sent again on a new connection. If the limit was
     /// lowered, remove the bigger ones from the store to not send them.
     #[must_use]
     pub const fn max_send_size(mut self, max: usize) -> Self {
         self.max_send_size = max;
         self
+    }
+
+    /// Sets the size of the buffer for the packets to send.
+    ///
+    /// It's a multiple of [`Options::max_send_size`]. The methods to send a packet wait if it's full.
+    ///
+    /// The embedded client doesn't use it, since the size is part of its type.
+    #[must_use]
+    pub const fn send_buffer(mut self, size: SendBuffer) -> Self {
+        self.send_buffer = size;
+        self
+    }
+
+    /// Returns the size in bytes of the buffer for the packets to send.
+    ///
+    /// The biggest packet is at most the one of the protocol, [`MAX_PACKET_SIZE`].
+    ///
+    /// # Errors
+    ///
+    /// If it's bigger than the memory that can be addressed.
+    pub fn send_buffer_size(&self) -> Result<usize, Error> {
+        self.max_send_size
+            .min(MAX_PACKET_SIZE)
+            .checked_mul(self.send_buffer.packets())
+            .filter(|size| isize::try_from(*size).is_ok())
+            .ok_or(Error::new(ErrorKind::OutOfRange, "size of the send buffer"))
     }
 
     /// Returns the value of [`Options::max_inflight`].
@@ -103,20 +195,11 @@ impl Options {
         P: Encode<V>,
         V: ?Sized,
     {
-        const ERROR: Error = Error::new(ErrorKind::PacketTooBig, "can't be sent");
-
-        let remaining = P::encode_len(value)?;
-
-        // It's an error also if it's more than the maximum of the protocol
-        let bytes = u32::try_from(remaining)
-            .ok()
-            .and_then(|remaining| RemainingLengthSlice::encode_len(&remaining).ok())
-            .ok_or(ERROR)?;
-
-        match remaining.checked_add(1 + bytes) {
-            Some(len) if len <= self.max_send_size => Ok(()),
-            _ => Err(ERROR),
+        if packet_len::<P, V>(value)? > self.max_send_size {
+            return Err(TOO_BIG);
         }
+
+        Ok(())
     }
 }
 
@@ -134,6 +217,26 @@ mod tests {
     use std::vec;
 
     use super::*;
+
+    #[test]
+    fn send_buffer_is_a_multiple_of_the_packet() {
+        assert_eq!(SendBuffer::new(1), None);
+        assert_eq!(SendBuffer::new(2), Some(SendBuffer::MIN));
+
+        let options = Options::new();
+        assert_eq!(options.send_buffer_size().unwrap(), 576 * 1024);
+
+        let options = options.max_send_size(100).send_buffer(SendBuffer::MIN);
+        assert_eq!(options.send_buffer_size().unwrap(), 200);
+
+        // Never more than the biggest packet of the protocol
+        let size = options.max_send_size(usize::MAX).send_buffer_size();
+        assert_eq!(size.unwrap(), 2 * MAX_PACKET_SIZE);
+
+        let packets = SendBuffer::new(usize::MAX).unwrap();
+        let err = options.send_buffer(packets).send_buffer_size().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OutOfRange);
+    }
 
     #[test]
     fn send_size_includes_the_fixed_header() {

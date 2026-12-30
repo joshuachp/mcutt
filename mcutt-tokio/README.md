@@ -23,6 +23,7 @@ It's also available from the [`mcutt`][mcutt] crate, with the `tokio` feature.
 - TLS using [rustls](https://docs.rs/rustls), with the `rustls` feature
 - Will message, username and password
 - Limits for the messages in flight and for the size of the packets
+- Buffer for the packets to send, the ones of many tasks are written together
 - Cancel safe receive, and no task spawned by the client
 - Logs with [tracing](https://docs.rs/tracing) by default, or with [log](https://docs.rs/log)
 

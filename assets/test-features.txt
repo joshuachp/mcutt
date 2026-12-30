@@ -1,4 +1,5 @@
 mcutt-core/alloc
+mcutt-core/embedded-io-async
 mcutt-core/log
 mcutt-core/std
 mcutt-core/tracing
@@ -25,6 +26,7 @@ mcutt-sync/log
 mcutt-sync/rustls
 mcutt-sync/tracing
 mcutt-test/broker
+mcutt-test/tokio
 mcutt-tokio/log
 mcutt-tokio/rustls
 mcutt-tokio/tracing

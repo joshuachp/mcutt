@@ -17,6 +17,8 @@ broker = [
   "dep:rustls",
   "dep:rustls-platform-verifier",
 ]
+# Mock MQTT broker for the async clients, that doesn't block the thread
+tokio = ["broker", "dep:socket2", "dep:tokio"]
 
 [dependencies]
 mcutt-packets = { workspace = true, optional = true, features = ["std", "mqtt_3_1_1"] }
@@ -24,6 +26,8 @@ mcutt-store = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true, features = ["aws_lc_rs"] }
 rustls = { workspace = true, optional = true, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { workspace = true, optional = true }
+socket2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 insta = { workspace = true }

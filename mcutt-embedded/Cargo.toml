@@ -41,7 +41,7 @@ embassy-time = { workspace = true }
 embedded-io-async = { workspace = true }
 embedded-tls = { workspace = true, optional = true }
 heapless = { workspace = true }
-mcutt-core = { workspace = true }
+mcutt-core = { workspace = true, features = ["embedded-io-async"] }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 mcutt-session = { workspace = true, features = ["heapless"] }
 mcutt-store = { workspace = true, features = ["heapless"] }
@@ -52,12 +52,13 @@ embassy-net = { workspace = true, features = ["udp"] }
 embassy-time = { workspace = true, features = ["generic-queue-64", "std"] }
 embedded-io-async = { workspace = true, features = ["std"] }
 embedded-tls = { workspace = true, features = ["rustpki", "std"] }
-mcutt-test = { path = "../mcutt-test", features = ["broker"] }
+mcutt-test = { path = "../mcutt-test", features = ["tokio"] }
 pretty_assertions = { workspace = true }
 rand_core = { workspace = true, features = ["getrandom"] }
 rstest = { workspace = true }
 # More than one address for a name
 smoltcp = { workspace = true, features = ["dns-max-result-count-2"] }
+socket2 = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [[test]]

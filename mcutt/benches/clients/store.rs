@@ -245,4 +245,8 @@ fn inflight(c: &mut Criterion) {
     bench_group(c, "store inflight", &[case]);
 }
 
-criterion_group!(benches, round_trip, payload, inflight);
+criterion_group! {
+    name = benches;
+    config = crate::config();
+    targets = round_trip, payload, inflight
+}

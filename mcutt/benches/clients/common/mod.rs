@@ -11,8 +11,11 @@ pub mod tokio_client;
 
 pub const BROKER: &str = "mqtt://127.0.0.1";
 
-/// Sizes of the payloads, they are less than the default limit for a packet.
+/// Sizes of the payloads, with the headers the last one is over the default limit for a packet.
 pub const PAYLOADS: [usize; 3] = [16, 1024, 64 * 1024];
+
+/// Limit for the packets sent by the benchmarks of the [`PAYLOADS`].
+pub const MAX_SEND: usize = 128 * 1024;
 
 /// Returns the smallest message.
 pub fn message() -> PublishBuilder<'static> {

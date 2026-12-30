@@ -29,6 +29,7 @@ embedded systems, that uses [embassy](https://embassy.dev) and never allocates.
   embedded client
 - Will message, username and password
 - Limits for the messages in flight and for the size of the packets
+- Buffer for the packets to send, the ones of many threads or tasks are written together
 - Logs with [tracing](https://docs.rs/tracing) or [log](https://docs.rs/log), and
   [defmt](https://docs.rs/defmt) for the embedded client
 

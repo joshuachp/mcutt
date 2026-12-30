@@ -7,6 +7,8 @@ use mcutt_core::logging::{debug, warn};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 
+use crate::client::Written;
+
 /// Settings of the TLS connections.
 ///
 /// The [`ClientConfig`] is created by the application, with the crypto provider, how to verify the
@@ -125,11 +127,43 @@ impl TlsSession {
     where
         S: Write,
     {
-        self.flush(io)?;
+        self.write_with(io, buf, &mut false)
+    }
+
+    /// Writes like [`TlsSession::write`], or like [`TlsSession::flush`] if the buffer is empty.
+    ///
+    /// # Errors
+    ///
+    /// If the socket returns one, except for [`WouldBlock`](ErrorKind::WouldBlock).
+    pub fn try_write<S>(&mut self, io: &mut S, buf: &[u8]) -> io::Result<Written>
+    where
+        S: Write,
+    {
+        let mut progress = false;
+
+        let res = if buf.is_empty() {
+            self.flush_with(io, &mut progress).map(|()| 0)
+        } else {
+            self.write_with(io, buf, &mut progress)
+        };
+        let written = Written::from_io(res, buf)?;
+
+        Ok(Written {
+            progress,
+            blocked: written.blocked || self.wants_write(),
+            ..written
+        })
+    }
+
+    fn write_with<S>(&mut self, io: &mut S, buf: &[u8], progress: &mut bool) -> io::Result<usize>
+    where
+        S: Write,
+    {
+        self.flush_with(io, progress)?;
 
         let written = self.conn.writer().write(buf)?;
 
-        match self.flush(io) {
+        match self.flush_with(io, progress) {
             // They are accepted, so they must not be written again
             Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(written),
             res => res.map(|()| written),
@@ -145,10 +179,18 @@ impl TlsSession {
     where
         S: Write,
     {
+        self.flush_with(io, &mut false)
+    }
+
+    /// Sets `progress` if some bytes were written, also if it returns an error.
+    fn flush_with<S>(&mut self, io: &mut S, progress: &mut bool) -> io::Result<()>
+    where
+        S: Write,
+    {
         while self.conn.wants_write() {
             match self.conn.write_tls(io) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(_) => {}
+                Ok(_) => *progress = true,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }

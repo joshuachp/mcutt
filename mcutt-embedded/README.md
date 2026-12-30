@@ -18,7 +18,7 @@ library and never allocates. It uses the [embassy](https://embassy.dev) timers, 
   IPv4
 - TLS using [embedded-tls](https://docs.rs/embedded-tls), with the `embedded-tls` feature. It supports
   only TLS 1.3, and the application must provide the verifier for the certificates
-- Can send and receive at the same time, from the same task
+- Can be split to send and receive at the same time, from the same task or from different ones
 - Persistent sessions, the messages not acknowledged are sent again after a reconnection
 - Fixed size for the buffers and for the store of the messages, chosen by the application
 - Keep alive, and detection of dead connections

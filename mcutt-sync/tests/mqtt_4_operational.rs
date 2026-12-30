@@ -33,31 +33,29 @@ server_side! {
 }
 
 /// [MQTT-4.3.1-1] QoS 0 sender MUST send a PUBLISH with QoS=0, DUP=0.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_1_1_qos0_sender() {
-    timed(|| {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        client
-            .publish(PublishBuilder::new("a/b", b"payload"))
-            .unwrap();
+    client
+        .publish(PublishBuilder::new("a/b", b"payload"))
+        .unwrap();
 
-        let p = peer.expect_packet("PUBLISH").publish();
-        assert_eq!((p.qos, p.dup, p.pkid), (0, false, None));
-    });
+    let p = peer.expect_packet("PUBLISH").publish();
+    assert_eq!((p.qos, p.dup, p.pkid), (0, false, None));
 }
 
 /// [MQTT-4.3.2-1] QoS 1 sender MUST send QoS=1, DUP=0 with an unused Packet Identifier.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_2_1_qos1_sender_flags() {
-    timed(|| {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let pkid = send_publish(&client, b"payload", qos1);
+    let pkid = send_publish(&client, b"payload", qos1);
 
-        let p = peer.expect_packet("PUBLISH").publish();
-        assert_eq!((p.qos, p.dup, p.pkid), (1, false, Some(pkid.get())));
-    });
+    let p = peer.expect_packet("PUBLISH").publish();
+    assert_eq!((p.qos, p.dup, p.pkid), (1, false, Some(pkid.get())));
 }
 
 /// [MQTT-4.3.2-1] QoS 1 sender MUST treat the PUBLISH as unacknowledged until the PUBACK, so the
@@ -65,95 +63,91 @@ fn mqtt_4_3_2_1_qos1_sender_flags() {
 ///
 /// Reusing the identifier after the PUBACK is only allowed by the spec; the test pins mcutt's
 /// lowest free identifier allocation to observe the release.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_2_1_qos1_pkid_in_use_until_puback() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        let publish = |payload: &'static [u8]| send_publish(&client, payload, qos1);
+    let publish = |payload: &'static [u8]| send_publish(&client, payload, qos1);
 
-        let first = publish(b"1");
-        peer.expect_packet("PUBLISH");
+    let first = publish(b"1");
+    peer.expect_packet("PUBLISH");
 
-        // The pkid is in use until the PUBACK
-        let second = publish(b"2");
-        assert_ne!(
-            first, second,
-            "the Packet Identifier is still unacknowledged"
-        );
-        peer.expect_packet("PUBLISH");
+    // The pkid is in use until the PUBACK
+    let second = publish(b"2");
+    assert_ne!(
+        first, second,
+        "the Packet Identifier is still unacknowledged"
+    );
+    peer.expect_packet("PUBLISH");
 
-        peer.send(&puback(first.get()));
-        assert!(matches!(client.recv().unwrap(), Packet::PubAck(_)));
+    peer.send(&puback(first.get()));
+    assert!(matches!(client.recv().unwrap(), Packet::PubAck(_)));
 
-        recv_ping(&mut client, &mut peer);
+    recv_ping(&mut client, &mut peer);
 
-        let third = send_publish(&client, b"3", qos1);
-        assert_eq!(
-            third, first,
-            "the Packet Identifier is free after the PUBACK"
-        );
-        peer.expect_packet("PUBLISH");
-    });
+    let third = send_publish(&client, b"3", qos1);
+    assert_eq!(
+        third, first,
+        "the Packet Identifier is free after the PUBACK"
+    );
+    peer.expect_packet("PUBLISH");
 }
 
 /// [MQTT-4.3.2-2] QoS 1 receiver MUST respond with a PUBACK with the Packet Identifier.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_2_2_qos1_receiver_puback() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&publish_qos1("a/b", 9, false, b"payload"));
-        recv_and_ack(&mut client);
+    peer.send(&publish_qos1("a/b", 9, false, b"payload"));
+    recv_and_ack(&mut client);
 
-        let ack = peer.expect_packet("PUBACK");
-        assert_eq!((ack.header, ack.pkid()), (0x40, 9));
-    });
+    let ack = peer.expect_packet("PUBACK");
+    assert_eq!((ack.header, ack.pkid()), (0x40, 9));
 }
 
 /// [MQTT-4.3.2-2] After the PUBACK, a PUBLISH with the same Packet Identifier is a new
 /// publication, irrespective of the DUP flag.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_2_2_qos1_same_pkid_after_puback_is_new() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&publish_qos1("a/b", 9, false, b"first"));
-        assert_eq!(recv_and_ack(&mut client).1, b"first");
-        let ack = peer.expect_packet("first PUBACK");
-        assert_eq!((ack.header, ack.pkid()), (0x40, 9));
+    peer.send(&publish_qos1("a/b", 9, false, b"first"));
+    assert_eq!(recv_and_ack(&mut client).1, b"first");
+    let ack = peer.expect_packet("first PUBACK");
+    assert_eq!((ack.header, ack.pkid()), (0x40, 9));
 
-        peer.send(&publish_qos1("a/b", 9, true, b"second"));
-        assert_eq!(recv_and_ack(&mut client).1, b"second");
-        let ack = peer.expect_packet("second PUBACK");
-        assert_eq!((ack.header, ack.pkid()), (0x40, 9));
-    });
+    peer.send(&publish_qos1("a/b", 9, true, b"second"));
+    assert_eq!(recv_and_ack(&mut client).1, b"second");
+    let ack = peer.expect_packet("second PUBACK");
+    assert_eq!((ack.header, ack.pkid()), (0x40, 9));
 }
 
 /// [MQTT-4.3.3-1] QoS 2 sender MUST send QoS=2, DUP=0, and a PUBREL with the same Packet
 /// Identifier when the PUBREC is received.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_3_1_qos2_sender() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        let pkid = send_publish(&client, b"payload", qos2).get();
+    let pkid = send_publish(&client, b"payload", qos2).get();
 
-        let p = peer.expect_packet("PUBLISH").publish();
-        assert_eq!((p.qos, p.dup, p.pkid), (2, false, Some(pkid)));
+    let p = peer.expect_packet("PUBLISH").publish();
+    assert_eq!((p.qos, p.dup, p.pkid), (2, false, Some(pkid)));
 
-        peer.send(&pubrec(pkid));
-        assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    peer.send(&pubrec(pkid));
+    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
 
-        let rel = peer.expect_packet("PUBREL");
-        assert_eq!((rel.header, rel.pkid()), (0x62, pkid));
+    let rel = peer.expect_packet("PUBREL");
+    assert_eq!((rel.header, rel.pkid()), (0x62, pkid));
 
-        peer.send(&pubcomp(pkid));
-        assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
+    peer.send(&pubcomp(pkid));
+    assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
 
-        // The PUBLISH MUST NOT be re-sent after the PUBREL.
-        peer.assert_no_packet(SHORT);
-    });
+    // The PUBLISH MUST NOT be re-sent after the PUBREL.
+    peer.assert_no_packet(SHORT);
 }
 
 /// [MQTT-4.3.3-1] QoS 2 sender MUST treat the PUBLISH as unacknowledged until the PUBREC, and
@@ -161,276 +155,265 @@ fn mqtt_4_3_3_1_qos2_sender() {
 ///
 /// Reusing the identifier after the PUBCOMP is only allowed by the spec; the test pins mcutt's
 /// lowest free identifier allocation to observe the release.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_3_1_qos2_pkid_in_use_until_pubcomp() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        let mut publish = |payload: &'static [u8]| {
-            let pkid = send_publish(&client, payload, qos2);
-            peer.expect_packet("PUBLISH");
-
-            pkid
-        };
-
-        let first = publish(b"1");
-        let second = publish(b"2");
-        assert_ne!(
-            first, second,
-            "the Packet Identifier is still unacknowledged"
-        );
-
-        peer.send(&pubrec(first.get()));
-        assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
-        assert_eq!(peer.expect_packet("PUBREL").pkid(), first.get());
-
-        // Still in use until the PUBCOMP
-        let third = send_publish(&client, b"3", qos2);
-        assert!(third != first && third != second, "pkid {third} is in use");
+    let mut publish = |payload: &'static [u8]| {
+        let pkid = send_publish(&client, payload, qos2);
         peer.expect_packet("PUBLISH");
 
-        peer.send(&pubcomp(first.get()));
-        assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
+        pkid
+    };
 
-        recv_ping(&mut client, &mut peer);
+    let first = publish(b"1");
+    let second = publish(b"2");
+    assert_ne!(
+        first, second,
+        "the Packet Identifier is still unacknowledged"
+    );
 
-        let fourth = send_publish(&client, b"4", qos2);
-        assert_eq!(
-            fourth, first,
-            "the Packet Identifier is free after the PUBCOMP"
-        );
-    });
+    peer.send(&pubrec(first.get()));
+    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    assert_eq!(peer.expect_packet("PUBREL").pkid(), first.get());
+
+    // Still in use until the PUBCOMP
+    let third = send_publish(&client, b"3", qos2);
+    assert!(third != first && third != second, "pkid {third} is in use");
+    peer.expect_packet("PUBLISH");
+
+    peer.send(&pubcomp(first.get()));
+    assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
+
+    recv_ping(&mut client, &mut peer);
+
+    let fourth = send_publish(&client, b"4", qos2);
+    assert_eq!(
+        fourth, first,
+        "the Packet Identifier is free after the PUBCOMP"
+    );
 }
 
 /// [MQTT-4.3.3-2] QoS 2 receiver MUST respond with a PUBREC with the Packet Identifier.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_3_2_qos2_receiver_pubrec() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&publish_qos2("a/b", 9, false, b"payload"));
-        recv_and_ack(&mut client);
+    peer.send(&publish_qos2("a/b", 9, false, b"payload"));
+    recv_and_ack(&mut client);
 
-        let rec = peer.expect_packet("PUBREC");
-        assert_eq!((rec.header, rec.pkid()), (0x50, 9));
-    });
+    let rec = peer.expect_packet("PUBREC");
+    assert_eq!((rec.header, rec.pkid()), (0x50, 9));
 }
 
 /// [MQTT-4.3.3-2] Until the PUBREL, a duplicate PUBLISH MUST be acknowledged with a PUBREC and
 /// MUST NOT be delivered again.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_3_2_qos2_duplicate_not_redelivered() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&publish_qos2("a/b", 9, false, b"payload"));
-        assert_eq!(recv_and_ack(&mut client).1, b"payload");
+    peer.send(&publish_qos2("a/b", 9, false, b"payload"));
+    assert_eq!(recv_and_ack(&mut client).1, b"payload");
 
-        peer.send(&publish_qos2("a/b", 9, true, b"payload"));
-        peer.send_delayed(publish_qos0(SENTINEL, b""), DELAY);
+    peer.send(&publish_qos2("a/b", 9, true, b"payload"));
+    peer.send_delayed(publish_qos0(SENTINEL, b""), DELAY);
 
-        let received = recv_until_sentinel(&mut client);
-        assert!(
-            !received
-                .iter()
-                .any(|r| matches!(r, Received::Publish { .. })),
-            "duplicate QoS 2 PUBLISH delivered again: {received:?}"
-        );
+    let received = recv_until_sentinel(&mut client);
+    assert!(
+        !received
+            .iter()
+            .any(|r| matches!(r, Received::Publish { .. })),
+        "duplicate QoS 2 PUBLISH delivered again: {received:?}"
+    );
 
-        // Both the original and the duplicate are acknowledged.
-        for i in 0..2 {
-            let rec = peer.expect_packet("PUBREC");
-            assert_eq!((rec.header, rec.pkid()), (0x50, 9), "PUBREC {i}");
-        }
-    });
+    // Both the original and the duplicate are acknowledged.
+    for i in 0..2 {
+        let rec = peer.expect_packet("PUBREC");
+        assert_eq!((rec.header, rec.pkid()), (0x50, 9), "PUBREC {i}");
+    }
 }
 
 /// [MQTT-4.3.3-2] QoS 2 receiver MUST respond to a PUBREL with a PUBCOMP with the same Packet
 /// Identifier.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_3_2_qos2_receiver_pubcomp() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&publish_qos2("a/b", 9, false, b"payload"));
-        recv_and_ack(&mut client);
+    peer.send(&publish_qos2("a/b", 9, false, b"payload"));
+    recv_and_ack(&mut client);
 
-        peer.send(&pubrel(9));
-        peer.send_delayed(publish_qos0(SENTINEL, b""), DELAY);
-        recv_until_sentinel(&mut client);
+    peer.send(&pubrel(9));
+    peer.send_delayed(publish_qos0(SENTINEL, b""), DELAY);
+    recv_until_sentinel(&mut client);
 
-        let comp = loop {
-            let pkt = peer.expect_packet("PUBCOMP");
-            // Skip the PUBREC if sent
-            if pkt.packet_type() != 5 {
-                break pkt;
-            }
-        };
-        assert_eq!((comp.header, comp.pkid()), (0x70, 9));
-    });
+    let comp = loop {
+        let pkt = peer.expect_packet("PUBCOMP");
+        // Skip the PUBREC if sent
+        if pkt.packet_type() != 5 {
+            break pkt;
+        }
+    };
+    assert_eq!((comp.header, comp.pkid()), (0x70, 9));
 }
 
 /// [MQTT-4.3.3-2] After the PUBCOMP, a PUBLISH with the same Packet Identifier is new.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_3_3_2_qos2_same_pkid_after_pubcomp_is_new() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&publish_qos2("a/b", 9, false, b"first"));
-        assert_eq!(recv_and_ack(&mut client).1, b"first");
+    peer.send(&publish_qos2("a/b", 9, false, b"first"));
+    assert_eq!(recv_and_ack(&mut client).1, b"first");
 
-        peer.send(&pubrel(9));
-        peer.send_delayed(publish_qos0(SENTINEL, b""), DELAY);
-        recv_until_sentinel(&mut client);
+    peer.send(&pubrel(9));
+    peer.send_delayed(publish_qos0(SENTINEL, b""), DELAY);
+    recv_until_sentinel(&mut client);
 
-        peer.send(&publish_qos2("a/b", 9, false, b"second"));
-        peer.send_delayed(publish_qos0(SENTINEL, b""), DELAY);
-        let received = recv_until_sentinel(&mut client);
+    peer.send(&publish_qos2("a/b", 9, false, b"second"));
+    peer.send_delayed(publish_qos0(SENTINEL, b""), DELAY);
+    let received = recv_until_sentinel(&mut client);
 
-        assert_eq!(
-            received,
-            vec![Received::Publish {
-                topic: "a/b".to_string(),
-                payload: b"second".to_vec()
-            }],
-            "the PUBLISH after the PUBCOMP is a new publication"
-        );
+    assert_eq!(
+        received,
+        vec![Received::Publish {
+            topic: "a/b".to_string(),
+            payload: b"second".to_vec()
+        }],
+        "the PUBLISH after the PUBCOMP is a new publication"
+    );
 
-        let acks: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
-            .map(|p| (p.header, p.pkid()))
-            .collect();
-        assert_eq!(acks, vec![(0x50, 9), (0x70, 9), (0x50, 9)]);
-    });
+    let acks: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
+        .map(|p| (p.header, p.pkid()))
+        .collect();
+    assert_eq!(acks, vec![(0x50, 9), (0x70, 9), (0x50, 9)]);
 }
 
 /// [MQTT-4.5.0-2] The Client MUST acknowledge any PUBLISH it receives, even if not processed.
 ///
 /// The PUBLISH is acknowledged by the application.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_5_0_2_client_acknowledges_ignored_publish() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&publish_qos1("a/b", 3, false, b"payload"));
+    peer.send(&publish_qos1("a/b", 3, false, b"payload"));
 
-        // The application ignores the message, but acknowledges it.
-        recv_and_ack(&mut client);
+    // The application ignores the message, but acknowledges it.
+    recv_and_ack(&mut client);
 
-        let ack = peer.expect_packet("PUBACK");
-        assert_eq!((ack.header, ack.pkid()), (0x40, 3));
-    });
+    let ack = peer.expect_packet("PUBACK");
+    assert_eq!((ack.header, ack.pkid()), (0x40, 3));
 }
 
 /// [MQTT-4.6.0-2] The Client MUST send PUBACK packets in the order the PUBLISH were received.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_6_0_2_puback_order() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        for id in [3, 1, 2] {
-            peer.send(&publish_qos1("a/b", id, false, b"payload"));
-            recv_and_ack(&mut client);
-        }
+    for id in [3, 1, 2] {
+        peer.send(&publish_qos1("a/b", id, false, b"payload"));
+        recv_and_ack(&mut client);
+    }
 
-        let acks: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
-            .map(|p| (p.header, p.pkid()))
-            .collect();
-        assert_eq!(acks, vec![(0x40, 3), (0x40, 1), (0x40, 2)]);
-    });
+    let acks: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
+        .map(|p| (p.header, p.pkid()))
+        .collect();
+    assert_eq!(acks, vec![(0x40, 3), (0x40, 1), (0x40, 2)]);
 }
 
 /// [MQTT-4.6.0-2] The PUBLISH must be acknowledged before the next packet is received, so the
 /// acknowledgements are sent in order.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_6_0_2_recv_before_ack_is_rejected() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&publish_qos1("a/b", 3, false, b"1"));
-        let (_, _, ack) = recv_publish(&mut client);
+    peer.send(&publish_qos1("a/b", 3, false, b"1"));
+    let (_, _, ack) = recv_publish(&mut client);
 
-        assert!(
-            client.recv().is_err(),
-            "the PUBLISH must be acknowledged first"
-        );
-        peer.assert_no_packet(SHORT);
+    assert!(
+        client.recv().is_err(),
+        "the PUBLISH must be acknowledged first"
+    );
+    peer.assert_no_packet(SHORT);
 
-        // The connection is still usable
-        client.ack(ack.expect("QoS 1 ack")).unwrap();
-        assert_eq!(peer.expect_packet("PUBACK").pkid(), 3);
+    // The connection is still usable
+    client.ack(ack.expect("QoS 1 ack")).unwrap();
+    assert_eq!(peer.expect_packet("PUBACK").pkid(), 3);
 
-        peer.send(&publish_qos1("a/b", 4, false, b"2"));
-        assert_eq!(recv_and_ack(&mut client).1, b"2");
-        assert_eq!(peer.expect_packet("PUBACK").pkid(), 4);
-    });
+    peer.send(&publish_qos1("a/b", 4, false, b"2"));
+    assert_eq!(recv_and_ack(&mut client).1, b"2");
+    assert_eq!(peer.expect_packet("PUBACK").pkid(), 4);
 }
 
 /// [MQTT-4.6.0-2] Only the acknowledgement of the last PUBLISH received can be sent.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_6_0_2_mismatched_ack_is_rejected() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        let res = client.ack(PublishAck::PubAck(pkid(3)));
-        peer.assert_rejected(res, "no PUBLISH to acknowledge");
+    let res = client.ack(PublishAck::PubAck(pkid(3)));
+    peer.assert_rejected(res, "no PUBLISH to acknowledge");
 
-        peer.send(&publish_qos1("a/b", 3, false, b"payload"));
-        let (_, _, ack) = recv_publish(&mut client);
+    peer.send(&publish_qos1("a/b", 3, false, b"payload"));
+    let (_, _, ack) = recv_publish(&mut client);
 
-        let res = client.ack(PublishAck::PubAck(pkid(4)));
-        peer.assert_rejected(res, "wrong packet identifier");
+    let res = client.ack(PublishAck::PubAck(pkid(4)));
+    peer.assert_rejected(res, "wrong packet identifier");
 
-        let res = client.ack(PublishAck::PubRec(pkid(3)));
-        peer.assert_rejected(res, "PUBREC for a QoS 1 PUBLISH");
+    let res = client.ack(PublishAck::PubRec(pkid(3)));
+    peer.assert_rejected(res, "PUBREC for a QoS 1 PUBLISH");
 
-        client.ack(ack.expect("QoS 1 ack")).unwrap();
-        assert_eq!(peer.expect_packet("PUBACK").pkid(), 3);
+    client.ack(ack.expect("QoS 1 ack")).unwrap();
+    assert_eq!(peer.expect_packet("PUBACK").pkid(), 3);
 
-        let res = client.ack(PublishAck::PubAck(pkid(3)));
-        peer.assert_rejected(res, "PUBLISH already acknowledged");
-    });
+    let res = client.ack(PublishAck::PubAck(pkid(3)));
+    peer.assert_rejected(res, "PUBLISH already acknowledged");
 }
 
 /// [MQTT-4.6.0-3] The Client MUST send PUBREC packets in the order the PUBLISH were received.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_6_0_3_pubrec_order() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        for id in [3, 1, 2] {
-            peer.send(&publish_qos2("a/b", id, false, b"payload"));
-            recv_and_ack(&mut client);
-        }
+    for id in [3, 1, 2] {
+        peer.send(&publish_qos2("a/b", id, false, b"payload"));
+        recv_and_ack(&mut client);
+    }
 
-        let recs: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
-            .map(|p| (p.header, p.pkid()))
-            .collect();
-        assert_eq!(recs, vec![(0x50, 3), (0x50, 1), (0x50, 2)]);
-    });
+    let recs: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
+        .map(|p| (p.header, p.pkid()))
+        .collect();
+    assert_eq!(recs, vec![(0x50, 3), (0x50, 1), (0x50, 2)]);
 }
 
 /// [MQTT-4.6.0-4] The Client MUST send PUBREL packets in the order the PUBREC were received.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_6_0_4_pubrel_order() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        for id in [1, 2] {
-            let pkid = send_publish(&client, b"payload", qos2);
-            assert_eq!(pkid, common::pkid(id));
-            peer.expect_packet("PUBLISH");
-        }
+    for id in [1, 2] {
+        let pkid = send_publish(&client, b"payload", qos2);
+        assert_eq!(pkid, common::pkid(id));
+        peer.expect_packet("PUBLISH");
+    }
 
-        for id in [2, 1] {
-            peer.send(&pubrec(id));
-            assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
-        }
+    for id in [2, 1] {
+        peer.send(&pubrec(id));
+        assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    }
 
-        let rels: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
-            .map(|p| (p.header, p.pkid()))
-            .collect();
-        assert_eq!(rels, vec![(0x62, 2), (0x62, 1)]);
-    });
+    let rels: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
+        .map(|p| (p.header, p.pkid()))
+        .collect();
+    assert_eq!(rels, vec![(0x62, 2), (0x62, 1)]);
 }
 
 /// [MQTT-4.7.1-1] The wildcard characters MUST NOT be used within a Topic Name.
@@ -439,42 +422,39 @@ fn mqtt_4_6_0_4_pubrel_order() {
 #[case::single("+")]
 #[case::multi_level("sport/tennis/#")]
 #[case::single_level("sport/+/player1")]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_7_1_1_no_wildcards_in_topic_name(#[case] topic: &'static str) {
-    timed(move || {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let res = client.publish(PublishBuilder::new(topic, b"payload"));
+    let res = client.publish(PublishBuilder::new(topic, b"payload"));
 
-        peer.assert_rejected(res, format!("wildcard topic name {topic} must be rejected"));
-    });
+    peer.assert_rejected(res, format!("wildcard topic name {topic} must be rejected"));
 }
 
 /// Subscribes and unsubscribes the filter, checking it's accepted or rejected.
 fn check_filter(filter: &'static str, valid: bool) {
-    timed(move || {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let sub = client.subscribe(&[SubscribeFilter {
-            topic: filter,
-            qos: RequestedQos::AtMostOnce,
-        }]);
-        let sub_pkt = peer.next_packet(SHORT);
+    let sub = client.subscribe(&[SubscribeFilter {
+        topic: filter,
+        qos: RequestedQos::AtMostOnce,
+    }]);
+    let sub_pkt = peer.next_packet(SHORT);
 
-        let unsub = client.unsubscribe([filter]);
-        let unsub_pkt = peer.next_packet(SHORT);
+    let unsub = client.unsubscribe([filter]);
+    let unsub_pkt = peer.next_packet(SHORT);
 
-        if valid {
-            assert!(sub.is_ok(), "SUBSCRIBE to {filter} must be accepted");
-            assert!(unsub.is_ok(), "UNSUBSCRIBE from {filter} must be accepted");
-            assert_eq!(sub_pkt.map(|p| p.header), Some(0x82));
-            assert_eq!(unsub_pkt.map(|p| p.header), Some(0xA2));
-        } else {
-            assert!(sub.is_err(), "SUBSCRIBE to {filter} must be rejected");
-            assert!(unsub.is_err(), "UNSUBSCRIBE from {filter} must be rejected");
-            assert_eq!(sub_pkt, None);
-            assert_eq!(unsub_pkt, None);
-        }
-    });
+    if valid {
+        assert!(sub.is_ok(), "SUBSCRIBE to {filter} must be accepted");
+        assert!(unsub.is_ok(), "UNSUBSCRIBE from {filter} must be accepted");
+        assert_eq!(sub_pkt.map(|p| p.header), Some(0x82));
+        assert_eq!(unsub_pkt.map(|p| p.header), Some(0xA2));
+    } else {
+        assert!(sub.is_err(), "SUBSCRIBE to {filter} must be rejected");
+        assert!(unsub.is_err(), "UNSUBSCRIBE from {filter} must be rejected");
+        assert_eq!(sub_pkt, None);
+        assert_eq!(unsub_pkt, None);
+    }
 }
 
 /// [MQTT-4.7.1-2] The multi-level wildcard MUST be on its own or after a separator, and last.
@@ -507,15 +487,14 @@ fn mqtt_4_7_1_3_single_level_wildcard(#[case] filter: &'static str, #[case] vali
 }
 
 /// [MQTT-4.7.3-1] Topic Names MUST be at least one character long.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_7_3_1_empty_topic_name_rejected() {
-    timed(|| {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let res = client.publish(PublishBuilder::new("", b"payload"));
+    let res = client.publish(PublishBuilder::new("", b"payload"));
 
-        peer.assert_rejected(res, "empty topic name must be rejected");
-    });
+    peer.assert_rejected(res, "empty topic name must be rejected");
 }
 
 /// [MQTT-4.7.3-1] Topic Filters MUST be at least one character long.
@@ -525,21 +504,21 @@ fn mqtt_4_7_3_1_empty_topic_filter_rejected() {
 }
 
 /// [MQTT-4.7.3-1] A received PUBLISH with an empty Topic Name MUST close the connection.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_7_3_1_received_empty_topic_closes_connection() {
     assert_rejected_and_closed(publish_qos0("", b"payload"));
 }
 
 /// [MQTT-4.7.3-2] Topic Names MUST NOT include the null character.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_7_3_2_topic_name_null_char_rejected() {
-    timed(|| {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let res = client.publish(PublishBuilder::new("a\0", b"payload"));
+    let res = client.publish(PublishBuilder::new("a\0", b"payload"));
 
-        peer.assert_rejected(res, "must be rejected");
-    });
+    peer.assert_rejected(res, "must be rejected");
 }
 
 /// [MQTT-4.7.3-2] Topic Filters MUST NOT include the null character.
@@ -549,41 +528,39 @@ fn mqtt_4_7_3_2_topic_filter_null_char_rejected() {
 }
 
 /// [MQTT-4.7.3-3] Topic Names MUST NOT encode to more than 65535 bytes.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_7_3_3_topic_name_too_long_rejected() {
-    timed(|| {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let topic = "a".repeat(65_536);
-        let res = client.publish(PublishBuilder::new(&topic, b"payload"));
+    let topic = "a".repeat(65_536);
+    let res = client.publish(PublishBuilder::new(&topic, b"payload"));
 
-        peer.assert_rejected(res, "topic name over 65535 bytes must be rejected");
-    });
+    peer.assert_rejected(res, "topic name over 65535 bytes must be rejected");
 }
 
 /// [MQTT-4.7.3-3] Topic Filters MUST NOT encode to more than 65535 bytes.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_7_3_3_topic_filter_too_long_rejected() {
-    timed(|| {
-        let (_broker, client, mut peer) = default_client();
+    let (_broker, client, mut peer) = default_client();
 
-        let filter = "a".repeat(65_536);
+    let filter = "a".repeat(65_536);
 
-        let sub = client.subscribe(&[SubscribeFilter {
-            topic: &filter,
-            qos: RequestedQos::AtMostOnce,
-        }]);
-        assert!(
-            sub.is_err(),
-            "SUBSCRIBE filter over 65535 bytes must be rejected"
-        );
+    let sub = client.subscribe(&[SubscribeFilter {
+        topic: &filter,
+        qos: RequestedQos::AtMostOnce,
+    }]);
+    assert!(
+        sub.is_err(),
+        "SUBSCRIBE filter over 65535 bytes must be rejected"
+    );
 
-        let unsub = client.unsubscribe([filter.as_str()]);
-        peer.assert_rejected(
-            unsub,
-            "UNSUBSCRIBE filter over 65535 bytes must be rejected",
-        );
-    });
+    let unsub = client.unsubscribe([filter.as_str()]);
+    peer.assert_rejected(
+        unsub,
+        "UNSUBSCRIBE filter over 65535 bytes must be rejected",
+    );
 }
 
 /// [MQTT-4.8.0-1] On a protocol violation the Client MUST close the Network Connection.
@@ -600,6 +577,7 @@ fn mqtt_4_7_3_3_topic_filter_too_long_rejected() {
 #[case::truncated_puback(vec![0x40, 0x00])]
 #[case::long_puback(vec![0x40, 0x03, 0x00, 0x01, 0x00])]
 #[case::connack_reserved_ack_flags(vec![0x20, 0x02, 0x02, 0x00])]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_8_0_1_protocol_violation_closes_connection(#[case] bytes: Vec<u8>) {
     assert_rejected_and_closed(bytes);
 }
@@ -607,65 +585,64 @@ fn mqtt_4_8_0_1_protocol_violation_closes_connection(#[case] bytes: Vec<u8>) {
 /// [MQTT-4.8.0-2] On a Transient Error the Client MUST close the Network Connection.
 ///
 /// The packet is bigger than the default limit, and only a PUBLISH can be skipped.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_4_8_0_2_transient_error_closes_connection() {
     assert_rejected_and_closed(suback(1, &vec![0x00; 256 * 1024]));
 }
 
 /// Packets that arrive in the same TCP segment MUST all be received, in order.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn receives_packets_sent_in_a_single_write() {
-    timed(|| {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        let mut bytes = Vec::new();
-        // Shorter than the bytes read for the fixed header of the next packet
-        bytes.extend(pingresp());
-        bytes.extend(pingresp());
-        bytes.extend(publish_qos0("a/b", b"first"));
-        bytes.extend(pingresp());
-        bytes.extend(publish_qos0("a/b", b"second"));
-        bytes.extend(publish_qos0(SENTINEL, b""));
-        peer.send(&bytes);
+    let mut bytes = Vec::new();
+    // Shorter than the bytes read for the fixed header of the next packet
+    bytes.extend(pingresp());
+    bytes.extend(pingresp());
+    bytes.extend(publish_qos0("a/b", b"first"));
+    bytes.extend(pingresp());
+    bytes.extend(publish_qos0("a/b", b"second"));
+    bytes.extend(publish_qos0(SENTINEL, b""));
+    peer.send(&bytes);
 
-        let payloads: Vec<_> = recv_until_sentinel(&mut client)
-            .into_iter()
-            .filter_map(|received| match received {
-                Received::Publish { payload, .. } => Some(payload),
-                Received::Other(_) => None,
-            })
-            .collect();
+    let payloads: Vec<_> = recv_until_sentinel(&mut client)
+        .into_iter()
+        .filter_map(|received| match received {
+            Received::Publish { payload, .. } => Some(payload),
+            Received::Other(_) => None,
+        })
+        .collect();
 
-        assert_eq!(payloads, [b"first".to_vec(), b"second".to_vec()]);
-    });
+    assert_eq!(payloads, [b"first".to_vec(), b"second".to_vec()]);
 }
 
 /// A packet MUST be received even if its bytes arrive in many TCP segments.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn receives_packet_split_across_writes() {
-    timed(|| {
-        let (_broker, mut client, peer) = default_client();
+    let (_broker, mut client, peer) = default_client();
 
-        let payload: Vec<u8> = (0..=255).collect();
-        let bytes = publish_qos0("a/b", &payload);
+    let payload: Vec<u8> = (0..=255).collect();
+    let bytes = publish_qos0("a/b", &payload);
 
-        // In the fixed header, in the topic, and in the payload
-        let mut start = 0;
-        let chunks = [1, 2, 6, 100, bytes.len()]
-            .into_iter()
-            .map(|end| {
-                let chunk = bytes[start..end].to_vec();
-                start = end;
-                chunk
-            })
-            .collect();
-        let sender = peer.send_chunks(chunks, DELAY);
+    // In the fixed header, in the topic, and in the payload
+    let mut start = 0;
+    let chunks = [1, 2, 6, 100, bytes.len()]
+        .into_iter()
+        .map(|end| {
+            let chunk = bytes[start..end].to_vec();
+            start = end;
+            chunk
+        })
+        .collect();
+    let sender = peer.send_chunks(chunks, DELAY);
 
-        assert_eq!(
-            recv_publish(&mut client),
-            ("a/b".to_string(), payload, None)
-        );
+    assert_eq!(
+        recv_publish(&mut client),
+        ("a/b".to_string(), payload, None)
+    );
 
-        sender.join().expect("broker thread");
-    });
+    sender.join().expect("broker thread");
 }
