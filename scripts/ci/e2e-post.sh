@@ -10,7 +10,7 @@ if [[ -n ${RUNNER_DEBUG:-} ]]; then
     set -x
 fi
 
-# Print the status and the logs of the MQTT broker started by e2e-test.sh
+# Print the status and the logs of the MQTT broker started by e2e-test.sh or e2e-examples.sh
 
 # shellcheck source=scripts/ci/compose.sh
 source "$(dirname "${BASH_SOURCE[0]}")/compose.sh"

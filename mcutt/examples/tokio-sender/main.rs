@@ -4,16 +4,25 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
-use mcutt_tokio::mcutt_core::bytes::ErrorKind;
-use mcutt_tokio::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_tokio::mcutt_packets::v3::packet::Packet;
-use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_tokio::{Backoff, BrokerUrl, Client, MemoryStore, ReaderHalf, Receiver, Sender};
+use clap::Parser;
+use mcutt::mcutt_core::bytes::ErrorKind;
+use mcutt::mcutt_packets::v3::connect::KeepAlive;
+use mcutt::mcutt_packets::v3::packet::Packet;
+use mcutt::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
+use mcutt::mcutt_tokio::{Backoff, BrokerUrl, Client, MemoryStore, ReaderHalf, Receiver, Sender};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const BROKER: &str = "mqtt://127.0.0.1";
+
+/// Sends a message every second, with QoS 1.
+#[derive(Debug, Parser)]
+struct Args {
+    /// Number of messages to send before exiting, by default it continues until it's stopped
+    #[arg(short = 'n', long)]
+    count: Option<NonZero<u64>>,
+}
 
 /// Messages waiting for the PUBACK.
 type Unacked = Mutex<HashMap<NonZero<u16>, u64>>;
@@ -62,6 +71,8 @@ async fn receive(mut reader: ReaderHalf, broker: &BrokerUrl, unacked: &Unacked) 
 
 #[tokio::main]
 async fn main() -> color_eyre::Result<()> {
+    let args = Args::parse();
+
     color_eyre::install()?;
 
     tracing_subscriber::registry()
@@ -91,7 +102,7 @@ async fn main() -> color_eyre::Result<()> {
     let (reader, writer) = client.split();
 
     let send = async {
-        loop {
+        for _ in 0..args.count.map_or(u64::MAX, NonZero::get) {
             interval.tick().await;
 
             let seconds = instant.elapsed().as_secs();
@@ -116,6 +127,15 @@ async fn main() -> color_eyre::Result<()> {
                 Err(err) => return Err(color_eyre::Report::from(err)),
             }
         }
+
+        // The broker could still have to receive them, if the connection was lost
+        while !unacked.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        writer.disconnect().await?;
+
+        Ok(())
     };
 
     tokio::select! {

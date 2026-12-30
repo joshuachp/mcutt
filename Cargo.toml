@@ -30,6 +30,7 @@ version = "0.3.0"
 
 [workspace.dependencies]
 bitflags = "2.10.0"
+clap = { version = "4.6.10", features = ["derive"] }
 color-eyre = "0.6.5"
 criterion = "0.8.2"
 critical-section = "1.2.0"

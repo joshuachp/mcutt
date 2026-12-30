@@ -10,7 +10,7 @@ if [[ -n ${RUNNER_DEBUG:-} ]]; then
     set -x
 fi
 
-# Start the MQTT broker for the end-to-end tests and the benchmarks
+# Start the MQTT broker for the end-to-end tests, the examples and the benchmarks
 #
 # The certificates are created only if they are missing, they are valid for 356 days. Remove
 # assets/broker/certs to create new ones.
@@ -23,7 +23,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/compose.sh"
 # Create a certificate authority only for the broker, it's trusted only by the tests
 certs="$(dirname "${BASH_SOURCE[0]}")/../../assets/broker/certs"
 
-if [[ ! -f $certs/ca.crt || ! -f $certs/server.crt || ! -f $certs/server.key ]]; then
+if [[ ! -f $certs/ca.crt || ! -f $certs/server.crt || ! -f $certs/server.key ||
+    ! -f $certs/client.crt || ! -f $certs/client.key ]]; then
     # A container that already exists has the old certificates
     compose down
 
@@ -43,6 +44,15 @@ if [[ ! -f $certs/ca.crt || ! -f $certs/server.crt || ! -f $certs/server.key ]];
         -addext "extendedKeyUsage=serverAuth" \
         -addext "subjectAltName=DNS:localhost" \
         -keyout "$certs/server.key" -out "$certs/server.crt"
+
+    # For the mTLS examples, the broker uses the common name as the username
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 356 \
+        -CA "$certs/ca.crt" -CAkey "$certs/ca.key" \
+        -subj "/CN=mcutt-client" \
+        -addext "basicConstraints=critical,CA:FALSE" \
+        -addext "keyUsage=critical,digitalSignature" \
+        -addext "extendedKeyUsage=clientAuth" \
+        -keyout "$certs/client.key" -out "$certs/client.crt"
 fi
 
 # Wait for the health check of the broker

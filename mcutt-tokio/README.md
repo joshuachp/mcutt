@@ -30,7 +30,7 @@ See the [main README][support] for the supported versions of the protocol.
 ## Links
 
 - [Documentation of this crate][docs]
-- [Examples](https://github.com/joshuachp/mcutt/tree/main/mcutt-tokio/examples)
+- [Examples](https://github.com/joshuachp/mcutt/tree/main/mcutt/examples)
 - [Documentation of `mcutt`](https://docs.rs/mcutt/latest/mcutt/)
 - [Repository][mcutt]
 
