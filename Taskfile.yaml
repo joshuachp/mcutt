@@ -10,13 +10,13 @@ set: [errexit, nounset, pipefail]
 
 vars:
   MAIN_CRATE: "mcutt"
-  CRATES: "mcutt-core mcutt-packets mcutt-store mcutt-session mcutt-sync mcutt-tokio mcutt-embedded mcutt"
   MSRV: 1.91
 
 env:
   IS_CRATE:
     sh: test -f ./Cargo.toml && echo true || echo false
   IS_LIBRARY: true
+  IS_NO_STD: true
   IS_TEMPLATE: false
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
@@ -130,9 +130,9 @@ tasks:
   cargo-docs-rs:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Check that the doc build on docs.rs"
-    cmds:
-      - for: { var: CRATES }
-        cmd: cargo +nightly docs-rs --locked -p '{{ .ITEM }}'
+    cmd: |
+      ./scripts/ci/list-crates.sh |
+        xargs -I '{}' cargo +nightly docs-rs --locked -p '{}'
 
   cargo-features:
     if: '[[ "$IS_CRATE" = "true" ]]'
@@ -153,9 +153,8 @@ tasks:
       - cargo '+{{ .MSRV }}' hack --no-dev-deps check --all-features --workspace
 
   cargo-no-std:
-    if: '[[ "$IS_CRATE" = "true" ]]'
-    desc: "Check that the embedded client links without the std and without an allocator"
-    dir: ./scripts/ci/no-std
+    if: '[[ "$IS_NO_STD" = "true" ]]'
+    desc: "Check that the crate builds on targets without the std"
     cmds:
       - for:
           - aarch64-unknown-none

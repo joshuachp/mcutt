@@ -16,12 +16,10 @@ coverage:
 
 # Test files aren't important for coverage
 ignore:
-  - "mcutt-sync/tests"
-  - "mcutt-tokio/tests"
-  - "mcutt-embedded/tests"
-  - "mcutt-test"
+  - "**/benches/**"
+  - "**/tests/**"
   - "e2e"
-  - "mcutt-sync/benches"
+  - "mcutt-test"
 
 # Make comments less noisy
 comment:
