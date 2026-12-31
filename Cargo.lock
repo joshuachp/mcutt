@@ -754,7 +754,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "e2e"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "eyre",
  "mcutt-packets",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "defmt 1.2.0",
  "embedded-io-async",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt-embedded"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "critical-section",
  "defmt 1.2.0",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt-packets"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bitflags 2.13.3",
  "defmt 1.2.0",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt-session"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "defmt 1.2.0",
  "heapless",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "defmt 1.2.0",
  "heapless",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt-sync"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mcutt-core",
  "mcutt-packets",
@@ -1720,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt-test"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "insta",
  "mcutt-packets",
@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "mcutt-tokio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mcutt-core",
  "mcutt-packets",
