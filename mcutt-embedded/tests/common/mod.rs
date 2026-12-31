@@ -57,7 +57,7 @@ mod logger {
 ///
 /// It's for the clients and the stores that are not on the heap yet, since they have big buffers.
 pub fn with_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    const STACK: usize = 64 * 1024 * 1024;
+    const STACK: usize = 128 * 1024 * 1024;
 
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -184,10 +184,11 @@ pub const TX: usize = 1024 * 1024;
 pub type TestStore = HeaplessStore<SLOTS, 64, PAYLOAD, RECEIVED>;
 pub type TestMutex = CriticalSectionRawMutex;
 
-/// Types used in the tests, the store can be another one.
-pub type Client<T = TestStore> = mcutt_embedded::Client<'static, TestMutex, T, RX, TX>;
-pub type Duplex<'a, T = TestStore> =
-    mcutt_embedded::Duplex<'a, TokioReader<'a>, TokioWriter<'a>, TestMutex, T, RX, TX>;
+/// Types used in the tests, the store and the size of the send buffer can be other ones.
+pub type Client<T = TestStore, const SIZE: usize = TX> =
+    mcutt_embedded::Client<'static, TestMutex, T, RX, SIZE>;
+pub type Duplex<'a, T = TestStore, const SIZE: usize = TX> =
+    mcutt_embedded::Duplex<'a, TokioReader<'a>, TokioWriter<'a>, TestMutex, T, RX, SIZE>;
 
 /// Client with a connection, for the tests shared with the other async clients.
 pub type Connected = Duplex<'static>;
@@ -242,6 +243,11 @@ pub fn connector(broker: &AsyncBroker) -> TokioConnector {
 
 /// Builds a client on the heap, with a new store.
 pub fn build(builder: Builder) -> Box<Client> {
+    build_sized(builder)
+}
+
+/// Builds a client with another size of the send buffer, see [`build`].
+pub fn build_sized<const SIZE: usize>(builder: Builder) -> Box<Client<TestStore, SIZE>> {
     with_big_stack(|| {
         let builder = builder.store(TestStore::new());
 
@@ -250,12 +256,12 @@ pub fn build(builder: Builder) -> Box<Client> {
 }
 
 /// Connects the client, the broker answers with a successful CONNACK.
-pub async fn connect<'a>(
-    client: &'a mut Client,
+pub async fn connect<'a, const SIZE: usize>(
+    client: &'a mut Client<TestStore, SIZE>,
     connector: &'a mut TokioConnector,
     broker: &AsyncBroker,
     session_present: bool,
-) -> (Duplex<'a>, AsyncPeer, RawPacket) {
+) -> (Duplex<'a, TestStore, SIZE>, AsyncPeer, RawPacket) {
     let mut duplex = client.duplex(connector).expect("valid store");
     let accept = broker.accept_later(connack(session_present, 0));
     let connack = duplex.connect().await.expect("client connect");

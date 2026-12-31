@@ -14,7 +14,8 @@ enable the stores of this one.
 
 ## Features
 
-- `Store` trait, to implement a custom storage
+- `Store` trait, to implement a custom storage for the sync client
+- `AsyncStore` and `Records` traits, to implement one for the async clients that never blocks them
 - `MemoryStore`, that keeps the packets in memory, with the `alloc` feature
 - `SqliteStore`, that keeps the packets in an SQLite database when the application restarts, with the
   `sqlite` feature

@@ -228,10 +228,10 @@ async fn store_is_returned_by_the_last_half() {
     let pkid = send_publish(&client, b"payload", qos1).await;
     let (reader, writer) = client.split();
 
-    assert!(writer.clone().into_store().is_none());
-    assert!(reader.into_store().is_none());
+    assert!(writer.clone().into_store().await.is_none());
+    assert!(reader.into_store().await.is_none());
 
-    let store = writer.into_store().unwrap();
+    let store = writer.into_store().await.unwrap();
     assert_eq!(unacked(&store), [pkid]);
 }
 
@@ -529,7 +529,7 @@ async fn disconnect_dropped_before_sending_can_be_retried() {
         .max_send_size(BIG + 100)
         .send_buffer(SendBuffer::MIN);
     let (_broker, client, mut peer) =
-        connect_with_store(client.into_store(), builder().options(options), true).await;
+        connect_with_store(client.into_store().await, builder().options(options), true).await;
     let (_reader, writer) = client.split();
     let res = timeout(SHORT, writer.disconnect()).await;
     assert!(res.is_err(), "{res:?}");

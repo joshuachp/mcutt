@@ -49,6 +49,7 @@ mod liveness;
 mod options;
 mod percentage;
 mod queue;
+pub mod records;
 #[cfg(feature = "alloc")]
 mod settings;
 mod state;
@@ -187,6 +188,12 @@ pub struct Resumed {
     pub in_flight: usize,
 }
 
+/// Returns the client id of the Session to store, a clean one is never resumed.
+#[must_use]
+pub fn session_id<'a>(connect: &ConnectBuilder<'a>) -> Option<&'a str> {
+    (!connect.is_clean_session()).then(|| connect.client_id())
+}
+
 /// Packets exchanged with the Server and not completely acknowledged.
 ///
 /// The type parameters are the store, and the [`PkidQueue`] of the packets to send again.
@@ -291,6 +298,29 @@ where
         Ok(in_flight)
     }
 
+    /// Returns whether the previous Session continues, see [`Session::connected`].
+    ///
+    /// # Errors
+    ///
+    /// If the Server resumed a clean session or the store failed.
+    fn resumes(&self, connect: &ConnectBuilder<'_>, connack: &ConnAck) -> Result<bool, Error> {
+        // MUST be 0 for a clean session [MQTT-3.2.2-1]
+        if connect.is_clean_session() && connack.session_present() {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "session present with a clean session",
+            ));
+        }
+
+        let client_id = session_id(connect);
+
+        // The packets belong to the Session, that ended if the Server discarded its state (4.1). In v3.1.1
+        // it's implicit in [MQTT-4.4.0-1], while v5 requires to discard them [MQTT-3.2.2-5].
+        Ok(connack.session_present()
+            && client_id.is_some()
+            && self.store.session(|stored| stored == client_id)?)
+    }
+
     /// Updates the state after the Server accepted the CONNECT.
     ///
     /// The previous Session is resumed only if the Server still has it, without a clean session, and if it
@@ -312,20 +342,8 @@ where
         connect: &ConnectBuilder<'_>,
         connack: &ConnAck,
     ) -> Result<Resumed, Error> {
-        // MUST be 0 for a clean session [MQTT-3.2.2-1]
-        if connect.is_clean_session() && connack.session_present() {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "session present with a clean session",
-            ));
-        }
-
-        let client_id = (!connect.is_clean_session()).then(|| connect.client_id());
-        // The packets belong to the Session, that ended if the Server discarded its state (4.1). In v3.1.1
-        // it's implicit in [MQTT-4.4.0-1], while v5 requires to discard them [MQTT-3.2.2-5].
-        let resume = connack.session_present()
-            && client_id.is_some()
-            && self.store.session(|stored| stored == client_id)?;
+        let client_id = session_id(connect);
+        let resume = self.resumes(connect, connack)?;
 
         if !resume {
             // First, so the packets are never resumed if one of the next operations fails
@@ -534,6 +552,18 @@ where
     /// If it's for another packet, it was already sent, or the store failed. Then nothing is sent, and the
     /// PUBLISH still has to be acknowledged.
     pub fn commit_ack(&mut self, ack: PublishAck, grant: Grant<'_>) -> Result<(), Error> {
+        self.accept_ack(ack)?;
+        grant.commit();
+
+        Ok(())
+    }
+
+    /// Acknowledges the last PUBLISH received, without sending the packet.
+    ///
+    /// # Errors
+    ///
+    /// Like [`Session::commit_ack`].
+    fn accept_ack(&mut self, ack: PublishAck) -> Result<(), Error> {
         self.pending_ack.ensure_matches(ack)?;
 
         // Not when it's received: if the connection is closed before the application acknowledges it,
@@ -542,7 +572,6 @@ where
             self.store.insert_received(ack.pkid())?;
         }
 
-        grant.commit();
         self.pending_ack.clear();
 
         Ok(())

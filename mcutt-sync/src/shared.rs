@@ -233,7 +233,12 @@ impl<T> Shared<T> {
     pub(crate) fn drop_reader(&self) {
         self.with(|output| output.client.drop_reader());
     }
+}
 
+impl<T> Shared<T>
+where
+    T: Store,
+{
     /// Starts to write, if there is something to write and no other thread is doing it.
     ///
     /// The turn locks the state when it's dropped, so it must be returned by the closure.

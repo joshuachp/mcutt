@@ -6,6 +6,9 @@
 //! - The one of the [`Output`] is locked by the only future that writes to the socket, for its whole [`Turn`].
 //!   It's taken only with the state locked and without waiting for it, so everyone is woken up by the state.
 //!
+//! The I/O of an async store is a [`Job`], done by one of the futures that are waiting. It's never in a `select`
+//! with other events, so only the application can cancel it.
+//!
 //! If a future is dropped while it's writing, the bytes left stay in the buffer and they are written by the
 //! other ones.
 
@@ -16,7 +19,7 @@ use core::ops::Add;
 use core::pin::pin;
 use core::task::{Context, Poll};
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use embassy_sync::mutex::MutexGuard;
@@ -26,12 +29,15 @@ use embedded_io_async::Write;
 use mcutt_core::bip_buffer::{ArrayBuffer, Consumer};
 use mcutt_core::logging::warn;
 use mcutt_core::shared::{AsyncWait, Lock, Watched};
+use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_session::client::{
     ClientState, MAX_WRITES, Position, Unavailable, Written, after_failed_write,
 };
-use mcutt_session::{Options, State as ConnState, write_chunk};
+use mcutt_session::records::{Operation, ToStore};
+use mcutt_session::{Options, State as ConnState, session_id, write_chunk};
+use mcutt_store::asynchronous::local::{AsyncStore, Records};
 
 use crate::{BoundedStore, Error, WriterHalf};
 
@@ -73,8 +79,14 @@ where
 }
 
 /// State of the client, with the types of this crate.
-pub(crate) type Session<'a, T, const TX: usize> =
-    ClientState<&'a mut T, <T as BoundedStore>::Queue, Time, &'a ArrayBuffer<TX>>;
+pub(crate) type Session<'a, T, const TX: usize> = ClientState<
+    &'a mut <T as AsyncStore>::Index,
+    <T as BoundedStore>::Queue,
+    Time,
+    &'a ArrayBuffer<TX>,
+>;
+
+type RecordsGuard<'d, 'a, M, T> = MutexGuard<'d, M, <T as AsyncStore>::Records<'a>>;
 
 /// State of the client, with the futures to wake up when it changes.
 pub(crate) struct State<'a, T: BoundedStore, const TX: usize> {
@@ -89,8 +101,10 @@ impl<T: BoundedStore, const TX: usize> Watched for State<'_, T, TX> {
 }
 
 /// State shared by the halves of a client.
-pub(crate) struct Shared<'a, M: RawMutex, T: BoundedStore, const TX: usize> {
+pub(crate) struct Shared<'a, M: RawMutex, T: BoundedStore + 'a, const TX: usize> {
     state: Mutex<M, RefCell<State<'a, T, TX>>>,
+    /// Locked by the only [`Job`], with the state locked and without waiting like the [`Output`].
+    records: embassy_sync::mutex::Mutex<M, T::Records<'a>>,
     /// It's [`Duration::MAX`] if it's disabled.
     keep_alive: Duration,
 }
@@ -161,12 +175,14 @@ where
     ) -> Result<(Self, Consumer<&'a ArrayBuffer<TX>>), MqttError> {
         let (tx, consumer) = buffer.split();
         let keep_alive = connect.get_keepalive();
+        let (index, records) = store.parts();
 
         let shared = Self {
             state: Mutex::new(RefCell::new(State {
-                client: ClientState::new(store, options, tx)?,
+                client: ClientState::new(index, options, tx)?,
                 wakers: MultiWakerRegistration::new(),
             })),
+            records: embassy_sync::mutex::Mutex::new(records),
             keep_alive: Duration::try_from(keep_alive.read())
                 .ok()
                 .filter(|_| keep_alive.is_enabled())
@@ -203,6 +219,139 @@ where
             _ => Poll::Pending,
         })
         .await;
+    }
+}
+
+impl<'a, M, T, const TX: usize> Shared<'a, M, T, TX>
+where
+    M: RawMutex,
+    T: BoundedStore,
+{
+    /// Waits until no operation of the store is in progress.
+    pub(crate) async fn not_busy(&self) {
+        self.wait(|state| match state.client.is_busy() {
+            true => Poll::Pending,
+            false => Poll::Ready(()),
+        })
+        .await;
+    }
+
+    /// Waits until there is an operation to do on the store, and no one is doing another one.
+    ///
+    /// It's started when it's ready, so the [`Job`] can't be ignored.
+    pub(crate) async fn operation(&self) -> (Job<'_, 'a, M, T, TX>, Operation) {
+        let (records, operation) = self
+            .wait(|state| {
+                let Ok(records) = self.records.try_lock() else {
+                    return Poll::Pending;
+                };
+
+                match state.client.next_operation() {
+                    Some(operation) => Poll::Ready((records, operation)),
+                    None => Poll::Pending,
+                }
+            })
+            .await;
+
+        (Job::new(self, records), operation)
+    }
+
+    /// Discards what is in the store, if the Server doesn't have the Session.
+    ///
+    /// It must be done before [`ClientState::finish_connect`].
+    pub(crate) async fn reset(
+        &self,
+        connect: &ConnectBuilder<'_>,
+        connack: &ConnAck,
+    ) -> Result<(), MqttError> {
+        // There is no operation before the connection is accepted
+        let records = self.records.lock().await;
+        if !self.client(|client| client.start_reset(connect, connack))? {
+            return Ok(());
+        }
+
+        let mut job = Job::new(self, records);
+        let res = job.records().reset(session_id(connect)).await;
+
+        job.finish(|client| client.finish_reset(res))
+    }
+}
+
+/// The only operation in progress on the records of the store.
+///
+/// It's cancelled if it's dropped before it's finished.
+pub(crate) struct Job<'d, 'a, M: RawMutex, T: BoundedStore + 'a, const TX: usize> {
+    shared: &'d Shared<'a, M, T, TX>,
+    /// It's [`None`] when it's finished.
+    records: Option<RecordsGuard<'d, 'a, M, T>>,
+}
+
+impl<M: RawMutex, T: BoundedStore, const TX: usize> Drop for Job<'_, '_, M, T, TX> {
+    fn drop(&mut self) {
+        let Some(records) = self.records.take() else {
+            return;
+        };
+
+        // Before the state changes, so the others can start the next one
+        drop(records);
+        self.shared.client(ClientState::cancel_operation);
+    }
+}
+
+impl<'d, 'a, M, T, const TX: usize> Job<'d, 'a, M, T, TX>
+where
+    M: RawMutex,
+    T: BoundedStore,
+{
+    fn new(shared: &'d Shared<'a, M, T, TX>, records: RecordsGuard<'d, 'a, M, T>) -> Self {
+        Self {
+            shared,
+            records: Some(records),
+        }
+    }
+
+    fn records(&mut self) -> &mut T::Records<'a> {
+        self.records.as_mut().expect("the job is not finished")
+    }
+
+    /// Updates the state after the operation.
+    fn finish<R>(mut self, f: impl FnOnce(&mut Session<'a, T, TX>) -> R) -> R {
+        drop(self.records.take());
+
+        self.shared.client(f)
+    }
+
+    /// Does the operation, the connection is lost on error.
+    pub(crate) async fn run(mut self, operation: Operation) {
+        let shared = self.shared;
+        let records = self.records();
+
+        let res = match operation {
+            // The message is in the buffer of the records
+            Operation::Read(pkid) => records
+                .read(pkid, |publish| {
+                    shared.client(|client| client.add_read(pkid, publish))
+                })
+                .await
+                .flatten(),
+            Operation::WritePubRel { pkid, seq } => records.write_pubrel(pkid, seq).await,
+            Operation::Remove(pkid) => records.remove(pkid).await,
+            Operation::InsertReceived(pkid) => records.insert_received(pkid).await,
+            Operation::RemoveReceived(pkid) => records.remove_received(pkid).await,
+        };
+
+        // The socket is closed by the reader
+        self.finish(|client| client.finish_operation(operation, res));
+    }
+
+    /// Stores a PUBLISH, then adds it to the buffer.
+    async fn store(
+        mut self,
+        ToStore { pkid, seq, publish }: ToStore<'_>,
+    ) -> Result<Option<Position>, MqttError> {
+        let res = self.records().write(pkid, seq, publish).await;
+
+        self.finish(|client| client.finish_publish(publish, res))
     }
 }
 
@@ -449,10 +598,15 @@ where
         loop {
             let ready = self.shared.wait(|state| operation(&mut state.client));
 
-            let err = match select(ready, self.write()).await {
-                Either::First(res) => return res.map_err(Error::from),
-                Either::Second(Ok(())) => continue,
-                Either::Second(Err(err)) => err,
+            let err = match select3(ready, self.shared.operation(), self.write()).await {
+                Either3::First(res) => return res.map_err(Error::from),
+                Either3::Second((job, operation)) => {
+                    job.run(operation).await;
+
+                    continue;
+                }
+                Either3::Third(Ok(())) => continue,
+                Either3::Third(Err(err)) => err,
             };
 
             let res = after_failed_write(self.shared.client(&mut operation), err);
@@ -475,10 +629,31 @@ where
 
     /// Sends a PUBLISH, if it's dropped while waiting nothing is sent.
     pub(crate) async fn send_publish(self, publish: &PublishBuilder<'_>) -> Result<(), Error> {
+        let shared = self.shared;
         let mut added = None;
 
-        self.run(|client| client.poll_publish_sent(&mut added, publish, self.unavailable))
-            .await
+        let storing = self
+            .run(|client| {
+                // It's always free when the PUBLISH must be stored, since no other operation is in progress
+                let records = shared.records.try_lock().ok();
+
+                client
+                    .poll_publish_started(&mut added, publish, self.unavailable)
+                    .map_ok(|started| started.zip(records))
+            })
+            .await?;
+
+        let Some((to_store, records)) = storing else {
+            return Ok(());
+        };
+
+        let position = Job::new(shared, records).store(to_store).await?;
+        if let Some(position) = position {
+            // The packet is stored, so it's sent again if the connection is lost
+            let _: Result<(), Error> = self.run(|client| client.poll_written(position)).await;
+        }
+
+        Ok(())
     }
 
     /// Reserves a packet identifier, waiting for a free one only if it can be received.

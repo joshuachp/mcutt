@@ -16,7 +16,6 @@ Most applications should use the [`mcutt`][mcutt] crate instead of this one.
 - Traits to encode and decode the packets, and their errors
 - Lock-free circular buffer for the packets to send, that can be used without an allocator
 - Traits for the state shared by the halves of a client, and to open the connections
-- Slab to store values by index, with the `alloc` feature
 - `no_std`, without the default `std` feature
 
 See the [main README][support] for the supported versions of the protocol.

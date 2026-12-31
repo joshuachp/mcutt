@@ -217,9 +217,8 @@ impl TestClient {
     }
 
     /// Closes the connection without sending the DISCONNECT, returning the store.
-    #[must_use]
-    pub fn into_store(self) -> MemoryStore {
-        self.client.into_store()
+    pub async fn into_store(self) -> MemoryStore {
+        self.client.into_store().await
     }
 
     /// Closes the connection without sending the DISCONNECT.

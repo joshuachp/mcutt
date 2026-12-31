@@ -91,7 +91,7 @@ async fn resent_packets_are_in_flight() {
     let second = send_publish(&client, &[0x42; 100], qos1).await;
 
     let (_broker, mut client, mut peer) = connect_with_store(
-        client.into_store(),
+        client.into_store().await,
         // Also smaller than the packets
         builder().options(max_inflight(1).max_send_size(30)),
         true,
@@ -280,7 +280,7 @@ async fn writer_stops_waiting_when_closed() {
         drop(other);
 
         // It was not sent
-        let store = writer.into_store().unwrap();
+        let store = writer.into_store().await.unwrap();
         assert_eq!(store.state(pkid).unwrap(), Some(EntryState::Reserved));
     }
 }
@@ -294,9 +294,9 @@ async fn split_into_store() {
     let pkid = send_publish(&client, b"payload", qos1).await;
     let (reader, writer) = client.split();
 
-    assert!(writer.clone().into_store().is_none());
-    assert!(writer.into_store().is_none());
-    let store = reader.into_store().unwrap();
+    assert!(writer.clone().into_store().await.is_none());
+    assert!(writer.into_store().await.is_none());
+    let store = reader.into_store().await.unwrap();
     assert_eq!(unacked(&store), [pkid]);
 }
 

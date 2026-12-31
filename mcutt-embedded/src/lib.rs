@@ -178,13 +178,14 @@
 //! A PUBLISH is stored only when it's sent, so only the ones in flight are. While it waits for a connection, or since
 //! there are too many in flight, it's lost on a restart and [`Sender::publish`] doesn't return.
 //!
-//! The operations of the flash block the executor, see the documentation of the `FlashStore`.
+//! The other tasks run while the flash is written, if its driver is async. See the documentation of the `FlashStore`.
 //!
 //! # Feature flags
 //!
 //! - `embassy-net`: Enables the `TcpConnector`, for the TCP sockets of embassy-net.
 //! - `embedded-tls`: Enables the `TlsConnector`, for TLS over the `TcpConnector`.
-//! - `flash`: Enables the `FlashStore`, on the flashes that implement [embedded-storage](https://docs.rs/embedded-storage).
+//! - `flash`: Enables the `FlashStore`, on the flashes that implement [embedded-storage](https://docs.rs/embedded-storage)
+//!   or [embedded-storage-async](https://docs.rs/embedded-storage-async).
 //! - `log`: Logs with [log](https://docs.rs/log).
 //! - `defmt`: Logs with [defmt](https://docs.rs/defmt), and implements its `Format` for the types. It
 //!   also enables the one of embassy-net and embedded-tls, if they are used.
@@ -218,10 +219,11 @@ use mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_packets::v3::publish::{Publish, PublishAck};
 use mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
-use mcutt_session::client::{ClientState, Unavailable};
+use mcutt_session::client::{ClientState, Unavailable, publish_len};
 use mcutt_session::frame::{Frame, FrameBuffer};
 use mcutt_session::{Options, Session, State, closed_error};
-use mcutt_store::{EntryRef, Store};
+use mcutt_store::asynchronous::local::AsyncStore;
+use mcutt_store::{EntryRef, EntryState, Store};
 
 use self::builder::Config;
 use self::macros::impl_debug;
@@ -230,7 +232,7 @@ use self::shared::{Output, OutputMutex, Shared, Time, Turn, with_timeout};
 pub use self::builder::ClientBuilder;
 pub use self::error::{ConnectError, Error};
 #[cfg(feature = "flash")]
-pub use self::flash::{FlashError, FlashStore, flash_buffer_size};
+pub use self::flash::{BlockingFlash, FlashError, FlashRecords, FlashStore, flash_buffer_size};
 #[cfg(feature = "embassy-net")]
 pub use self::net::{TcpConnector, TcpError, TcpReader, TcpWriter};
 #[cfg(feature = "embedded-tls")]
@@ -243,6 +245,8 @@ pub use embassy_time;
 pub use embedded_io_async;
 #[cfg(feature = "flash")]
 pub use embedded_storage;
+#[cfg(feature = "flash")]
+pub use embedded_storage_async;
 #[cfg(feature = "embedded-tls")]
 pub use embedded_tls;
 pub use mcutt_core;
@@ -265,8 +269,8 @@ mod shared;
 #[cfg(feature = "embedded-tls")]
 mod tls;
 
-/// [`Store`] with a fixed size.
-pub trait BoundedStore: Store {
+/// [Store](AsyncStore) with a fixed size.
+pub trait BoundedStore: AsyncStore {
     /// Packet identifiers that can be in use at the same time.
     const SLOTS: u16;
 
@@ -363,8 +367,9 @@ where
                 ));
             }
 
-            check_stored(&store, &options)?;
-            Session::<_, T::Queue>::new(&mut store).check_session(&connect)?;
+            let (index, _) = store.parts();
+            check_stored(index, &options)?;
+            Session::<_, T::Queue>::new(index).check_session(&connect)?;
         }
 
         Ok(Self {
@@ -436,6 +441,18 @@ where
     T: Store,
 {
     store.unacked(|pkid| {
+        // The message is not in RAM
+        if let Some(slots) = store.slots() {
+            let slot = slots.slot(pkid);
+
+            return match slot.state {
+                Some(EntryState::PubAck | EntryState::PubRec) => {
+                    options.check_send_len(publish_len(slot.message_len))
+                }
+                _ => Ok(()),
+            };
+        }
+
         store.get(pkid, |entry| match entry {
             Some(EntryRef::Publish(publish)) => {
                 options.check_send_size::<Publish, _>(&publish.builder(pkid, true))
@@ -677,7 +694,7 @@ where
     /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again.
     ///
     /// See [`ClientBuilder::timeout`] for how long it can wait. It also waits for a future that is still
-    /// writing to the previous connection, so all of them must be polled or dropped.
+    /// writing to the previous connection or using the store, so all of them must be polled or dropped.
     ///
     /// # Errors
     ///
@@ -716,6 +733,12 @@ where
                 .map_err(ConnectError::Connector)?,
         }
 
+        // The one of the previous connection
+        match select(shared.disconnected(), shared.not_busy()).await {
+            Either::First(()) => return Err(closed_error().into()),
+            Either::Second(()) => {}
+        }
+
         guard.epoch = turn.start_connect(connect)?.epoch();
         self.buf.reset();
 
@@ -733,6 +756,7 @@ where
             return Err(ConnectError::Refused(connack.return_code()));
         }
 
+        shared.reset(connect, &connack).await?;
         shared
             .client(|client| client.finish_connect(guard.epoch, connect, &connack, Time::now()))?;
         guard.accepted = true;
@@ -908,8 +932,8 @@ where
     // socket, so the ping is sent even if there is always data to read. The deadline is after it,
     // since any data is an answer: it could have arrived while the application didn't call `recv` for a
     // while.
-    let event = select5(
-        shared.wait(|state| match state.client.status().ensure_open(epoch) {
+    let events = select5(
+        shared.wait(|state| match state.client.check_open(epoch) {
             Err(err) => Poll::Ready(Err(err)),
             Ok(()) if !is_reading && state.client.can_read() => Poll::Ready(Ok(())),
             Ok(()) => Poll::Pending,
@@ -923,8 +947,17 @@ where
             }
         },
         wait_until(deadline),
-    )
-    .await;
+    );
+
+    let event = match select(shared.operation(), events).await {
+        // Outside of the select, or the other events would cancel it
+        Either::First((job, operation)) => {
+            job.run(operation).await;
+
+            return Ok(0);
+        }
+        Either::Second(event) => event,
+    };
 
     match event {
         Either5::First(res) => res.map(|()| 0).map_err(Error::from),

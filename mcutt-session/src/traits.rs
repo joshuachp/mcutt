@@ -65,6 +65,8 @@ pub mod send {
     /// again with the same packet identifier without the DUP flag sends it only if it was not, otherwise
     /// it's an error.
     ///
+    /// With a store that has to wait, a PUBLISH that is being stored is still sent also if the future is dropped.
+    ///
     /// It's never sent partially: the bytes left are written by the next packet sent or by
     /// [`Receiver::recv`]. A `recv` that was already waiting writes them when it's woken up, for example
     /// by the keep alive. Dropping [`Sender::disconnect`] can also close the connection.
@@ -248,7 +250,9 @@ pub mod local {
     /// it's an error.
     ///
     /// It's never sent partially: the bytes left are written by the next packet sent or by
-    /// [`Receiver::recv`]. A `recv` that was already waiting writes them too. Dropping
+    /// [`Receiver::recv`]. A `recv` that was already waiting writes them too.
+    ///
+    /// With a store that has to wait, a PUBLISH that is being stored is not sent if the future is dropped. Dropping
     /// [`Sender::disconnect`] can also close the connection.
     #[expect(
         async_fn_in_trait,
@@ -380,6 +384,9 @@ pub mod local {
         ///
         /// This method is cancel safe. If the future is dropped before it completes, no packet is lost
         /// and the next call continues to read from the same point.
+        ///
+        /// It could also be using the store. That operation is then done again from the start by the next call, so
+        /// with a flash avoid dropping it often.
         async fn recv(&mut self) -> Result<Packet<'_>, Self::Error>;
     }
 }

@@ -5,11 +5,10 @@ use core::num::NonZero;
 use heapless::{String, Vec};
 use mcutt_core::bytes::{Error, ErrorKind};
 
-use crate::pkid::{index_from_pkid, pkid_from_index};
+use crate::asynchronous::{NoRecords, local};
+use crate::pkid::index_from_pkid;
+use crate::table::{MAX_CLIENT_ID, SlotTable, Table};
 use crate::{EntryRef, EntryState, PublishRef, Store, StoredQos};
-
-/// Longest client id that can be stored, in bytes.
-const MAX_CLIENT_ID: usize = 64;
 
 /// Message of a packet that has one.
 #[derive(Debug)]
@@ -66,17 +65,6 @@ impl<const TOPIC: usize, const PAYLOAD: usize> Message<TOPIC, PAYLOAD> {
     }
 }
 
-/// Space for a packet identifier, that is the index + 1.
-#[derive(Debug)]
-struct Slot<const TOPIC: usize, const PAYLOAD: usize> {
-    /// It's [`None`] if the identifier is not in use.
-    state: Option<EntryState>,
-    /// Position in the order the packets were sent.
-    seq: u64,
-    /// Used only by a PUBLISH, it's not cleared by the other states.
-    message: Message<TOPIC, PAYLOAD>,
-}
-
 /// Stores the packets without allocating, they are lost when it's dropped.
 ///
 /// The space for all the packets is part of the type:
@@ -105,10 +93,9 @@ pub struct HeaplessStore<
     const PAYLOAD: usize,
     const RECEIVED: usize,
 > {
-    slots: [Slot<TOPIC, PAYLOAD>; SLOTS],
-    next_seq: u64,
-    session: Option<String<MAX_CLIENT_ID>>,
-    received: Vec<NonZero<u16>, RECEIVED>,
+    table: SlotTable<SLOTS, RECEIVED>,
+    /// Message of each slot, used only by a PUBLISH. It's not cleared by the other states.
+    messages: [Message<TOPIC, PAYLOAD>; SLOTS],
 }
 
 impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVED: usize>
@@ -120,41 +107,10 @@ impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVE
     /// Creates an empty store.
     #[must_use]
     pub const fn new() -> Self {
-        const {
-            assert!(
-                SLOTS > 0 && SLOTS <= u16::MAX as usize,
-                "the slots must be between 1 and 65535"
-            );
-        }
-
         Self {
-            slots: [const {
-                Slot {
-                    state: None,
-                    seq: 0,
-                    message: Message::new(),
-                }
-            }; SLOTS],
-            next_seq: 0,
-            session: None,
-            received: Vec::new(),
+            table: SlotTable::new(),
+            messages: [const { Message::new() }; SLOTS],
         }
-    }
-
-    /// Returns the next position in the order.
-    fn next_seq(&mut self) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-
-        seq
-    }
-
-    fn slot(&self, pkid: NonZero<u16>) -> Option<&Slot<TOPIC, PAYLOAD>> {
-        self.slots.get(usize::from(index_from_pkid(pkid)))
-    }
-
-    fn slot_mut(&mut self, pkid: NonZero<u16>) -> Option<&mut Slot<TOPIC, PAYLOAD>> {
-        self.slots.get_mut(usize::from(index_from_pkid(pkid)))
     }
 }
 
@@ -166,46 +122,26 @@ impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVE
     }
 }
 
-/// Returns all the packet identifiers, in the order of the slots.
-fn pkids() -> impl Iterator<Item = NonZero<u16>> {
-    (0..u16::MAX).map(pkid_from_index)
-}
-
 impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVED: usize> Store
     for HeaplessStore<SLOTS, TOPIC, PAYLOAD, RECEIVED>
 {
     fn reserve(&mut self) -> Result<NonZero<u16>, Error> {
-        let seq = self.next_seq();
-
-        let (pkid, slot) = pkids()
-            .zip(&mut self.slots)
-            .find(|(_, slot)| slot.state.is_none())
-            .ok_or(Error::new(
-                ErrorKind::OutOfRange,
-                "no free packet identifier",
-            ))?;
-
-        slot.state = Some(EntryState::Reserved);
-        slot.seq = seq;
-
-        Ok(pkid)
+        self.table.reserve()
     }
 
     fn state(&self, pkid: NonZero<u16>) -> Result<Option<EntryState>, Error> {
-        Ok(self.slot(pkid).and_then(|slot| slot.state))
+        Ok(self.table.state(pkid))
     }
 
     fn get<F, R>(&self, pkid: NonZero<u16>, f: F) -> Result<R, Error>
     where
         F: FnOnce(Option<EntryRef<'_>>) -> R,
     {
-        let entry = self.slot(pkid).and_then(|slot| {
-            Some(match slot.state? {
-                EntryState::Reserved => EntryRef::Reserved,
-                EntryState::PubAck | EntryState::PubRec => EntryRef::Publish(slot.message.get()),
-                EntryState::PubComp => EntryRef::PubRel,
-                EntryState::SubAck => EntryRef::Subscribe,
-                EntryState::UnsubAck => EntryRef::Unsubscribe,
+        let entry = self.table.state(pkid).and_then(|state| {
+            EntryRef::without_message(state).or_else(|| {
+                let message = self.messages.get(usize::from(index_from_pkid(pkid)))?;
+
+                Some(EntryRef::Publish(message.get()))
             })
         });
 
@@ -213,27 +149,22 @@ impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVE
     }
 
     fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error> {
-        let seq = self.next_seq();
+        self.table.ensure_used(pkid)?;
 
-        let slot = self
-            .slot_mut(pkid)
-            .filter(|slot| slot.state.is_some())
-            .ok_or(Error::new(ErrorKind::Invalid, "packet identifier not used"))?;
-
-        if let EntryRef::Publish(publish) = &entry {
-            slot.message.set(publish)?;
+        if let EntryRef::Publish(publish) = &entry
+            && let Some(message) = self.messages.get_mut(usize::from(index_from_pkid(pkid)))
+        {
+            message.set(publish)?;
         }
 
-        slot.state = Some(entry.state());
-        slot.seq = seq;
+        self.table
+            .update(pkid, Some(entry.state()), entry.message_len());
 
         Ok(())
     }
 
     fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        if let Some(slot) = self.slot_mut(pkid) {
-            slot.state = None;
-        }
+        self.table.update(pkid, None, 0);
 
         Ok(())
     }
@@ -242,74 +173,63 @@ impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVE
     where
         F: FnMut(EntryState) -> bool,
     {
-        for slot in &mut self.slots {
-            slot.state = slot.state.filter(|state| f(*state));
-        }
+        self.table.retain(|_, state| f(state));
 
         Ok(())
     }
 
-    fn unacked<F>(&self, mut f: F) -> Result<(), Error>
+    fn unacked<F>(&self, f: F) -> Result<(), Error>
     where
         F: FnMut(NonZero<u16>) -> Result<(), Error>,
     {
-        let mut last = None;
-
-        // The slots are few, so they are not copied to sort them
-        while let Some((seq, pkid)) = pkids()
-            .zip(&self.slots)
-            .filter(|(_, slot)| slot.state.is_some_and(EntryState::is_unacked))
-            .map(|(pkid, slot)| (slot.seq, pkid))
-            .filter(|(seq, _)| last.is_none_or(|last| *seq > last))
-            .min()
-        {
-            f(pkid)?;
-            last = Some(seq);
-        }
-
-        Ok(())
+        self.table.unacked(f)
     }
 
     fn session<F, R>(&self, f: F) -> Result<R, Error>
     where
         F: FnOnce(Option<&str>) -> R,
     {
-        Ok(f(self.session.as_deref()))
+        Ok(f(self.table.session()))
     }
 
     fn set_session(&mut self, client_id: Option<&str>) -> Result<(), Error> {
-        self.session = client_id
-            .map(String::try_from)
-            .transpose()
-            .map_err(|_| Error::new(ErrorKind::NotEnoughSpace, "client id, for the store"))?;
-
-        Ok(())
+        self.table.set_session(client_id)
     }
 
     fn is_received(&self, pkid: NonZero<u16>) -> Result<bool, Error> {
-        Ok(self.received.contains(&pkid))
+        Ok(self.table.is_received(pkid))
     }
 
     fn insert_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        if self.received.contains(&pkid) {
-            return Ok(());
-        }
-
-        self.received
-            .push(pkid)
-            .map_err(|_| Error::new(ErrorKind::Store, "too many PUBLISH received with QoS 2"))
+        self.table.insert_received(pkid)
     }
 
     fn remove_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        self.received.retain(|received| *received != pkid);
+        self.table.remove_received(pkid);
 
         Ok(())
     }
 
     fn clear_received(&mut self) -> Result<(), Error> {
-        self.received.clear();
+        self.table.clear_received();
 
         Ok(())
+    }
+}
+
+/// It never waits.
+impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVED: usize>
+    local::AsyncStore for HeaplessStore<SLOTS, TOPIC, PAYLOAD, RECEIVED>
+{
+    type Index = Self;
+
+    type Records<'a>
+        = NoRecords
+    where
+        Self: 'a;
+
+    fn parts(&mut self) -> (&mut Self, NoRecords) {
+        (self, NoRecords)
     }
 }
 
