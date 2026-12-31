@@ -41,6 +41,7 @@ tasks:
       - task: cargo-msrv
       - task: cargo-no-std
       - task: cargo-miri
+      - task: cargo-loom
 
   ci-matrix:
     desc: "Print the CI matrix of the ci tasks that apply"
@@ -190,6 +191,11 @@ tasks:
     if: '[[ "$IS_CRATE" = "true" ]]'
     desc: "Check the unsafe code of the buffer with Miri"
     cmd: ./scripts/ci/miri.sh
+
+  cargo-loom:
+    if: '[[ "$IS_CRATE" = "true" ]]'
+    desc: "Check the orders of the threads that use the buffer with loom"
+    cmd: ./scripts/ci/loom.sh
 
   cargo-minimal-versions:
     desc: "Check if the minimal versions are correct"

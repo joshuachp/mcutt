@@ -46,17 +46,84 @@ use core::cell::UnsafeCell;
 use core::fmt::{self, Debug};
 use core::ops::Range;
 
-use portable_atomic::{AtomicUsize, Ordering};
-
 use crate::bytes::{Error, SliceWriter, WriteBytes};
+
+use self::access::Access;
+
+cfg_select! {
+    all(test, loom) => {
+        use loom::sync::atomic::{AtomicUsize, Ordering};
+    }
+    _ => {
+        use portable_atomic::{AtomicUsize, Ordering};
+    }
+}
 
 #[cfg(feature = "alloc")]
 cfg_select! {
+    all(test, loom) => {
+        use loom::sync::Arc;
+    }
     target_has_atomic = "ptr" => {
         use alloc::sync::Arc;
     }
     _ => {
         use portable_atomic_util::Arc;
+    }
+}
+
+#[cfg(not(all(test, loom)))]
+mod access {
+    use core::ops::Range;
+
+    /// Tells loom which bytes are accessed, it does nothing outside of its tests.
+    #[derive(Clone)]
+    pub(super) struct Access;
+
+    impl Access {
+        pub(super) const fn new(_capacity: usize) -> Self {
+            Self
+        }
+
+        #[inline]
+        pub(super) fn read(&self, _range: Range<usize>) {}
+
+        #[inline]
+        pub(super) fn write(&self, _range: Range<usize>) {}
+    }
+}
+
+#[cfg(all(test, loom))]
+mod access {
+    use core::ops::Range;
+
+    use loom::cell::UnsafeCell;
+
+    /// Tells loom which bytes are accessed, so it can check that they are synchronized.
+    ///
+    /// The cells of loom can't be borrowed as a slice, so there is an empty one for each byte.
+    #[derive(Clone)]
+    pub(super) struct Access(std::sync::Arc<[UnsafeCell<()>]>);
+
+    // SAFETY: the cells have no data, and loom runs only one thread at a time.
+    unsafe impl Send for Access {}
+
+    impl Access {
+        pub(super) fn new(capacity: usize) -> Self {
+            Self((0..capacity).map(|_| UnsafeCell::new(())).collect())
+        }
+
+        pub(super) fn read(&self, range: Range<usize>) {
+            for cell in &self.0[range] {
+                cell.with(|_| ());
+            }
+        }
+
+        pub(super) fn write(&self, range: Range<usize>) {
+            for cell in &self.0[range] {
+                cell.with_mut(|_| ());
+            }
+        }
     }
 }
 
@@ -131,6 +198,7 @@ pub struct BipBuffer<S> {
     ///
     /// Changed only by the producer.
     watermark: AtomicUsize,
+    access: Access,
     storage: S,
 }
 
@@ -138,19 +206,24 @@ pub struct BipBuffer<S> {
 // only the free ones and the consumer reads only the committed ones, see `free` and `committed`.
 unsafe impl<S> Sync for BipBuffer<S> where S: Storage + Send {}
 
+// The atomics of loom can't be created in a const
+#[cfg(not(all(test, loom)))]
 impl<const N: usize> ArrayBuffer<N> {
     /// Creates an empty buffer.
     #[must_use]
     pub const fn new() -> Self {
-        Self::with_storage(Array([const { UnsafeCell::new(0) }; N]))
+        Self::with_storage(Array([const { UnsafeCell::new(0) }; N]), N)
     }
+}
 
+impl<const N: usize> ArrayBuffer<N> {
     /// Returns the two ends, the bytes left by the previous ones can still be read.
     pub fn split(&mut self) -> (Producer<&Self>, Consumer<&Self>) {
         (Producer(self), Consumer(self))
     }
 }
 
+#[cfg(not(all(test, loom)))]
 impl<const N: usize> Default for ArrayBuffer<N> {
     fn default() -> Self {
         Self::new()
@@ -166,7 +239,7 @@ impl HeapBuffer {
         let cells = Box::<[UnsafeCell<u8>]>::new_zeroed_slice(capacity);
 
         // SAFETY: zero is a valid value for the bytes.
-        Self::with_storage(Heap(unsafe { cells.assume_init() }))
+        Self::with_storage(Heap(unsafe { cells.assume_init() }), capacity)
     }
 
     /// Returns the two ends, the buffer is freed when both are dropped.
@@ -179,11 +252,25 @@ impl HeapBuffer {
 }
 
 impl<S> BipBuffer<S> {
-    const fn with_storage(storage: S) -> Self {
+    #[cfg(not(all(test, loom)))]
+    const fn with_storage(storage: S, capacity: usize) -> Self {
         Self {
             read: AtomicUsize::new(0),
             write: AtomicUsize::new(0),
             watermark: AtomicUsize::new(0),
+            access: Access::new(capacity),
+            storage,
+        }
+    }
+
+    /// The same as the other one, but the functions of loom are not const.
+    #[cfg(all(test, loom))]
+    fn with_storage(storage: S, capacity: usize) -> Self {
+        Self {
+            read: AtomicUsize::new(0),
+            write: AtomicUsize::new(0),
+            watermark: AtomicUsize::new(0),
+            access: Access::new(capacity),
             storage,
         }
     }
@@ -314,6 +401,7 @@ where
             start,
             write: &buffer.write,
             watermark: &buffer.watermark,
+            access: buffer.access.clone(),
         })
     }
 
@@ -366,6 +454,7 @@ pub struct Grant<'a> {
     start: usize,
     write: &'a AtomicUsize,
     watermark: &'a AtomicUsize,
+    access: Access,
 }
 
 impl Grant<'_> {
@@ -400,6 +489,8 @@ impl Grant<'_> {
 impl WriteBytes for Grant<'_> {
     /// It's an error with [`ErrorKind::NotEnoughSpace`](crate::bytes::ErrorKind::NotEnoughSpace) if the bytes don't fit, and none is written.
     fn write_bytes(&mut self, bytes: &[u8], context: &'static str) -> Result<(), Error> {
+        self.access.write(self.start..self.start + self.len);
+
         // SAFETY: the bytes are inside the buffer and initialized. They are free, so the consumer doesn't
         // read them before the commit. The grant borrows the only producer, so there isn't another one.
         let space = unsafe { core::slice::from_raw_parts_mut(self.space, self.len) };
@@ -427,6 +518,7 @@ where
     pub fn read(&self) -> &[u8] {
         let buffer = self.0.buffer();
         let range = buffer.committed();
+        buffer.access.read(range.clone());
 
         // SAFETY: the bytes are inside the buffer and initialized. They are committed, so the producer
         // doesn't write them before they are released, which needs a mutable borrow of the only consumer.
@@ -438,6 +530,8 @@ where
         let buffer = self.0.buffer();
         let range = buffer.committed();
         let mut read = range.start + len.min(range.len());
+        // The slice returned by `read` could be used until now
+        buffer.access.read(range.start..read);
 
         // The bytes at the end are finished, so the producer can use that space immediately
         if buffer.write.load(Ordering::Acquire) < read
@@ -505,7 +599,10 @@ impl Debug for Grant<'_> {
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(all(test, loom, feature = "std"))]
+mod loom_tests;
+
+#[cfg(all(test, not(loom), feature = "std"))]
 mod tests {
     use std::collections::VecDeque;
     use std::vec::Vec;

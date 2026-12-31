@@ -40,3 +40,10 @@ portable-atomic-util = { workspace = true, default-features = false, optional = 
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
+
+# Only for the models of the buffer, see scripts/ci/loom.sh
+[target.'cfg(loom)'.dev-dependencies]
+loom = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
