@@ -20,8 +20,8 @@ use self::common::*;
 type Build = fn() -> Builder;
 
 /// Sends the CONNECT built by the closure and returns it decoded.
-fn capture_connect(build: Build) -> ConnectInfo {
-    timed(move || async move { connected(build()).await.3.connect() })
+async fn capture_connect(build: Build) -> ConnectInfo {
+    connected(build()).await.3.connect()
 }
 
 /// Expects the client to refuse the settings, so the CONNECT can't be sent.
@@ -58,46 +58,48 @@ fn with_keepalive(secs: u16) -> Builder {
 }
 
 /// [MQTT-3.1.0-1] The first packet sent from the Client to the Server MUST be a CONNECT.
-#[test]
-fn mqtt_3_1_0_1_publish_before_connect_is_rejected() {
-    timed(|| async {
-        let client = builder().store(MemoryStore::new()).build().unwrap();
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_0_1_publish_before_connect_is_rejected() {
+    let client = builder().store(MemoryStore::new()).build().unwrap();
 
-        let res = client.publish(PublishBuilder::new("a/b", b"payload")).await;
+    let res = client.publish(PublishBuilder::new("a/b", b"payload")).await;
 
-        assert_eq!(
-            res.unwrap_err().kind(),
-            ErrorKind::Invalid,
-            "PUBLISH before CONNECT must be rejected"
-        );
-    });
+    assert_eq!(
+        res.unwrap_err().kind(),
+        ErrorKind::Invalid,
+        "PUBLISH before CONNECT must be rejected"
+    );
 }
 
 /// [MQTT-3.1.0-1] The first packet sent from the Client to the Server MUST be a CONNECT.
-#[test]
-fn mqtt_3_1_0_1_subscribe_before_connect_is_rejected() {
-    timed(|| async {
-        let client = builder().store(MemoryStore::new()).build().unwrap();
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_0_1_subscribe_before_connect_is_rejected() {
+    let client = builder().store(MemoryStore::new()).build().unwrap();
 
-        let res = client
-            .subscribe(&[SubscribeFilter {
-                topic: "a/b",
-                qos: RequestedQos::AtMostOnce,
-            }])
-            .await;
+    let res = client
+        .subscribe(&[SubscribeFilter {
+            topic: "a/b",
+            qos: RequestedQos::AtMostOnce,
+        }])
+        .await;
 
-        assert_eq!(
-            res.unwrap_err().kind(),
-            ErrorKind::Invalid,
-            "SUBSCRIBE before CONNECT must be rejected"
-        );
-    });
+    assert_eq!(
+        res.unwrap_err().kind(),
+        ErrorKind::Invalid,
+        "SUBSCRIBE before CONNECT must be rejected"
+    );
 }
 
 /// [MQTT-3.1.0-1] The first packet sent from the Client to the Server MUST be a CONNECT.
-#[test]
-fn mqtt_3_1_0_1_first_packet_is_connect() {
-    let connect = capture_connect(clean);
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_0_1_first_packet_is_connect() {
+    let connect = capture_connect(clean).await;
 
     assert_eq!(connect.protocol_name, b"MQTT");
     assert_eq!(connect.protocol_level, 4);
@@ -105,7 +107,9 @@ fn mqtt_3_1_0_1_first_packet_is_connect() {
 
 /// [MQTT-3.1.2-3] The reserved flag in the CONNECT MUST be zero.
 #[rstest]
-fn mqtt_3_1_2_3_reserved_flag_is_zero(
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_3_reserved_flag_is_zero(
     #[values(
         builder,
         clean,
@@ -116,15 +120,17 @@ fn mqtt_3_1_2_3_reserved_flag_is_zero(
     )]
     build: Build,
 ) {
-    let connect = capture_connect(build);
+    let connect = capture_connect(build).await;
 
     assert_eq!(connect.flags & ConnectInfo::RESERVED, 0);
 }
 
 /// [MQTT-3.1.2-9] With Will Flag 1, the Will Topic and Will Message MUST be present.
-#[test]
-fn mqtt_3_1_2_9_will_fields_present() {
-    let connect = capture_connect(with_will);
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_9_will_fields_present() {
+    let connect = capture_connect(with_will).await;
 
     assert_ne!(connect.flags & ConnectInfo::WILL_FLAG, 0);
     assert_eq!(
@@ -140,8 +146,10 @@ fn mqtt_3_1_2_9_will_fields_present() {
 
 /// [MQTT-3.1.2-11] With Will Flag 0, Will QoS and Will Retain MUST be zero and no will fields.
 #[rstest]
-fn mqtt_3_1_2_11_no_will_no_fields(#[values(clean, with_username_password)] build: Build) {
-    let connect = capture_connect(build);
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_11_no_will_no_fields(#[values(clean, with_username_password)] build: Build) {
+    let connect = capture_connect(build).await;
 
     assert_eq!(
         connect.flags & (ConnectInfo::WILL_FLAG | ConnectInfo::WILL_QOS | ConnectInfo::WILL_RETAIN),
@@ -153,9 +161,11 @@ fn mqtt_3_1_2_11_no_will_no_fields(#[values(clean, with_username_password)] buil
 }
 
 /// [MQTT-3.1.2-13] With Will Flag 0, the Will QoS MUST be 0.
-#[test]
-fn mqtt_3_1_2_13_no_will_qos_zero() {
-    let connect = capture_connect(clean);
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_13_no_will_qos_zero() {
+    let connect = capture_connect(clean).await;
 
     assert_eq!(connect.flags & ConnectInfo::WILL_QOS, 0);
 }
@@ -165,50 +175,62 @@ fn mqtt_3_1_2_13_no_will_qos_zero() {
 #[case::qos0(Qos::AtMostOnce, 0)]
 #[case::qos1(Qos::AtLeastOnce, 1)]
 #[case::qos2(Qos::ExactlyOnce, 2)]
-fn mqtt_3_1_2_14_will_qos_is_valid(#[case] qos: Qos, #[case] exp: u8) {
-    let connect = timed(move || async move {
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_14_will_qos_is_valid(#[case] qos: Qos, #[case] exp: u8) {
+    let connect = {
         let b = clean();
         let b = b.will("will/topic", b"msg", qos, false);
 
         connected(b).await.3.connect()
-    });
+    };
 
     assert_eq!((connect.flags & ConnectInfo::WILL_QOS) >> 3, exp);
 }
 
 /// [MQTT-3.1.2-14] Setting the will twice MUST NOT combine the QoS bits into 3.
-#[test]
-fn mqtt_3_1_2_14_will_set_twice_is_not_qos3() {
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_14_will_set_twice_is_not_qos3() {
     let connect = capture_connect(|| {
         clean()
             .will("will/topic", b"msg", Qos::AtLeastOnce, false)
             .will("will/topic", b"msg", Qos::ExactlyOnce, false)
-    });
+    })
+    .await;
 
     assert_eq!((connect.flags & ConnectInfo::WILL_QOS) >> 3, 2);
 }
 
 /// [MQTT-3.1.2-15] With Will Flag 0, the Will Retain MUST be 0.
-#[test]
-fn mqtt_3_1_2_15_no_will_retain_zero() {
-    let connect = capture_connect(clean);
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_15_no_will_retain_zero() {
+    let connect = capture_connect(clean).await;
 
     assert_eq!(connect.flags & ConnectInfo::WILL_RETAIN, 0);
 }
 
 /// [MQTT-3.1.2-17] Setting the will again MUST NOT keep the Will Retain of the previous one.
-#[test]
-fn mqtt_3_1_2_17_will_set_twice_clears_retain() {
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_17_will_set_twice_clears_retain() {
     let connect =
-        capture_connect(|| with_will().will("will/topic", b"will message", Qos::AtMostOnce, false));
+        capture_connect(|| with_will().will("will/topic", b"will message", Qos::AtMostOnce, false))
+            .await;
 
     assert_eq!(connect.flags & ConnectInfo::WILL_RETAIN, 0);
 }
 
 /// [MQTT-3.1.2-18] With User Name Flag 0, a user name MUST NOT be present.
-#[test]
-fn mqtt_3_1_2_18_no_username_flag_no_username() {
-    let connect = capture_connect(clean);
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_18_no_username_flag_no_username() {
+    let connect = capture_connect(clean).await;
 
     assert_eq!(connect.flags & ConnectInfo::USERNAME, 0);
     assert_eq!(connect.username, None);
@@ -217,19 +239,23 @@ fn mqtt_3_1_2_18_no_username_flag_no_username() {
 
 /// [MQTT-3.1.2-19] With User Name Flag 1, a user name MUST be present.
 #[rstest]
-fn mqtt_3_1_2_19_username_flag_has_username(
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_19_username_flag_has_username(
     #[values(with_username, with_username_password)] build: Build,
 ) {
-    let connect = capture_connect(build);
+    let connect = capture_connect(build).await;
 
     assert_ne!(connect.flags & ConnectInfo::USERNAME, 0);
     assert_eq!(connect.username.as_deref(), Some(b"user".as_slice()));
 }
 
 /// [MQTT-3.1.2-20] With Password Flag 0, a password MUST NOT be present.
-#[test]
-fn mqtt_3_1_2_20_no_password_flag_no_password() {
-    let connect = capture_connect(with_username);
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_20_no_password_flag_no_password() {
+    let connect = capture_connect(with_username).await;
 
     assert_eq!(connect.flags & ConnectInfo::PASSWORD, 0);
     assert_eq!(connect.password, None);
@@ -237,9 +263,11 @@ fn mqtt_3_1_2_20_no_password_flag_no_password() {
 }
 
 /// [MQTT-3.1.2-21] With Password Flag 1, a password MUST be present.
-#[test]
-fn mqtt_3_1_2_21_password_flag_has_password() {
-    let connect = capture_connect(with_username_password);
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_21_password_flag_has_password() {
+    let connect = capture_connect(with_username_password).await;
 
     assert_ne!(connect.flags & ConnectInfo::PASSWORD, 0);
     assert_eq!(connect.password.as_deref(), Some(b"secret".as_slice()));
@@ -248,7 +276,9 @@ fn mqtt_3_1_2_21_password_flag_has_password() {
 
 /// [MQTT-3.1.2-22] With User Name Flag 0, the Password Flag MUST be 0.
 #[rstest]
-fn mqtt_3_1_2_22_password_requires_username(
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_22_password_requires_username(
     #[values(
         builder,
         clean,
@@ -259,7 +289,7 @@ fn mqtt_3_1_2_22_password_requires_username(
     )]
     build: Build,
 ) {
-    let connect = capture_connect(build);
+    let connect = capture_connect(build).await;
 
     if connect.flags & ConnectInfo::USERNAME == 0 {
         assert_eq!(
@@ -272,87 +302,89 @@ fn mqtt_3_1_2_22_password_requires_username(
 
 /// [MQTT-3.1.2-23] In the absence of other packets, the Client MUST send a PINGREQ within the
 /// Keep Alive.
-#[test]
-fn mqtt_3_1_2_23_pingreq_within_keep_alive() {
-    timed(|| async {
-        let (_broker, mut client, mut peer, _) = connected(with_keepalive(1)).await;
-        let start = Instant::now();
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_23_pingreq_within_keep_alive() {
+    let (_broker, mut client, mut peer, _) = connected(with_keepalive(1)).await;
+    let start = Instant::now();
 
-        tokio::spawn(async move { while client.recv().await.is_ok() {} });
+    tokio::spawn(async move { while client.recv().await.is_ok() {} });
 
-        let pkt = peer.next_packet_raw(Duration::from_millis(1500));
-        let elapsed = start.elapsed();
+    let pkt = peer.next_packet_raw(Duration::from_millis(1500)).await;
+    let elapsed = start.elapsed();
 
-        peer.shutdown();
+    peer.shutdown();
 
-        let pkt = pkt.expect("no PINGREQ within the 1s keep alive");
-        assert_eq!(pkt.header, 0xC0);
-        assert!(
-            elapsed <= Duration::from_millis(1250),
-            "PINGREQ sent after {elapsed:?}, keep alive is 1s"
-        );
-    });
+    let pkt = pkt.expect("no PINGREQ within the 1s keep alive");
+    assert_eq!(pkt.header, 0xC0);
+    assert!(
+        elapsed <= Duration::from_millis(1250),
+        "PINGREQ sent after {elapsed:?}, keep alive is 1s"
+    );
 }
 
 /// [MQTT-3.1.2-23] The Client MUST keep sending PINGREQ so the interval never exceeds the Keep
 /// Alive.
-#[test]
-fn mqtt_3_1_2_23_pingreq_repeated_within_keep_alive() {
-    timed(|| async {
-        let (_broker, mut client, mut peer, _) = connected(with_keepalive(1)).await;
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_23_pingreq_repeated_within_keep_alive() {
+    let (_broker, mut client, mut peer, _) = connected(with_keepalive(1)).await;
 
-        tokio::spawn(async move { while client.recv().await.is_ok() {} });
+    tokio::spawn(async move { while client.recv().await.is_ok() {} });
 
-        let mut last = Instant::now();
-        for i in 0..3 {
-            let pkt = peer.next_packet_raw(Duration::from_millis(1500));
-            let elapsed = last.elapsed();
-            last = Instant::now();
+    let mut last = Instant::now();
+    for i in 0..3 {
+        let pkt = peer.next_packet_raw(Duration::from_millis(1500)).await;
+        let elapsed = last.elapsed();
+        last = Instant::now();
 
-            let Some(pkt) = pkt else {
-                peer.shutdown();
-                panic!("no PINGREQ number {i} within the 1s keep alive");
-            };
+        let Some(pkt) = pkt else {
+            peer.shutdown();
+            panic!("no PINGREQ number {i} within the 1s keep alive");
+        };
 
-            assert_eq!(pkt.header, 0xC0);
-            assert!(
-                elapsed <= Duration::from_millis(1250),
-                "PINGREQ {i} sent after {elapsed:?}, keep alive is 1s"
-            );
-            // Otherwise the connection is dead
-            peer.send(&pingresp());
-        }
+        assert_eq!(pkt.header, 0xC0);
+        assert!(
+            elapsed <= Duration::from_millis(1250),
+            "PINGREQ {i} sent after {elapsed:?}, keep alive is 1s"
+        );
+        // Otherwise the connection is dead
+        peer.send(&pingresp()).await;
+    }
 
-        peer.shutdown();
-    });
+    peer.shutdown();
 }
 
 /// [MQTT-3.1.2-23] The Client MUST send the PINGREQ even if it's always receiving packets.
-#[test]
-fn mqtt_3_1_2_23_pingreq_while_receiving() {
-    timed(|| async {
-        let (_broker, mut client, mut peer, _) = connected(with_keepalive(1)).await;
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_2_23_pingreq_while_receiving() {
+    let (_broker, mut client, mut peer, _) = connected(with_keepalive(1)).await;
 
-        tokio::spawn(async move { while client.recv().await.is_ok() {} });
+    tokio::spawn(async move { while client.recv().await.is_ok() {} });
 
-        peer.send_repeatedly(
-            publish_qos0("a/b", b"payload").repeat(16),
-            Duration::from_millis(1),
-        );
-        let pkt = peer.next_packet_raw(Duration::from_millis(1250));
+    peer.send_repeatedly(
+        publish_qos0("a/b", b"payload").repeat(16),
+        Duration::from_millis(1),
+    );
+    let pkt = peer.next_packet_raw(Duration::from_millis(1250)).await;
 
-        peer.shutdown();
+    peer.shutdown();
 
-        let pkt = pkt.expect("no PINGREQ within the 1s keep alive");
-        assert_eq!(pkt.header, 0xC0);
-    });
+    let pkt = pkt.expect("no PINGREQ within the 1s keep alive");
+    assert_eq!(pkt.header, 0xC0);
 }
 
 /// [MQTT-3.1.3-1] The payload fields MUST appear in the order Client Identifier, Will Topic,
 /// Will Message, User Name, Password.
-#[test]
-fn mqtt_3_1_3_1_payload_field_order() {
-    let connect = timed(|| async { connected(with_all()).await.3 });
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_3_1_payload_field_order() {
+    let connect = connected(with_all()).await.3;
     let mut c = connect.cursor();
     // Variable header
     c.take(10);
@@ -366,17 +398,21 @@ fn mqtt_3_1_3_1_payload_field_order() {
 }
 
 /// [MQTT-3.1.3-3] The ClientId MUST be present and MUST be the first field of the payload.
-#[test]
-fn mqtt_3_1_3_3_client_id_first_field() {
-    let connect = capture_connect(with_all);
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_3_3_client_id_first_field() {
+    let connect = capture_connect(with_all).await;
 
     assert_eq!(connect.client_id, b"mcutt-test");
 }
 
 /// [MQTT-3.1.3-3] An empty ClientId MUST still be present as a zero length string.
-#[test]
-fn mqtt_3_1_3_3_empty_client_id_present() {
-    let connect = timed(|| async { connected(builder_for("").clean_session()).await.3 });
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_3_3_empty_client_id_present() {
+    let connect = connected(builder_for("").clean_session()).await.3;
     // 10 bytes of variable header, then the ClientId length
     assert_eq!(&connect.body[10..], &[0x00, 0x00]);
 }
@@ -394,11 +430,13 @@ fn mqtt_3_1_3_4_client_id_null_char_rejected_with_clean_session() {
 }
 
 /// [MQTT-3.1.3-7] With a zero-byte ClientId the Client MUST set CleanSession to 1.
-#[test]
-fn mqtt_3_1_3_7_empty_client_id_needs_a_clean_session() {
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn mqtt_3_1_3_7_empty_client_id_needs_a_clean_session() {
     assert_connect_rejected(|| builder_for(""));
 
-    let connect = capture_connect(|| builder_for("").clean_session());
+    let connect = capture_connect(|| builder_for("").clean_session()).await;
 
     assert!(connect.client_id.is_empty());
     assert_ne!(connect.flags & ConnectInfo::CLEAN_SESSION, 0);

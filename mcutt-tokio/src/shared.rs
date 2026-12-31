@@ -1,335 +1,421 @@
-//! State shared by the halves of a connection.
+//! State shared by the halves of a client.
 //!
-//! The packets are encoded in a queue without awaiting, and then written to the socket. If a future
-//! is dropped while it's writing, the bytes left stay in the queue and are written before the next
-//! packet.
+//! The [`ClientState`] decides what to send and when to wait. Here there is only what depends on tokio: the
+//! lock with the tasks to wake up, and the writes to the socket.
+//!
+//! Only one task at a time writes to the socket, the one that has the [`Turn`]. The state is not locked in the
+//! meantime, so the other ones can add their packets to the buffer and it writes them too. There is no await
+//! during a turn, and every task that is waiting is woken up after it. So none of them depends on a future
+//! that could not be polled anymore.
 
+use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZero;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 
-use mcutt_core::bytes::{Encode, Error, ErrorKind};
-use mcutt_core::logging::{debug, info, trace, warn};
-use mcutt_packets::v3::connect::Connect;
-use mcutt_packets::v3::connect::ack::ConnAck;
+use mcutt_core::bip_buffer::{Consumer, HeapBuffer};
+use mcutt_core::bytes::Error;
+use mcutt_core::logging::{debug, warn};
+use mcutt_core::shared::{AsyncWait, Lock, Watched};
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
-use mcutt_packets::v3::disconnect::Disconnect;
-use mcutt_packets::v3::ping::PingReq;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_packets::v3::publish::{Publish, Response};
-use mcutt_session::{
-    AllocSession as Session, Liveness, Options, Resend, State, Status, closed_error, write_chunk,
+use mcutt_session::client::{
+    ClientState, MAX_WRITES, Position, Unavailable, Written, after_failed_write,
 };
+use mcutt_session::{Options, State, Status, write_chunk};
 use mcutt_store::Store;
-use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::Instant;
 
-use crate::stream::{Stream, Written};
+use crate::stream::Stream;
 
-/// Capacity of the queue that is kept after all the bytes are written.
-const KEEP_CAPACITY: usize = 64 * 1024;
+type Buffer = Arc<HeapBuffer>;
 
-/// Encoded packets to write to the socket.
-#[derive(Debug, Default)]
-pub(crate) struct Queue {
-    buf: Vec<u8>,
-    /// Bytes of the buffer already written.
-    written: usize,
-    /// Bytes of the responses added since the queue was last empty.
-    responses: usize,
-    /// The last packet is in the queue.
-    finished: bool,
-}
+type Client<T> = ClientState<T, VecDeque<NonZero<u16>>, Instant, Buffer>;
 
-impl Queue {
-    /// Encodes a packet, the queue is not changed if it's not valid.
-    ///
-    /// The packet is ignored after the last one, since the connection is being closed.
-    pub(crate) fn push<P, V>(&mut self, value: &V) -> Result<(), Error>
-    where
-        P: Encode<V>,
-        V: ?Sized,
-    {
-        if self.finished {
-            return Ok(());
-        }
+/// Result of a write, with the socket if it's full.
+type WriteResult = Result<Option<Arc<Stream>>, Error>;
 
-        let len = self.buf.len();
-
-        P::write(&mut self.buf, value)
-            .map(drop)
-            .inspect_err(|_| self.buf.truncate(len))
-    }
-
-    /// Encodes the response to a received packet.
-    fn respond(&mut self, response: Response) -> Result<(), Error> {
-        let len = self.buf.len();
-
-        self.push::<Response, _>(&response)?;
-        self.responses += self.buf.len() - len;
-
-        debug!("sending response {:?}", response);
-
-        Ok(())
-    }
-
-    /// Ignores all the packets after this call.
-    pub(crate) fn finish(&mut self) {
-        self.finished = true;
-    }
-
-    /// Returns the number of bytes to write.
-    pub(crate) fn unwritten(&self) -> usize {
-        self.buf.len() - self.written
-    }
-
-    /// Returns the bytes of the responses that could still have to be written.
-    ///
-    /// The packets sent by the application are not included: they are already limited by waiting
-    /// for each one to be written, and must not stop the reader.
-    pub(crate) fn responses(&self) -> usize {
-        self.responses
-    }
-
-    /// Marks the bytes as written, releasing the space.
-    fn advance(&mut self, written: usize) {
-        self.written += written;
-
-        if self.unwritten() == 0 {
-            self.buf.clear();
-            self.buf.shrink_to(KEEP_CAPACITY);
-            self.written = 0;
-            self.responses = 0;
-        } else if self.written > self.unwritten() {
-            // Less bytes are moved than the ones written, so the cost is amortized
-            self.buf.drain(..self.written);
-            self.written = 0;
-        }
-    }
-}
-
-/// State to send the packets.
+/// State of the client, with what is needed to write to the socket.
 #[derive(Debug)]
 pub(crate) struct Output<T> {
-    /// Replaced together with the queue, so the bytes are never written to another connection.
+    pub(crate) client: Client<T>,
+    /// It's [`None`] while a task is writing.
+    consumer: Option<Consumer<Buffer>>,
+    /// Replaced together with the bytes in the buffer, so they are never written to another connection.
     ///
     /// It's empty until the first connection.
     stream: Option<Arc<Stream>>,
-    pub(crate) queue: Queue,
-    pub(crate) session: Session<T>,
-    /// A packet was sent since the last keep alive tick.
-    sent: bool,
-    /// The socket was full on the last write.
-    blocked: bool,
-    /// Detects a dead connection. It's [`None`] before the CONNACK, or if the keep alive is disabled.
-    liveness: Option<Liveness<Instant>>,
 }
 
-impl<T> Output<T> {
-    /// Shuts down the socket, waking up the tasks waiting on it.
-    fn shutdown(&self) {
-        if let Some(stream) = &self.stream
-            && let Err(error) = stream.shutdown()
-        {
-            // The connection could already be closed by the peer
-            debug!("couldn't shutdown the socket: {}", error);
-        }
+impl<T> Watched for Output<T> {
+    fn take_changed(&mut self) -> bool {
+        self.client.take_changed()
+    }
+}
+
+/// What the reader is waiting for, except for the socket.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Interest {
+    /// The connection, it's always woken up when it's closed.
+    pub(crate) epoch: u64,
+    /// Some bytes were left in the buffer, and no one is writing them.
+    pub(crate) output: bool,
+    /// There is space for another response.
+    pub(crate) space: bool,
+}
+
+impl Interest {
+    fn is_ready<T>(self, output: &Output<T>) -> bool {
+        output.client.status().ensure_open(self.epoch).is_err()
+            || (self.output && output.consumer.is_some() && output.client.has_output())
+            || (self.space && output.client.can_read())
+    }
+}
+
+/// Tasks to wake up when the state changes.
+///
+/// The wakers removed must be dropped after unlocking the state. One could be the last reference to a task, and
+/// its futures lock the state when they are dropped.
+#[derive(Debug, Default)]
+struct Waiting {
+    /// One for each future, removed when it's dropped.
+    tasks: BTreeMap<u64, Waker>,
+    /// Key of the next future.
+    next: u64,
+    /// Apart from the others, to not wake it up every time that a packet is sent.
+    reader: Option<(Interest, Waker)>,
+}
+
+impl Waiting {
+    /// Registers the task of a future until the next change, returning the waker that it replaces.
+    fn register(&mut self, key: &mut Option<u64>, waker: &Waker) -> Option<Waker> {
+        let key = *key.get_or_insert_with(|| {
+            let key = self.next;
+            self.next += 1;
+
+            key
+        });
+
+        self.tasks.insert(key, waker.clone())
     }
 
-    /// Returns whether all the bytes were written to the socket.
-    pub(crate) fn is_written(&self) -> bool {
-        self.queue.unwritten() == 0
-            && !self
-                .stream
-                .as_ref()
-                .is_some_and(|stream| stream.has_pending())
+    /// Forgets the task of a future, it does nothing if it was already woken up.
+    fn remove(&mut self, key: &mut Option<u64>) -> Option<Waker> {
+        key.take().and_then(|key| self.tasks.remove(&key))
     }
+}
 
-    /// Encodes the next packet of the previous connection to send again, if the queue is empty.
-    ///
-    /// They are encoded one at a time, to not copy all the packets stored in memory.
-    fn fill(&mut self) -> Result<(), Error>
-    where
-        T: Store,
-    {
-        let Self { queue, session, .. } = self;
+#[derive(Debug)]
+struct Locked<T> {
+    output: Output<T>,
+    waiting: Waiting,
+}
 
-        while queue.unwritten() == 0
-            && session.resend(|packet| match packet {
-                Resend::Publish(publish) => queue.push::<Publish, _>(&publish),
-                Resend::PubRel(response) => queue.push::<Response, _>(&response),
-            })?
-        {}
+/// Guard of the state, it wakes up the tasks when it's dropped.
+struct Guard<'a, T> {
+    /// It's [`None`] only while it's dropped.
+    locked: Option<MutexGuard<'a, Locked<T>>>,
+    /// The thread was already panicking, for example if it's dropping the client.
+    panicking: bool,
+}
 
-        Ok(())
+impl<T> Deref for Guard<'_, T> {
+    type Target = Locked<T>;
+
+    fn deref(&self) -> &Locked<T> {
+        self.locked.as_ref().expect("the guard is not dropped")
     }
+}
 
-    /// Encodes the response to a received packet, if any.
-    pub(crate) fn respond(&mut self, response: Option<Response>) -> Result<(), Error> {
-        response.map_or(Ok(()), |response| self.queue.respond(response))
+impl<T> DerefMut for Guard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Locked<T> {
+        self.locked.as_mut().expect("the guard is not dropped")
     }
+}
 
-    /// The Server is alive, see [`Liveness::progress`].
-    pub(crate) fn progress(&mut self) {
-        if let Some(liveness) = &mut self.liveness {
-            liveness.progress();
-        }
-    }
-
-    /// Returns when the connection is dead, see [`Liveness::deadline`].
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.liveness.as_ref().and_then(Liveness::deadline)
-    }
-
-    /// Encodes a PINGREQ if it's needed after a tick of the keep alive.
-    pub(crate) fn tick(&mut self) -> Result<(), Error> {
-        let written = self.is_written();
-
-        let Some(liveness) = &mut self.liveness else {
-            return Ok(());
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {
+        let Some(mut locked) = self.locked.take() else {
+            return;
         };
 
-        if !liveness.tick(std::mem::take(&mut self.sent)) {
-            trace!("PINGREQ not needed");
-
-            return Ok(());
+        if !self.panicking && std::thread::panicking() {
+            locked.output.client.poison();
+        }
+        if !locked.output.take_changed() {
+            return;
         }
 
-        // Otherwise there are already bytes to write. The Server must read them, or the connection is
-        // dead like without an answer.
-        if written {
-            debug!("sending PINGREQ");
+        let Locked { output, waiting } = &mut *locked;
+        let reader = waiting
+            .reader
+            .take_if(|(interest, _)| interest.is_ready(output));
+        let tasks = std::mem::take(&mut waiting.tasks);
 
-            self.queue.push::<PingReq, _>(&())?;
+        // The tasks could be polled immediately by other threads
+        drop(locked);
+
+        if let Some((_, waker)) = reader {
+            waker.wake();
         }
-
-        liveness.pinged(Instant::now());
-
-        Ok(())
+        tasks.into_values().for_each(Waker::wake);
     }
 }
 
-/// State shared by the halves of a connection.
+/// State shared by the halves of a client.
 #[derive(Debug)]
 pub(crate) struct Shared<T> {
-    /// Changed only while the output is locked.
-    status: watch::Sender<Status>,
-    /// Held while sending, so a packet is encoded only after the previous one was written.
-    ///
-    /// The responses sent by the reader don't wait for it.
-    sending: tokio::sync::Mutex<()>,
-    output: Mutex<Output<T>>,
-    pub(crate) options: Options,
-    /// Slots for the PUBLISH in flight, they are added by the reader.
-    pub(crate) inflight: Semaphore,
-    /// Closed when the reader is dropped, no slot can be freed after it.
-    reader: watch::Receiver<()>,
+    /// Never locked while writing to the socket, or waiting for it.
+    locked: Mutex<Locked<T>>,
+}
+
+impl<T> Lock for Shared<T> {
+    type State = Output<T>;
+
+    fn with<R>(&self, f: impl FnOnce(&mut Output<T>) -> R) -> R {
+        f(&mut self.lock().output)
+    }
+}
+
+impl<T> AsyncWait for Shared<T> {
+    type Key = Option<u64>;
+
+    fn poll_wait<R>(
+        &self,
+        cx: &mut Context<'_>,
+        key: &mut Option<u64>,
+        mut f: impl FnMut(&mut Output<T>) -> Poll<R>,
+    ) -> Poll<R> {
+        let mut guard = self.lock();
+
+        let res = f(&mut guard.output);
+        let old = if res.is_pending() {
+            guard.waiting.register(key, cx.waker())
+        } else {
+            guard.waiting.remove(key)
+        };
+
+        drop(guard);
+        drop(old);
+
+        res
+    }
+
+    fn cancel(&self, key: &mut Option<u64>) {
+        if key.is_none() {
+            return;
+        }
+
+        let old = self.lock().waiting.remove(key);
+        drop(old);
+    }
 }
 
 impl<T> Shared<T> {
-    pub(crate) fn new(session: Session<T>, options: Options, reader: watch::Receiver<()>) -> Self {
-        Self {
-            status: watch::Sender::new(Status::new()),
-            sending: tokio::sync::Mutex::new(()),
-            output: Mutex::new(Output {
-                stream: None,
-                queue: Queue::default(),
-                session,
-                sent: false,
-                blocked: false,
-                liveness: None,
-            }),
-            options,
-            inflight: Semaphore::new(options.get_max_inflight().get().into()),
-            reader,
+    fn lock(&self) -> Guard<'_, T> {
+        let locked = self.locked.lock().unwrap_or_else(|err| {
+            let mut locked = err.into_inner();
+            // It can still be closed, but the other operations fail
+            locked.output.client.poison();
+
+            locked
+        });
+
+        Guard {
+            locked: Some(locked),
+            panicking: std::thread::panicking(),
         }
     }
 
-    pub(crate) fn into_store(self) -> T
-    where
-        T: Store,
-    {
-        self.output
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
-            .session
-            .into_store()
-    }
-
     pub(crate) fn status(&self) -> Status {
-        *self.status.borrow()
+        self.with(|output| output.client.status())
     }
 
     pub(crate) fn state(&self) -> State {
         self.status().state()
     }
 
-    /// Waits for the state to change.
-    async fn wait_for(&self, f: impl FnMut(&Status) -> bool) {
-        // The sender is not dropped while borrowed, so it can't fail
-        let _ = self.status.subscribe().wait_for(f).await;
-    }
-
-    /// Waits until the Network Connection is closed, or replaced by a new one.
-    pub(crate) async fn closed(&self, epoch: u64) {
-        self.wait_for(|status| status.ensure_open(epoch).is_err())
-            .await;
-    }
-
     /// Waits until the application closes the connection.
     pub(crate) async fn disconnected(&self) {
-        self.wait_for(|status| status.state() == State::Closed)
-            .await;
+        self.wait(|output| match output.client.state() {
+            State::Closed => Poll::Ready(()),
+            _ => Poll::Pending,
+        })
+        .await;
     }
 
-    /// Sets the result of a transition, the output must be locked since before it.
-    fn set_status(&self, status: Status) {
-        self.status.send_replace(status);
-    }
+    /// Waits for a change that the reader is interested in. There is only one reader.
+    pub(crate) async fn changed(&self, interest: Interest) {
+        std::future::poll_fn(|cx| {
+            let mut guard = self.lock();
 
-    pub(crate) fn output(&self) -> Result<MutexGuard<'_, Output<T>>, Error> {
-        self.output
-            .lock()
-            .map_err(|_| Error::new(ErrorKind::Invalid, "connection state poisoned"))
-    }
+            if interest.is_ready(&guard.output) {
+                return Poll::Ready(());
+            }
 
-    /// Locks the output to close the connection, even if a task panicked.
-    fn lock_to_close(&self) -> MutexGuard<'_, Output<T>> {
-        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+            let old = guard.waiting.reader.replace((interest, cx.waker().clone()));
+
+            drop(guard);
+            drop(old);
+
+            Poll::Pending
+        })
+        .await;
     }
 
     /// Closes the Network Connection, waking up the tasks waiting on it.
     ///
     /// No other packet can be sent after this call, and the client can't reconnect.
     pub(crate) fn close(&self) {
-        self.close_locked(&self.lock_to_close());
-    }
+        let stream = self.with(|output| {
+            output.client.close();
 
-    fn close_locked(&self, output: &Output<T>) {
-        let Some(status) = self.status().close() else {
-            return;
-        };
+            output.stream.clone()
+        });
 
-        self.set_status(status);
-        output.shutdown();
-
-        info!("connection closed");
+        shutdown(stream.as_deref());
     }
 
     /// Closes the Network Connection after an error, the client can reconnect.
     ///
     /// It does nothing if it's already closed, or replaced by a new one.
     pub(crate) fn lose(&self, epoch: u64) {
-        self.lose_locked(&self.lock_to_close(), epoch);
+        let stream = self.with(|output| {
+            output
+                .client
+                .lose(epoch)
+                .then(|| output.stream.clone())
+                .flatten()
+        });
+
+        shutdown(stream.as_deref());
     }
 
-    fn lose_locked(&self, output: &Output<T>, epoch: u64) {
-        let Some(status) = self.status().lose(epoch) else {
+    /// No packet can be received anymore, see [`ClientState::drop_reader`].
+    pub(crate) fn drop_reader(&self) {
+        self.with(|output| output.client.drop_reader());
+    }
+
+    /// Starts to write, if there is something to write and no other task is doing it.
+    ///
+    /// The turn locks the state when it's dropped, so it must be returned by the closure.
+    fn start_turn<'a>(&'a self, output: &mut Output<T>) -> Option<Turn<'a, T>> {
+        if !output.client.has_output() {
+            return None;
+        }
+
+        let stream = Arc::clone(output.stream.as_ref()?);
+        let consumer = output.consumer.take()?;
+
+        Some(Turn {
+            shared: self,
+            consumer: Some(consumer),
+            stream,
+            epoch: output.client.status().epoch(),
+        })
+    }
+}
+
+/// Shuts down the socket, waking up the tasks waiting on it.
+fn shutdown(stream: Option<&Stream>) {
+    if let Some(Err(error)) = stream.map(Stream::shutdown) {
+        // The connection could already be closed by the peer
+        debug!("couldn't shutdown the socket: {}", error);
+    }
+}
+
+/// The only task that can write to the socket, until it's dropped.
+struct Turn<'a, T> {
+    shared: &'a Shared<T>,
+    /// Returned at the end of the turn.
+    consumer: Option<Consumer<Buffer>>,
+    stream: Arc<Stream>,
+    epoch: u64,
+}
+
+impl<T> Turn<'_, T>
+where
+    T: Store,
+{
+    /// Writes the buffer without waiting.
+    ///
+    /// Returns the socket if it's full. Otherwise everything was written, or it's the turn of another task.
+    ///
+    /// The connection is lost on error, since a packet could be partially written.
+    fn write(mut self) -> WriteResult {
+        for left in (0..MAX_WRITES).rev() {
+            let Some(consumer) = &self.consumer else {
+                break;
+            };
+
+            let written = match self.stream.try_write(write_chunk(consumer.read())) {
+                Ok(written) => written,
+                Err(error) => return Err(self.fail(Error::from_io(&error, "while writing"))),
+            };
+
+            if let Err(err) = self.end_write(written, left == 0) {
+                return Err(self.fail(err));
+            }
+
+            if written.blocked {
+                return Ok(Some(Arc::clone(&self.stream)));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Updates the state after a write, the turn is ended if there is nothing else to do.
+    fn end_write(&mut self, written: Written, last: bool) -> Result<(), Error> {
+        let Self {
+            shared, consumer, ..
+        } = self;
+
+        shared.with(|output| {
+            let Some(current) = consumer else {
+                return Ok(());
+            };
+
+            let has_more = output.client.advance(current, written)?;
+
+            // With the same lock, or a packet added in the meantime could be left in the buffer
+            if last || !has_more {
+                output.consumer = consumer.take();
+                output.client.finish_write();
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Closes the connection after an error, if it's still open.
+    fn fail(self, err: Error) -> Error {
+        // It's the reason of the error
+        if let Err(closed) = self.shared.status().ensure_open(self.epoch) {
+            return closed;
+        }
+
+        warn!("closing the connection on error: {}", err);
+
+        // The turn is dropped
+        err
+    }
+}
+
+impl<T> Drop for Turn<'_, T> {
+    fn drop(&mut self) {
+        // There was an error or a panic, and the other tasks would wait forever
+        let Some(consumer) = self.consumer.take() else {
             return;
         };
 
-        self.set_status(status);
-        output.shutdown();
-
-        info!("connection lost");
+        self.shared.lose(self.epoch);
+        // After it, since a new connection can start now
+        self.shared.with(|output| {
+            output.consumer = Some(consumer);
+            output.client.finish_write();
+        });
     }
 }
 
@@ -337,433 +423,220 @@ impl<T> Shared<T>
 where
     T: Store,
 {
-    /// Writes the queue without waiting, returning whether there is nothing left.
-    ///
-    /// When it's empty, it continues with the next packet to send again. So all of them are written
-    /// before the ones that wait for the queue to be drained.
-    ///
-    /// There is at most one write, so the output is not locked for long with a big packet. The bytes
-    /// left could be written immediately if the socket is still writable.
-    ///
-    /// The connection is lost on error, since a packet could be partially written.
-    fn write(&self, output: &mut Output<T>) -> Result<bool, Error> {
-        self.try_write_queue(output).inspect_err(|err| {
-            warn!("closing the connection on error: {}", err);
+    pub(crate) fn new(store: T, options: Options) -> Result<Self, Error> {
+        let (tx, consumer) = HeapBuffer::with_capacity(options.send_buffer_size()?).into_split();
 
-            // The output is locked, so it's the current one
-            self.lose_locked(output, self.status().epoch());
+        Ok(Self {
+            locked: Mutex::new(Locked {
+                output: Output {
+                    client: ClientState::new(store, options, tx)?,
+                    consumer: Some(consumer),
+                    stream: None,
+                },
+                waiting: Waiting::default(),
+            }),
         })
     }
 
-    fn try_write_queue(&self, output: &mut Output<T>) -> Result<bool, Error> {
-        output.fill()?;
-
-        if output.is_written() {
-            return Ok(true);
-        }
-
-        let stream = output.stream.as_ref().ok_or_else(closed_error)?;
-        let queue = &mut output.queue;
-        // It's empty if there are only bytes already encrypted
-        let chunk = write_chunk(&queue.buf[queue.written..]);
-
-        match stream.try_write(chunk) {
-            Ok(Written {
-                accepted,
-                progress,
-                blocked,
-            }) => {
-                if accepted > 0 {
-                    queue.advance(accepted);
-                    output.sent = true;
-                }
-
-                // The Server is probably reading if the socket was full. Otherwise the bytes are just
-                // buffered by the operating system, also if the connection is dead.
-                //
-                // The buffers of the system can also accept more bytes for a while without the Server
-                // reading, for example on Windows. It only delays the detection of a dead connection,
-                // since they are limited.
-                if std::mem::replace(&mut output.blocked, blocked) && progress {
-                    output.progress();
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(Error::from_io(&error, "while writing")),
-        }
-
-        output.fill()?;
-
-        Ok(output.is_written())
+    pub(crate) fn into_store(self) -> T {
+        self.locked
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .output
+            .client
+            .into_store()
     }
 
-    /// Writes the queue without waiting, the bytes left will be written later.
-    pub(crate) fn try_write(&self) -> Result<(), Error> {
-        self.push(|_| Ok(()))
-    }
-
-    /// Encodes some packets and writes them without waiting, the bytes left will be written later.
-    pub(crate) fn push<O, F>(&self, push: F) -> Result<O, Error>
-    where
-        F: FnOnce(&mut Output<T>) -> Result<O, Error>,
-    {
-        let mut output = self.output()?;
-
-        let out = push(&mut output)?;
-
-        self.write(&mut output)?;
-
-        Ok(out)
-    }
-
-    /// Waits until all the queue is written.
+    /// Changes the state and writes to the socket without waiting, the bytes left will be written later.
     ///
-    /// It's an error if the Network Connection is not open anymore, or it's a new one.
-    pub(crate) async fn drain(&self, epoch: u64) -> Result<(), Error> {
+    /// Returns the result of the closure, and the socket if it's full.
+    pub(crate) fn push<R>(
+        &self,
+        push: impl FnOnce(&mut Output<T>) -> Result<R, Error>,
+    ) -> Result<(R, WriteResult), Error> {
+        let (res, turn) = self.with(|output| {
+            let res = push(output)?;
+
+            Ok((res, self.start_turn(output)))
+        })?;
+
+        Ok((res, turn.map_or(Ok(None), Turn::write)))
+    }
+
+    /// Writes the bytes left without waiting, also the ones that only the TLS session knows about.
+    pub(crate) fn flush(&self, stream: &Stream, epoch: u64) -> Result<(), Error> {
+        let ((), written) = self.push(|_| Ok(()))?;
+        written?;
+
+        if stream.has_pending() {
+            stream.try_write(&[]).map_err(|error| {
+                self.lose(epoch);
+
+                Error::from_io(&error, "while writing")
+            })?;
+        }
+
+        Ok(())
+    }
+
+    /// Calls the operation until it's ready, writing to the socket what it could be waiting for.
+    ///
+    /// Everyone that waits also writes, so it doesn't matter if the other futures are not polled anymore.
+    async fn run<R>(
+        &self,
+        mut operation: impl FnMut(&mut Output<T>) -> Poll<Result<R, Error>>,
+    ) -> Result<R, Error> {
+        enum Event<'a, T, R> {
+            Ready(Result<R, Error>),
+            Turn(Turn<'a, T>),
+            Writable,
+        }
+
+        // Usually it never waits, but the other tasks must run anyway
+        tokio::task::coop::consume_budget().await;
+
+        let mut full: Option<Arc<Stream>> = None;
+
         loop {
-            let stream = {
-                let mut output = self.output()?;
-                self.status().ensure_open(epoch)?;
+            let event = {
+                let next = self.wait(|output| match operation(output) {
+                    Poll::Ready(res) => Poll::Ready(Event::Ready(res)),
+                    // It would fail until the socket is writable
+                    Poll::Pending if full.is_some() => Poll::Pending,
+                    Poll::Pending => self
+                        .start_turn(output)
+                        .map_or(Poll::Pending, |turn| Poll::Ready(Event::Turn(turn))),
+                });
 
-                if self.write(&mut output)? {
-                    return Ok(());
+                tokio::select! {
+                    biased;
+
+                    event = next => event,
+                    // The error is returned by the next write
+                    _ = writable(full.as_deref()) => Event::Writable,
                 }
-
-                output.stream.clone().ok_or_else(closed_error)?
             };
 
-            let res = tokio::select! {
-                biased;
-
-                () = self.closed(epoch) => return Err(closed_error()),
-                res = stream.writable() => res,
+            full = match event {
+                Event::Ready(res) => return res,
+                Event::Writable => None,
+                Event::Turn(turn) => match turn.write() {
+                    Ok(full) => full,
+                    Err(err) => match after_failed_write(self.with(&mut operation), err) {
+                        Poll::Ready(res) => return res,
+                        Poll::Pending => None,
+                    },
+                },
             };
-
-            res.map_err(|error| Error::from_io(&error, "while waiting to write"))
-                .inspect_err(|_| self.lose(epoch))?;
         }
     }
 
-    /// Encodes and sends a packet.
-    ///
-    /// The previous packets are written before it.
-    pub(crate) async fn send<O, F>(&self, push: F) -> Result<O, Error>
-    where
-        F: FnOnce(&mut Output<T>) -> Result<O, Error>,
-    {
-        let _sending = self.sending.lock().await;
-
-        let status = self.status();
-        let epoch = status.epoch();
-        status.state().ensure_connected()?;
-        // Left by a future that was dropped
-        self.drain(epoch).await?;
-
-        let out = {
-            let mut output = self.output()?;
-            self.status().ensure_open(epoch)?;
-
-            let out = push(&mut output)?;
-            self.write(&mut output)?;
-
-            out
-        };
-
-        self.drain(epoch).await?;
-
-        Ok(out)
-    }
-
-    /// Checks that the CONNECT is valid and it can be sent with the packets stored.
-    pub(crate) fn check_connect(&self, connect: &ConnectBuilder<'_>) -> Result<(), Error> {
-        self.output()?.session.check_session(connect)?;
-
-        self.options.check_send_size::<Connect, _>(connect)?;
-
-        Connect::write(&mut std::io::sink(), connect).map(drop)
-    }
-
-    /// Starts to send the CONNECT, returning the epoch of the connection.
-    ///
-    /// The stream replaces the previous one, with the bytes that were not written.
-    ///
-    /// It's an error if the client is already connected, or if it was closed in the meantime.
-    pub(crate) fn start_connect(
+    /// Adds a packet to the buffer, then waits until it's written to the socket.
+    pub(crate) async fn send<R: Copy>(
         &self,
-        stream: Arc<Stream>,
-        connect: &ConnectBuilder<'_>,
-    ) -> Result<u64, Error> {
-        // Nothing is changed if it's not valid
-        let mut queue = Queue::default();
-        queue.push::<Connect, _>(connect)?;
+        mut push: impl FnMut(&mut Client<T>) -> Poll<Result<(R, Position), Error>>,
+    ) -> Result<R, Error> {
+        let mut added = None;
 
-        let mut output = self.output()?;
-
-        let status = self.status().start()?;
-
-        output.session.reset()?;
-        output.queue = queue;
-        output.sent = false;
-        output.blocked = false;
-        output.liveness = None;
-        output.stream = Some(stream);
-
-        self.set_status(status);
-
-        Ok(status.epoch())
+        self.run(|output| output.client.poll_sent(&mut added, &mut push))
+            .await
     }
 
-    /// Updates the session for the CONNACK, and starts to send the packets stored.
-    ///
-    /// The liveness is the one of the new connection.
-    ///
-    /// Returns how many PUBLISH in flight were discarded.
-    pub(crate) fn finish_connect(
+    /// Sends a PUBLISH, if it's dropped while waiting nothing is sent.
+    pub(crate) async fn publish(
         &self,
-        epoch: u64,
-        connect: &ConnectBuilder<'_>,
-        connack: &ConnAck,
-        liveness: Option<Liveness<Instant>>,
-    ) -> Result<usize, Error> {
-        let mut output = self.output()?;
-        let status = self.status().accept(epoch)?;
+        publish: &PublishBuilder<'_>,
+        unavailable: Unavailable,
+    ) -> Result<(), Error> {
+        let mut added = None;
 
-        let discarded = output.session.connected(connect, connack)?.discarded;
-        output.liveness = liveness;
-
-        // With the same lock, so a PUBLISH is either stored before or sent after the ones stored
-        self.set_status(status);
-
-        // The error is returned by the next call, the packets discarded must be counted
-        let _ = self.write(&mut output);
-
-        Ok(discarded)
+        self.run(|output| {
+            output
+                .client
+                .poll_publish_sent(&mut added, publish, unavailable)
+        })
+        .await
     }
 
     /// Sends the DISCONNECT and closes the Network Connection, see [`Shared::close`].
     ///
     /// Nothing is sent if it's lost.
     pub(crate) async fn disconnect(&self) -> Result<(), Error> {
-        let _sending = self.sending.lock().await;
-
-        loop {
-            let before = self.status();
-
-            if before.state() == State::Connected {
-                // Left by a future that was dropped. If it fails the state is different
-                let _ = self.drain(before.epoch()).await;
-            }
-
-            let output = &mut *self.output()?;
-            let status = self.status();
-
-            match status.state() {
-                state @ (State::Init | State::Closed) => return state.ensure_connected(),
-                State::Connecting | State::Lost => {
-                    self.close_locked(output);
-
-                    return Ok(());
-                }
-                // It connected again in the meantime
-                State::Connected if status != before => continue,
-                State::Connected => {}
-            }
-
-            output.queue.push::<Disconnect, _>(&())?;
-            // No other packet can be sent after a DISCONNECT [MQTT-3.14.4-2]
-            output.queue.finish();
-
-            if let Err(err) = self.write(output) {
-                self.close_locked(output);
-
-                return Err(err);
-            }
-
-            break;
-        }
-
+        let position = self.run(|output| output.client.poll_disconnect()).await?;
+        // Also if the future is dropped after this
         let _guard = CloseGuard(self);
 
-        self.drain(self.status().epoch()).await
+        match position {
+            Some(position) => self.written(position).await,
+            None => Ok(()),
+        }
     }
 
-    /// Sends a PUBLISH, without waiting if there are too many in flight.
-    pub(crate) async fn publish(&self, publish: &PublishBuilder<'_>) -> Result<(), Error> {
-        let permit = if self.needs_slot(publish)? {
-            let permit = self
-                .inflight
-                .try_acquire()
-                .map_err(|_| Error::new(ErrorKind::MaxInflight, "wait for an acknowledgement"))?;
-
-            Some(permit)
-        } else {
-            None
-        };
-
-        self.publish_with(publish, permit).await
-    }
-
-    /// Sends a PUBLISH, waiting if there are too many in flight.
+    /// Starts to send the CONNECT, after the task that is still writing to the previous connection.
     ///
-    /// If it's dropped while waiting nothing is sent.
-    pub(crate) async fn publish_wait(&self, publish: &PublishBuilder<'_>) -> Result<(), Error> {
-        let permit = if self.needs_slot(publish)? {
-            Some(self.acquire().await?)
-        } else {
-            None
-        };
-
-        self.publish_with(publish, permit).await
-    }
-
-    /// Checks that the PUBLISH can be sent, returning whether it needs a slot.
-    fn needs_slot(&self, publish: &PublishBuilder<'_>) -> Result<bool, Error> {
-        self.state().ensure_can_publish()?;
-        // Before waiting, since it could never be sent
-        self.options.check_send_size::<Publish, _>(publish)?;
-
-        self.output()?.session.needs_slot(publish)
-    }
-
-    /// Waits for a slot. No lock is held, so the acknowledgements can still be sent and handled.
-    async fn acquire(&self) -> Result<SemaphorePermit<'_>, Error> {
-        let mut reader = self.reader.clone();
-
-        tokio::select! {
-            biased;
-
-            // First, so a free slot can be used after the reader is dropped
-            res = self.inflight.acquire() => res.map_err(|_| closed_error()),
-            // No slot can be freed until the client reconnects
-            () = self.wait_for(|status| status.state() != State::Connected) => {
-                if self.state() == State::Closed || self.is_reader_dropped() {
-                    return Err(closed_error());
-                }
-
-                Err(Error::new(ErrorKind::MaxInflight, "the connection is lost"))
-            }
-            // It's never changed
-            _ = reader.changed() => {
-                Err(Error::new(ErrorKind::Invalid, "the reader was dropped"))
-            }
-        }
-    }
-
-    /// Returns `true` if the reader was dropped, so the client can't reconnect.
-    fn is_reader_dropped(&self) -> bool {
-        self.reader.has_changed().is_err()
-    }
-
-    async fn publish_with(
+    /// It's an error if the client is already connected, or if it was closed in the meantime.
+    pub(crate) async fn start_connect(
         &self,
-        publish: &PublishBuilder<'_>,
-        permit: Option<SemaphorePermit<'_>>,
-    ) -> Result<(), Error> {
-        if publish.pkid().is_none() {
-            return self
-                .send(|output| output.queue.push::<Publish, _>(publish))
-                .await;
-        }
-
-        let _sending = self.sending.lock().await;
-
-        let epoch = loop {
-            let before = self.status();
-
-            if before.state() == State::Connected {
-                // The packets stored are written before this one. If it fails the state is different
-                let _ = self.drain(before.epoch()).await;
-            }
-
-            let output = &mut *self.output()?;
-            let status = self.status();
-
-            let taken = match status.state() {
-                state @ (State::Init | State::Closed) => return state.ensure_connected(),
-                State::Connecting | State::Lost => {
-                    self.queue_publish(output, publish, permit.is_some())?
-                }
-                // It connected again in the meantime
-                State::Connected if status != before => continue,
-                State::Connected => {
-                    let Output { queue, session, .. } = output;
-
-                    session.publish(publish, permit.is_some(), || {
-                        queue.push::<Publish, _>(publish)
-                    })?
-                }
+        stream: &Arc<Stream>,
+        connect: &ConnectBuilder<'_>,
+    ) -> Result<Position, Error> {
+        self.wait(|output| {
+            let Some(consumer) = &mut output.consumer else {
+                return Poll::Pending;
             };
 
-            // It will be sent even if the future is dropped after this
-            if let Some(permit) = permit.filter(|_| taken) {
-                permit.forget();
+            let res = output.client.start_connect(connect, consumer);
+            if res.is_ok() {
+                output.stream = Some(Arc::clone(stream));
             }
 
-            // It's stored, so it will be sent again if the connection is lost
-            if status.state() != State::Connected || self.write(output).is_err() {
-                return Ok(());
-            }
-
-            break status.epoch();
-        };
-
-        let _ = self.drain(epoch).await;
-
-        debug!("PUBLISH packet sent: {}", publish.publish_qos());
-
-        Ok(())
+            Poll::Ready(res)
+        })
+        .await
     }
 
-    /// Stores a PUBLISH with QoS 1 or 2, to send it after the client reconnects.
-    fn queue_publish(
-        &self,
-        output: &mut Output<T>,
-        publish: &PublishBuilder<'_>,
-        has_slot: bool,
-    ) -> Result<bool, Error> {
-        // Nothing would ever send it
-        if self.is_reader_dropped() {
-            return Err(closed_error());
-        }
-
-        // An invalid one would make every reconnection fail
-        Publish::write(&mut std::io::sink(), publish)?;
-
-        debug!("connection lost, storing the PUBLISH");
-
-        output.session.queue(publish, has_slot)
+    /// Waits until the bytes before the position are written.
+    pub(crate) async fn written(&self, position: Position) -> Result<(), Error> {
+        self.run(|output| output.client.poll_written(position))
+            .await
     }
 }
 
-/// Closes the connection when dropped, see [`Shared::close`].
-#[derive(Debug)]
-struct CloseGuard<'a, T>(&'a Shared<T>);
-
-impl<T> Drop for CloseGuard<'_, T> {
-    fn drop(&mut self) {
-        self.0.close();
+/// Waits until the socket could be writable, forever if there is none.
+pub(crate) async fn writable(stream: Option<&Stream>) -> std::io::Result<()> {
+    match stream {
+        Some(stream) => stream.writable().await,
+        None => std::future::pending().await,
     }
 }
 
-/// Closes the connection when dropped, see [`Shared::lose`].
-#[derive(Debug)]
-pub(crate) struct LoseGuard<'a, T>(Option<(&'a Shared<T>, u64)>);
+/// Closes the connection when it's dropped, unless it's disarmed.
+pub(crate) struct LoseGuard<'a, T> {
+    shared: &'a Shared<T>,
+    epoch: u64,
+}
 
 impl<'a, T> LoseGuard<'a, T> {
     pub(crate) fn new(shared: &'a Shared<T>, epoch: u64) -> Self {
-        Self(Some((shared, epoch)))
+        Self { shared, epoch }
     }
 
-    /// Keeps the connection open.
-    pub(crate) fn disarm(mut self) {
-        self.0 = None;
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
     }
 }
 
 impl<T> Drop for LoseGuard<'_, T> {
     fn drop(&mut self) {
-        if let Some((shared, epoch)) = self.0 {
-            shared.lose(epoch);
-        }
+        self.shared.lose(self.epoch);
+    }
+}
+
+/// Closes the connection for the application when it's dropped.
+struct CloseGuard<'a, T>(&'a Shared<T>);
+
+impl<T> Drop for CloseGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }

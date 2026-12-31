@@ -2,7 +2,6 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError};
 
 use eyre::{bail, ensure};
 use mcutt_packets::v3::Qos;
@@ -14,31 +13,9 @@ use mcutt_sync::mcutt_store::MemoryStore;
 use mcutt_sync::{Client, Receiver, Sender};
 
 use crate::{
-    CONNECT_TIMEOUT, Event, Message, TEST_TIMEOUT, TestClientBuilder, Will, expected_acks,
-    publish_qos, subscribe_filters,
+    CONNECT_TIMEOUT, Event, Message, TestClientBuilder, Will, expected_acks, publish_qos,
+    subscribe_filters,
 };
-
-/// Runs a test in a separate thread, failing if it takes more than 30 seconds.
-pub fn timed<F>(f: F) -> eyre::Result<()>
-where
-    F: FnOnce() -> eyre::Result<()> + Send + 'static,
-{
-    let (tx, rx) = mpsc::channel();
-
-    let handle = std::thread::spawn(move || {
-        // The receiver is dropped only after a timeout
-        let _ = tx.send(f());
-    });
-
-    match rx.recv_timeout(TEST_TIMEOUT) {
-        Ok(res) => res,
-        Err(RecvTimeoutError::Timeout) => bail!("test timed out after {TEST_TIMEOUT:?}"),
-        Err(RecvTimeoutError::Disconnected) => match handle.join() {
-            Ok(()) => bail!("the test didn't return a result"),
-            Err(payload) => std::panic::resume_unwind(payload),
-        },
-    }
-}
 
 /// Creates a client with the options.
 fn build(options: &TestClientBuilder, store: MemoryStore) -> eyre::Result<Client> {

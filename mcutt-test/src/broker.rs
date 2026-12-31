@@ -6,7 +6,6 @@
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
 use std::num::NonZero;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mcutt_packets::v3::publish::builder::PublishQos;
@@ -22,46 +21,16 @@ pub const WAIT: Duration = Duration::from_millis(1000);
 /// socket when the call completes, so a short wait is enough.
 pub const SHORT: Duration = Duration::from_millis(50);
 /// Timeout for a whole networked test.
-pub const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+///
+/// It's only to detect a client that hangs, so it's much longer than the tests. The machines of the CI can be
+/// slow.
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout passed to the client to open the connection.
 pub const CONN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Returns a non zero packet identifier.
 pub fn pkid(id: u16) -> NonZero<u16> {
     NonZero::new(id).expect("pkid must be non zero")
-}
-
-/// Runs the test body in a separate thread, failing if it doesn't complete in [`TEST_TIMEOUT`].
-///
-/// A hang in the library (e.g. a `recv` that never returns) becomes a test failure.
-pub fn timed<T, F>(f: F) -> T
-where
-    T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    struct Done(mpsc::Sender<()>);
-
-    impl Drop for Done {
-        fn drop(&mut self) {
-            let _ = self.0.send(());
-        }
-    }
-
-    let (tx, rx) = mpsc::channel();
-
-    let handle = std::thread::spawn(move || {
-        let _done = Done(tx);
-
-        f()
-    });
-
-    if rx.recv_timeout(TEST_TIMEOUT).is_err() {
-        panic!("test timed out after {TEST_TIMEOUT:?} (the client probably hung)");
-    }
-
-    handle
-        .join()
-        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
 /// Mock MQTT broker listening on the loopback.
@@ -192,16 +161,7 @@ impl MockPeer {
                     return Err(ReadError::Timeout);
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted
-                            | ErrorKind::BrokenPipe
-                    ) =>
-                {
-                    return Err(ReadError::Closed);
-                }
+                Err(err) if is_closed(&err) => return Err(ReadError::Closed),
                 Err(err) => panic!("error reading from client: {err}"),
             }
         }
@@ -213,20 +173,14 @@ impl MockPeer {
         let mut header = [0u8; 1];
         self.read_exact_until(&mut header, deadline)?;
 
-        let mut len: usize = 0;
-        let mut shift = 0;
+        let (mut len, mut shift) = (0, 0);
         loop {
             let mut byte = [0u8; 1];
             self.read_exact_until(&mut byte, deadline)?;
 
-            len |= usize::from(byte[0] & 0x7F) << shift;
-            shift += 7;
-
-            if byte[0] & 0x80 == 0 {
+            if add_length(&mut len, &mut shift, byte[0]) {
                 break;
             }
-
-            assert!(shift < 28, "malformed remaining length sent by the client");
         }
 
         let mut body = vec![0u8; len];
@@ -414,9 +368,27 @@ impl MockPeer {
 }
 
 #[derive(Debug)]
-enum ReadError {
+pub(crate) enum ReadError {
     Timeout,
     Closed,
+}
+
+/// Returns whether the client closed the connection without a clean end.
+pub(crate) fn is_closed(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+    )
+}
+
+/// Adds a byte to the remaining length of a packet, returning whether it's the last one.
+pub(crate) fn add_length(len: &mut usize, shift: &mut u32, byte: u8) -> bool {
+    assert!(*shift < 28, "malformed remaining length sent by the client");
+
+    *len |= usize::from(byte & 0x7F) << *shift;
+    *shift += 7;
+
+    byte & 0x80 == 0
 }
 
 /// QoS 1 for a first delivery.

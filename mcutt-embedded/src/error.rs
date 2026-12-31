@@ -58,14 +58,14 @@ impl Display for Error {
 
 impl core::error::Error for Error {}
 
-/// Error returned by [`Client::connect`](crate::Client::connect).
+/// Error returned by [`ReaderHalf::connect`](crate::ReaderHalf::connect).
 ///
-/// The type parameter is the error of the [`Connector`](crate::Connector).
+/// The type parameter is the [error](crate::Connect::ConnectError) of the socket.
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum ConnectError<E> {
-    /// The connector couldn't open the connection.
+    /// The socket couldn't open the connection.
     Connector(E),
     /// The Server refused the connection.
     Refused(ReturnCode),

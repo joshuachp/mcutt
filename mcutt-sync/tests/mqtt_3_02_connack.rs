@@ -6,37 +6,37 @@
 #[macro_use]
 mod common;
 
+use rstest::rstest;
+
 use self::common::*;
 
 /// [MQTT-3.2.0-1] The first packet from the Server MUST be a CONNACK, otherwise the Client
 /// MUST close the Network Connection.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_3_2_0_1_client_rejects_non_connack_first() {
-    timed(|| {
-        let (res, mut peer) =
-            connect_answered(builder().clean_session(), publish_qos0("a/b", b"payload"));
+    let (res, mut peer) =
+        connect_answered(builder().clean_session(), publish_qos0("a/b", b"payload"));
 
-        assert!(
-            res.is_err(),
-            "a PUBLISH before the CONNACK must be rejected"
-        );
-        peer.assert_closed();
-    });
+    assert!(
+        res.is_err(),
+        "a PUBLISH before the CONNACK must be rejected"
+    );
+    peer.assert_closed();
 }
 
 /// [MQTT-3.2.2-4] A CONNACK with a non-zero return code and Session Present 1 is a protocol
 /// violation, the Client MUST close the Network Connection.
-#[test]
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
 fn mqtt_3_2_2_4_client_rejects_session_present_on_error() {
-    timed(|| {
-        let (res, mut peer) = connect_answered(builder().clean_session(), connack(true, 0x05));
+    let (res, mut peer) = connect_answered(builder().clean_session(), connack(true, 0x05));
 
-        assert!(
-            res.is_err(),
-            "Session Present with a refused connection must be rejected"
-        );
-        peer.assert_closed();
-    });
+    assert!(
+        res.is_err(),
+        "Session Present with a refused connection must be rejected"
+    );
+    peer.assert_closed();
 }
 
 server_side! {

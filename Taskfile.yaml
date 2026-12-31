@@ -40,6 +40,7 @@ tasks:
       - task: cargo-features
       - task: cargo-msrv
       - task: cargo-no-std
+      - task: cargo-miri
 
   ci-matrix:
     desc: "Print the CI matrix of the ci tasks that apply"
@@ -182,7 +183,13 @@ tasks:
           - thumbv7em-none-eabi
         cmd: |
           cargo hack check --target {{.ITEM}} -p mcutt-embedded --feature-powerset
+          cargo check --target {{.ITEM}} -p mcutt-core -p mcutt-session --no-default-features
           cargo check --target {{.ITEM}} -p mcutt --no-default-features
+
+  cargo-miri:
+    if: '[[ "$IS_CRATE" = "true" ]]'
+    desc: "Check the unsafe code of the buffer with Miri"
+    cmd: ./scripts/ci/miri.sh
 
   cargo-minimal-versions:
     desc: "Check if the minimal versions are correct"

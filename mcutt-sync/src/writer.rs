@@ -1,14 +1,12 @@
-//! Writes to a non blocking socket, waiting when it's not writable.
+//! Waits for a non blocking socket to be writable.
 
-use std::io::{self, Write};
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mcutt_session::write_chunk;
-
 use crate::stream::Stream;
 
-/// Writer that blocks until the non blocking socket is writable.
+/// Socket of the thread that is writing.
 #[derive(Debug)]
 pub(crate) struct SocketWriter {
     stream: Arc<Stream>,
@@ -33,49 +31,36 @@ impl SocketWriter {
         })
     }
 
-    /// Returns the socket, to close it during a write.
+    /// Returns the socket, also to close it during a write.
     pub(crate) fn stream(&self) -> &Arc<Stream> {
         &self.stream
     }
 
-    /// Waits for the next event, after a write returned [`WouldBlock`](io::ErrorKind::WouldBlock).
+    /// Waits for the next event after the socket is full, returning `false` after the deadline.
     ///
     /// The event could be an old one, so the write must be tried again.
-    fn wait(&mut self) -> io::Result<()> {
+    pub(crate) fn wait(&mut self, deadline: Option<Instant>) -> io::Result<bool> {
         let start = Instant::now();
 
         loop {
-            let left = self.timeout.saturating_sub(start.elapsed());
+            let now = Instant::now();
+            let left = self.timeout.saturating_sub(now - start);
+            let until = deadline.map(|deadline| deadline.saturating_duration_since(now));
 
-            match self.poll.poll(&mut self.events, Some(left)) {
-                Ok(()) if !self.events.is_empty() => return Ok(()),
-                Ok(()) if start.elapsed() >= self.timeout => {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
+            if until.is_some_and(|until| until.is_zero()) {
+                return Ok(false);
+            }
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+
+            let wait = until.map_or(left, |until| until.min(left));
+            match self.poll.poll(&mut self.events, Some(wait)) {
+                Ok(()) if !self.events.is_empty() => return Ok(true),
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
             }
         }
-    }
-
-    /// Calls the closure until it doesn't block.
-    fn retry<O>(&mut self, mut f: impl FnMut(&Stream) -> io::Result<O>) -> io::Result<O> {
-        loop {
-            match f(&self.stream) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait()?,
-                res => return res,
-            }
-        }
-    }
-}
-
-impl Write for SocketWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.retry(|mut stream| stream.write(write_chunk(buf)))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.retry(|mut stream| stream.flush())
     }
 }

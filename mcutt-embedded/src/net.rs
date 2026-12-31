@@ -1,18 +1,20 @@
 //! Connector for the TCP sockets of embassy-net.
 
+use core::cell::RefCell;
 use core::fmt::{Debug, Display};
+use core::future::poll_fn;
+use core::pin::pin;
+use core::task::{Context, Poll};
 
 use embassy_net::tcp::{self, State, TcpSocket};
 use embassy_net::{IpAddress, Stack, dns};
 use embassy_time::Duration;
-use embedded_io_async::{ErrorType, Write};
+use embedded_io_async::{ErrorType, Read, Write};
 use mcutt_core::logging::debug;
 
 use crate::macros::impl_debug;
 use crate::shared::with_timeout;
-use crate::{Connector, Split};
-
-pub use embassy_net::tcp::TcpReader;
+use crate::{Connect, Split};
 
 /// How long to wait for the previous connection to be reset.
 const ABORT_TIMEOUT: Duration = Duration::from_millis(100);
@@ -53,7 +55,8 @@ pub struct TcpConnector<'b> {
     stack: Stack<'b>,
     host: &'b str,
     port: u16,
-    pub(crate) socket: TcpSocket<'b>,
+    /// Shared by the two halves, it's borrowed only while they are polled.
+    socket: RefCell<TcpSocket<'b>>,
     address_timeout: Duration,
 }
 
@@ -78,7 +81,7 @@ impl<'b> TcpConnector<'b> {
             stack,
             host,
             port,
-            socket,
+            socket: RefCell::new(socket),
             address_timeout: Self::DEFAULT_ADDRESS_TIMEOUT,
         }
     }
@@ -98,7 +101,7 @@ impl<'b> TcpConnector<'b> {
     }
 
     /// Waits until the broker received everything that was sent, also by a connection that was
-    /// dropped.
+    /// closed.
     ///
     /// Call it after a [`disconnect`](crate::Sender::disconnect) before dropping the connector,
     /// otherwise the DISCONNECT could be lost with the socket.
@@ -107,16 +110,17 @@ impl<'b> TcpConnector<'b> {
     ///
     /// If the connection was reset.
     pub async fn flush(&mut self) -> Result<(), tcp::Error> {
-        self.socket.flush().await
+        self.socket.get_mut().flush().await
     }
 
     /// Opens the socket, trying the addresses in order.
-    pub(crate) async fn open(&mut self) -> Result<(), TcpError> {
+    pub(crate) async fn open(&self) -> Result<(), TcpError> {
         // Still closing, or the future of the last call was dropped
-        if self.socket.state() != State::Closed {
-            self.socket.abort();
+        if self.socket.borrow().state() != State::Closed {
+            self.socket.borrow_mut().abort();
             // Otherwise the broker could never know that it's closed
-            let _ = with_timeout(ABORT_TIMEOUT, self.socket.flush()).await;
+            let flush = poll_fn(|cx| self.poll_socket(cx, async |socket| socket.flush().await));
+            let _ = with_timeout(ABORT_TIMEOUT, flush).await;
         }
 
         let addrs = self
@@ -150,18 +154,72 @@ impl<'b> TcpConnector<'b> {
     }
 
     async fn connect_addr(
-        &mut self,
+        &self,
         addr: IpAddress,
         timeout: Duration,
     ) -> Result<(), tcp::ConnectError> {
-        let connect = self.socket.connect((addr, self.port));
+        // Only the first poll starts to connect, then it waits for the state to change
+        let mut started = false;
+        let connect = poll_fn(|cx| {
+            if !started {
+                started = true;
+
+                return self
+                    .poll_socket(cx, async |socket| socket.connect((addr, self.port)).await);
+            }
+
+            // To be woken up when the state changes
+            let _ = self.poll_socket(cx, async |socket| socket.wait_write_ready().await);
+
+            match self.socket.borrow().state() {
+                State::Closed | State::TimeWait => {
+                    Poll::Ready(Err(tcp::ConnectError::ConnectionReset))
+                }
+                State::SynSent | State::SynReceived => Poll::Pending,
+                _ => Poll::Ready(Ok(())),
+            }
+        });
 
         with_timeout(timeout, connect).await.unwrap_or_else(|_| {
             // It's still connecting
-            self.socket.abort();
+            self.socket.borrow_mut().abort();
 
             Err(tcp::ConnectError::TimedOut)
         })
+    }
+
+    /// Polls an operation of the socket only once.
+    ///
+    /// Its future has no state, so it can be dropped. The socket stores the waker.
+    fn poll_socket<R>(
+        &self,
+        cx: &mut Context<'_>,
+        operation: impl AsyncFnOnce(&mut TcpSocket<'b>) -> R,
+    ) -> Poll<R> {
+        let mut socket = self.socket.borrow_mut();
+
+        pin!(operation(&mut socket)).poll(cx)
+    }
+
+    pub(crate) fn poll_read(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<Result<usize, tcp::Error>> {
+        self.poll_socket(cx, async |socket| socket.read(buf).await)
+    }
+
+    pub(crate) fn poll_write(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, tcp::Error>> {
+        self.poll_socket(cx, async |socket| socket.write(buf).await)
+    }
+
+    /// Closes the connection, the bytes already written are still sent.
+    pub(crate) fn close(&self) {
+        self.socket.borrow_mut().close();
     }
 }
 
@@ -174,71 +232,60 @@ impl Debug for TcpConnector<'_> {
     }
 }
 
-impl<'b> Connector for TcpConnector<'b> {
-    type Error = TcpError;
-
-    type Conn<'a>
-        = TcpConnection<'a, 'b>
+impl<'b> Split for TcpConnector<'b> {
+    type Reader<'a>
+        = TcpReader<'a, 'b>
     where
         Self: 'a;
 
-    async fn connect(&mut self) -> Result<Self::Conn<'_>, Self::Error> {
-        self.open().await?;
+    type Writer<'a>
+        = TcpWriter<'a, 'b>
+    where
+        Self: 'a;
 
-        Ok(TcpConnection {
-            socket: &mut self.socket,
-        })
+    fn split(&mut self) -> (Self::Reader<'_>, Self::Writer<'_>) {
+        (TcpReader(self), TcpWriter(self))
     }
 }
 
-/// TCP connection opened by the [`TcpConnector`].
-///
-/// It's closed when it's dropped, the bytes already written are still sent.
-pub struct TcpConnection<'a, 'b> {
-    socket: &'a mut TcpSocket<'b>,
-}
+/// Reader half of a [`TcpConnector`], that also connects it.
+pub struct TcpReader<'a, 'b>(&'a TcpConnector<'b>);
 
-impl Drop for TcpConnection<'_, '_> {
-    fn drop(&mut self) {
-        self.socket.close();
-    }
-}
-
-impl ErrorType for TcpConnection<'_, '_> {
+impl ErrorType for TcpReader<'_, '_> {
     type Error = tcp::Error;
 }
 
-impl Split for TcpConnection<'_, '_> {
-    type Reader<'s>
-        = TcpReader<'s>
-    where
-        Self: 's;
-
-    type Writer<'s>
-        = TcpWriter<'s>
-    where
-        Self: 's;
-
-    fn split(&mut self) -> (Self::Reader<'_>, Self::Writer<'_>) {
-        let (reader, writer) = self.socket.split();
-
-        (reader, TcpWriter(writer))
+impl Read for TcpReader<'_, '_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        poll_fn(|cx| self.0.poll_read(cx, buf)).await
     }
 }
 
-/// Writer half of a [`TcpConnection`].
+impl Connect for TcpReader<'_, '_> {
+    type ConnectError = TcpError;
+
+    async fn connect(&mut self) -> Result<(), Self::ConnectError> {
+        self.0.open().await
+    }
+
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Writer half of a [`TcpConnector`].
 ///
 /// The bytes are always sent as soon as possible, so `flush` does nothing. The one of embassy-net waits
 /// until the peer received them.
-pub struct TcpWriter<'s>(tcp::TcpWriter<'s>);
+pub struct TcpWriter<'a, 'b>(&'a TcpConnector<'b>);
 
-impl ErrorType for TcpWriter<'_> {
+impl ErrorType for TcpWriter<'_, '_> {
     type Error = tcp::Error;
 }
 
-impl Write for TcpWriter<'_> {
+impl Write for TcpWriter<'_, '_> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.0.write(buf).await
+        poll_fn(|cx| self.0.poll_write(cx, buf)).await
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
@@ -247,6 +294,6 @@ impl Write for TcpWriter<'_> {
 }
 
 impl_debug! {
-    [] "TcpConnection" TcpConnection<'_, '_>;
-    [] "TcpWriter" TcpWriter<'_>;
+    [] "TcpReader" TcpReader<'_, '_>;
+    [] "TcpWriter" TcpWriter<'_, '_>;
 }

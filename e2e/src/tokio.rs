@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use eyre::{WrapErr, bail, ensure};
+use eyre::{bail, ensure};
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_packets::v3::publish::builder::PublishBuilder;
@@ -13,19 +13,9 @@ use mcutt_tokio::mcutt_store::MemoryStore;
 use mcutt_tokio::{Client, Receiver, Sender};
 
 use crate::{
-    CONNECT_TIMEOUT, Event, Message, TEST_TIMEOUT, TestClientBuilder, Will, expected_acks,
-    publish_qos, subscribe_filters,
+    CONNECT_TIMEOUT, Event, Message, TestClientBuilder, Will, expected_acks, publish_qos,
+    subscribe_filters,
 };
-
-/// Runs a test, failing if it takes more than 30 seconds.
-pub async fn timed<F>(f: F) -> eyre::Result<()>
-where
-    F: Future<Output = eyre::Result<()>>,
-{
-    tokio::time::timeout(TEST_TIMEOUT, f)
-        .await
-        .wrap_err_with(|| format!("test timed out after {TEST_TIMEOUT:?}"))?
-}
 
 /// Creates a client with the options.
 fn build(options: &TestClientBuilder, store: MemoryStore) -> eyre::Result<Client> {

@@ -37,7 +37,7 @@ const DEFAULT_BROKER_TLS: &str = "localhost:8883";
 /// Timeout to open the connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for a whole test, a `recv` blocks until a packet is received.
-const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_KEEP_ALIVE: u16 = 30;
 
 /// Returns a name that is never reused.

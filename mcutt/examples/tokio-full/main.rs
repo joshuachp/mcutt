@@ -223,7 +223,7 @@ async fn send_task(
         let publish = PublishBuilder::new(&topic, payload.as_bytes());
 
         if number % 3 == 0 {
-            // It has no identifier, and it's not stored while the connection is lost
+            // It has no identifier, and it can't be sent while the connection is lost
             if let Err(err) = writer.publish(publish).await {
                 warn!(number, %err, "message with QoS 0 not sent");
             }
@@ -241,17 +241,8 @@ async fn send_task(
             PublishQos::ExactlyOnce { pkid, dup: false }
         };
 
-        // It's stored while the connection is lost, up to the maximum in flight
-        match writer.publish(publish.qos(qos)).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::MaxInflight => {
-                warn!(number, "too many messages stored, skipping one");
-
-                unacked.lock().unwrap().remove(&pkid);
-                writer.release_pkid(pkid)?;
-            }
-            Err(err) => return Err(err),
-        }
+        // It waits while the connection is lost, or if there are too many in flight
+        writer.publish(publish.qos(qos)).await?;
     }
 
     while !unacked.lock().unwrap().is_empty() {

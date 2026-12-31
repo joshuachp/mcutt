@@ -12,7 +12,9 @@ use mcutt_sync::mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_sync::mcutt_packets::v3::publish::PublishAck;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_sync::mcutt_store::{MemoryStore, Store};
-use mcutt_sync::{BrokerUrl, ClientBuilder, NeedsStore, Options, Receiver, Sender, TlsChosen};
+use mcutt_sync::{
+    BrokerUrl, ClientBuilder, NeedsStore, Options, Receiver, Sender, TlsChosen, WriterHalf,
+};
 
 pub use mcutt_test::*;
 
@@ -142,17 +144,15 @@ pub fn client_with(options: Options) -> (MockBroker, Client, MockPeer) {
 
 /// The broker sends the bytes: the client MUST reject them and close the Network Connection.
 pub fn assert_rejected_and_closed(bytes: Vec<u8>) {
-    timed(move || {
-        let (_broker, mut client, mut peer) = default_client();
+    let (_broker, mut client, mut peer) = default_client();
 
-        peer.send(&bytes);
+    peer.send(&bytes);
 
-        assert!(
-            client.recv().is_err(),
-            "the client must reject the packet: {bytes:02x?}"
-        );
-        peer.assert_closed();
-    });
+    assert!(
+        client.recv().is_err(),
+        "the client must reject the packet: {bytes:02x?}"
+    );
+    peer.assert_closed();
 }
 
 /// Reserves a packet identifier and publishes to `a/b` with it.
@@ -168,6 +168,22 @@ pub fn send_publish<S: Sender>(
         .expect("send PUBLISH");
 
     pkid
+}
+
+/// Publishes to `a/b` from another thread, checking that it waits.
+pub fn publish_later<const N: usize>(
+    writer: &WriterHalf,
+    payloads: [&'static [u8]; N],
+    qos: fn(NonZero<u16>) -> PublishQos,
+) -> std::thread::JoinHandle<[NonZero<u16>; N]> {
+    let writer = writer.clone();
+    let publish =
+        std::thread::spawn(move || payloads.map(|payload| send_publish(&writer, payload, qos)));
+
+    std::thread::sleep(SHORT);
+    assert!(!publish.is_finished(), "the publish must be waiting");
+
+    publish
 }
 
 /// Receives a PINGRESP, so the identifier of the acknowledgement received before it is released.

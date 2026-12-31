@@ -23,6 +23,7 @@ It's also available from the [`mcutt`][mcutt] crate, with the `sync` feature.
 - TLS using [rustls](https://docs.rs/rustls), with the `rustls` feature
 - Will message, username and password
 - Limits for the messages in flight and for the size of the packets
+- Buffer for the packets to send, the ones of many threads are written together
 - Logs with [tracing](https://docs.rs/tracing) by default, or with [log](https://docs.rs/log)
 
 See the [main README][support] for the supported versions of the protocol.

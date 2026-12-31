@@ -27,6 +27,7 @@ extern crate std;
 
 use core::num::NonZero;
 
+use mcutt_core::bip_buffer::Grant;
 use mcutt_core::bytes::{Error, ErrorKind};
 use mcutt_core::logging::warn;
 use mcutt_packets::v3::Qos;
@@ -41,6 +42,7 @@ mod backoff;
 #[cfg(feature = "alloc")]
 mod broker_url;
 mod builder_state;
+pub mod client;
 pub mod frame;
 mod incoming;
 mod liveness;
@@ -52,6 +54,7 @@ mod settings;
 mod state;
 #[cfg(feature = "rustls")]
 pub mod tls;
+pub mod traits;
 #[cfg(feature = "alloc")]
 mod transport;
 
@@ -63,7 +66,7 @@ pub use self::backoff::Backoff;
 pub use self::broker_url::BrokerUrl;
 pub use self::builder_state::NeedsStore;
 pub use self::liveness::Liveness;
-pub use self::options::Options;
+pub use self::options::{MAX_PACKET_SIZE, Options, SendBuffer, packet_len};
 pub use self::percentage::Percentage;
 pub use self::queue::PkidQueue;
 #[cfg(feature = "alloc")]
@@ -143,6 +146,18 @@ pub enum Resend<'a> {
     Publish(PublishBuilder<'a>),
     /// PUBREL for a PUBLISH with QoS 2.
     PubRel(Response),
+}
+
+/// Result of [`Session::commit_resend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Resent {
+    /// The packet was added to the send buffer, there could be others.
+    Added,
+    /// There is no space for the next packet.
+    NoSpace,
+    /// There are no other packets to send again.
+    Finished,
 }
 
 /// [`Session`] without a limit for the packets to send again, see [`PkidQueue`].
@@ -266,10 +281,10 @@ where
     ///
     /// The previous Session is resumed only without a clean session, and if it was not a clean
     /// session itself [MQTT-3.1.2-6]. The packets not acknowledged must then be sent again with
-    /// [`Session::resend`], before any other one [MQTT-4.4.0-1].
+    /// [`Session::commit_resend`], before any other one [MQTT-4.4.0-1].
     ///
     /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. The identifiers reserved by the
-    /// application are always kept, and so are the PUBLISH [queued](Session::queue): they were never
+    /// application are always kept, and so are the PUBLISH [queued](EntryState::Queued): they were never
     /// sent, so they are not part of the previous Session.
     ///
     /// # Errors
@@ -362,50 +377,6 @@ where
         })
     }
 
-    /// Sends the next packet stored, returning `false` if there are none.
-    ///
-    /// The packets have the original identifier [MQTT-4.4.0-1], and the PUBLISH packets are in the
-    /// original order [MQTT-4.6.0-1]. The ones [queued](Session::queue) are the last.
-    ///
-    /// # Errors
-    ///
-    /// If the store or the `write` closure failed, the Network Connection must be closed.
-    pub fn resend<F>(&mut self, write: F) -> Result<bool, Error>
-    where
-        F: FnOnce(Resend<'_>) -> Result<(), Error>,
-    {
-        // Called only once, for the first packet that was not acknowledged
-        let mut write = Some(write);
-
-        while let Some(pkid) = self.resend.pop_front() {
-            let queued = self.store.state(pkid)? == Some(EntryState::Queued);
-
-            if queued {
-                // Before writing it, so it's never sent again without the DUP flag
-                self.store.mark_sent(pkid)?;
-            }
-
-            let res = self.store.get(pkid, |entry| {
-                let packet = match entry {
-                    Some(EntryRef::Publish(publish)) => {
-                        Resend::Publish(publish.builder(pkid, !queued))
-                    }
-                    Some(EntryRef::PubRel) => Resend::PubRel(Response::PubRel(pkid)),
-                    // Acknowledged in the meantime
-                    _ => return None,
-                };
-
-                write.take().map(|write| write(packet))
-            })?;
-
-            if let Some(res) = res {
-                return res.map(|()| true);
-            }
-        }
-
-        Ok(false)
-    }
-
     /// Reserves a packet identifier for a PUBLISH.
     ///
     /// # Errors
@@ -434,7 +405,7 @@ where
     /// Returns `true` if the PUBLISH will be a new one in flight.
     ///
     /// It's `false` for QoS 0, and for a PUBLISH not acknowledged that is sent again with the DUP
-    /// flag. The caller limits how many are in flight: a slot is taken by [`Session::publish`], and
+    /// flag. The caller limits how many are in flight: a slot is taken by [`Session::commit_publish`], and
     /// it's free after [`Handled::freed`].
     ///
     /// # Errors
@@ -458,7 +429,10 @@ where
         }
     }
 
-    /// Sends a PUBLISH, storing it until the acknowledgement for QoS 1 and 2.
+    /// Stores a PUBLISH and adds it to the send buffer.
+    ///
+    /// The grant must contain the packet encoded. It's committed only after the packet is stored, so one is
+    /// never sent without being stored, and nothing is stored if it can't be sent.
     ///
     /// The packet identifier must be reserved with [`Session::reserve`]. A PUBLISH already sent and
     /// not acknowledged can be sent again with the DUP flag, the packet stored is not changed.
@@ -467,159 +441,156 @@ where
     ///
     /// # Errors
     ///
-    /// If the packet identifier can't be used, or the store or the `write` closure failed. The
-    /// identifier is still reserved.
-    ///
-    /// An I/O error of the closure is ignored for QoS 1 and 2. The packet could have been sent, so
-    /// it's still waiting for the acknowledgement and it's sent again on the next connection.
-    ///
-    /// It's also an error if it needs a slot and `has_slot` is `false`. The state could have changed
-    /// after [`Session::needs_slot`], if the same identifier is used more than once.
-    pub fn publish<F>(
+    /// If the packet identifier can't be used, or the store failed. Then nothing is sent.
+    pub fn commit_publish(
         &mut self,
         publish: &PublishBuilder<'_>,
-        has_slot: bool,
-        write: F,
-    ) -> Result<bool, Error>
-    where
-        F: FnOnce() -> Result<(), Error>,
-    {
+        grant: Grant<'_>,
+    ) -> Result<bool, Error> {
         let needs_slot = self.needs_slot(publish)?;
 
-        let (true, Some(pkid), Some(stored)) =
-            (needs_slot, publish.pkid(), PublishRef::new(publish))
-        else {
-            let res = write();
-
-            return match res {
-                // Already stored
-                Err(err) if err.is_io() && publish.pkid().is_some() => Ok(false),
-                res => res.map(|()| false),
-            };
-        };
-
-        if !has_slot {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "packet identifier used by another PUBLISH",
-            ));
+        // Otherwise it's not stored, or it already is
+        if needs_slot && let (Some(pkid), Some(stored)) = (publish.pkid(), PublishRef::new(publish))
+        {
+            self.store.set(pkid, EntryRef::Publish(stored))?;
         }
 
-        // Before writing it, so it's never sent without being stored
-        self.store.set(pkid, EntryRef::Publish(stored))?;
+        grant.commit();
 
-        match write() {
-            Err(err) if !err.is_io() => {
-                self.store.set(pkid, EntryRef::Reserved)?;
-
-                Err(err)
-            }
-            _ => Ok(true),
-        }
+        Ok(needs_slot)
     }
 
-    /// Stores a PUBLISH with QoS 1 or 2 while there is no connection, to send it on the next one.
+    /// Adds a SUBSCRIBE to the send buffer, with a new packet identifier in use until the SUBACK.
     ///
-    /// The caller must check that the packet is valid. It does nothing for a PUBLISH not
-    /// acknowledged that is sent again with the DUP flag, since it's already stored.
-    ///
-    /// Returns whether the slot was taken, see [`Session::needs_slot`].
+    /// The closure encodes the packet in the grant that it returns.
     ///
     /// # Errors
     ///
-    /// Like [`Session::publish`], or if it has QoS 0.
-    pub fn queue(&mut self, publish: &PublishBuilder<'_>, has_slot: bool) -> Result<bool, Error> {
-        let (Some(pkid), Some(stored)) = (publish.pkid(), PublishRef::new(publish)) else {
-            return Err(closed_error());
-        };
-
-        if !self.needs_slot(publish)? {
-            return Ok(false);
-        }
-
-        if !has_slot {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "packet identifier used by another PUBLISH",
-            ));
-        }
-
-        self.store.set(pkid, EntryRef::Queued(stored))?;
-
-        Ok(true)
-    }
-
-    /// Sends a SUBSCRIBE with a new packet identifier, in use until the SUBACK.
-    ///
-    /// # Errors
-    ///
-    /// If all the identifiers are in use, or the store or the `write` closure failed.
-    pub fn subscribe<F>(&mut self, write: F) -> Result<NonZero<u16>, Error>
+    /// If all the identifiers are in use, or the store or the closure failed. Then nothing is sent.
+    pub fn commit_subscribe<'g, F>(&mut self, encode: F) -> Result<NonZero<u16>, Error>
     where
-        F: FnOnce(NonZero<u16>) -> Result<(), Error>,
+        F: FnOnce(NonZero<u16>) -> Result<Grant<'g>, Error>,
     {
-        self.send(EntryRef::Subscribe, write)
+        self.commit(EntryRef::Subscribe, encode)
     }
 
-    /// Sends an UNSUBSCRIBE with a new packet identifier, in use until the UNSUBACK.
+    /// Adds an UNSUBSCRIBE to the send buffer, like [`Session::commit_subscribe`].
     ///
     /// # Errors
     ///
-    /// If all the identifiers are in use, or the store or the `write` closure failed.
-    pub fn unsubscribe<F>(&mut self, write: F) -> Result<NonZero<u16>, Error>
+    /// Like [`Session::commit_subscribe`].
+    pub fn commit_unsubscribe<'g, F>(&mut self, encode: F) -> Result<NonZero<u16>, Error>
     where
-        F: FnOnce(NonZero<u16>) -> Result<(), Error>,
+        F: FnOnce(NonZero<u16>) -> Result<Grant<'g>, Error>,
     {
-        self.send(EntryRef::Unsubscribe, write)
+        self.commit(EntryRef::Unsubscribe, encode)
     }
 
-    /// Sends a packet with a new packet identifier, that is released if the packet is invalid.
-    fn send<F>(&mut self, entry: EntryRef<'_>, write: F) -> Result<NonZero<u16>, Error>
+    fn commit<'g, F>(&mut self, entry: EntryRef<'_>, encode: F) -> Result<NonZero<u16>, Error>
     where
-        F: FnOnce(NonZero<u16>) -> Result<(), Error>,
+        F: FnOnce(NonZero<u16>) -> Result<Grant<'g>, Error>,
     {
         let pkid = self.store.reserve()?;
 
-        let res = self.store.set(pkid, entry).and_then(|()| write(pkid));
+        let res = encode(pkid).and_then(|grant| {
+            self.store.set(pkid, entry)?;
 
-        if res.as_ref().is_err_and(|err| !err.is_io()) {
-            self.store.remove(pkid)?;
+            Ok(grant)
+        });
+
+        match res {
+            Ok(grant) => {
+                grant.commit();
+
+                Ok(pkid)
+            }
+            Err(err) => {
+                self.store.remove(pkid)?;
+
+                Err(err)
+            }
         }
-
-        res.map(|()| pkid)
     }
 
-    /// Sends the acknowledgement of the application for the last PUBLISH received.
+    /// Adds the acknowledgement of the application for the last PUBLISH received to the send buffer.
+    ///
+    /// The grant must contain the packet encoded.
     ///
     /// # Errors
     ///
-    /// If it's for another packet, it was already sent, or the `write` closure failed. The PUBLISH
-    /// still has to be acknowledged in the latter case.
-    pub fn ack<F>(&mut self, ack: PublishAck, write: F) -> Result<(), Error>
-    where
-        F: FnOnce() -> Result<(), Error>,
-    {
+    /// If it's for another packet, it was already sent, or the store failed. Then nothing is sent, and the
+    /// PUBLISH still has to be acknowledged.
+    pub fn commit_ack(&mut self, ack: PublishAck, grant: Grant<'_>) -> Result<(), Error> {
         self.pending_ack.ensure_matches(ack)?;
-
-        let is_qos2 = ack.qos() == Qos::ExactlyOnce;
 
         // Not when it's received: if the connection is closed before the application acknowledges it,
         // the PUBLISH sent again by the Server must be delivered
-        if is_qos2 {
+        if ack.qos() == Qos::ExactlyOnce {
             self.store.insert_received(ack.pkid())?;
         }
 
-        let res = write();
-
-        if is_qos2 && res.as_ref().is_err_and(|err| !err.is_io()) {
-            self.store.remove_received(ack.pkid())?;
-        }
-
-        res?;
-
+        grant.commit();
         self.pending_ack.clear();
 
         Ok(())
+    }
+
+    /// Adds the next packet to send again to the send buffer.
+    ///
+    /// The closure encodes the packet in the grant that it returns, or returns [`None`] if there is no
+    /// space. Then the packet is the next one also for the following call.
+    ///
+    /// # Errors
+    ///
+    /// If the store or the closure failed, the Network Connection must be closed.
+    pub fn commit_resend<'g, F>(&mut self, encode: F) -> Result<Resent, Error>
+    where
+        F: FnOnce(Resend<'_>) -> Result<Option<Grant<'g>>, Error>,
+    {
+        // Called only once, for the first packet that was not acknowledged
+        let mut encode = Some(encode);
+        let mut queued = false;
+
+        while let Some(pkid) = self.resend.front() {
+            let grant = self.store.get(pkid, |entry| {
+                let packet = match entry {
+                    // Never sent before
+                    Some(EntryRef::Queued(publish)) => {
+                        queued = true;
+
+                        Resend::Publish(publish.builder(pkid, false))
+                    }
+                    Some(EntryRef::Publish(publish)) => {
+                        Resend::Publish(publish.builder(pkid, true))
+                    }
+                    Some(EntryRef::PubRel) => Resend::PubRel(Response::PubRel(pkid)),
+                    // Acknowledged in the meantime
+                    _ => return None,
+                };
+
+                encode.take().map(|encode| encode(packet))
+            })?;
+
+            match grant.transpose()? {
+                Some(Some(grant)) => {
+                    if queued {
+                        // Before sending it, so it's never sent again without the DUP flag
+                        self.store.mark_sent(pkid)?;
+                    }
+
+                    grant.commit();
+                    self.resend.pop_front();
+
+                    return Ok(Resent::Added);
+                }
+                Some(None) => return Ok(Resent::NoSpace),
+                None => {
+                    self.resend.pop_front();
+                }
+            }
+        }
+
+        Ok(Resent::Finished)
     }
 
     /// Prepares to receive another packet, the application is done with the last one.
@@ -660,7 +631,7 @@ where
     /// - An acknowledgement that doesn't match a packet sent.
     ///
     /// There is no response for a PUBLISH that is delivered, since it's acknowledged by the
-    /// application with [`Session::ack`].
+    /// application with [`Session::commit_ack`].
     ///
     /// # Errors
     ///
@@ -783,6 +754,7 @@ where
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
+    use mcutt_core::bip_buffer::ArrayBuffer;
     use mcutt_core::bytes::Decode;
     use mcutt_store::MemoryStore;
     use pretty_assertions::assert_eq;
@@ -808,6 +780,68 @@ mod tests {
 
     fn qos2(pkid: NonZero<u16>) -> PublishBuilder<'static> {
         PublishBuilder::new("a/b", b"payload").qos(PublishQos::ExactlyOnce { pkid, dup: false })
+    }
+
+    /// Adds the packets to a buffer, that is then dropped.
+    trait Send {
+        fn publish(&mut self, publish: &PublishBuilder<'_>) -> Result<bool, Error>;
+        fn subscribe(&mut self) -> Result<NonZero<u16>, Error>;
+        fn unsubscribe(&mut self) -> Result<NonZero<u16>, Error>;
+        fn ack(&mut self, ack: PublishAck) -> Result<(), Error>;
+        fn resend(&mut self, packet: impl FnMut(Resend<'_>)) -> Result<bool, Error>;
+        /// Stores a PUBLISH that was never sent, like the previous versions.
+        fn queue(&mut self, publish: &PublishBuilder<'_>);
+    }
+
+    impl Send for AllocSession<MemoryStore> {
+        fn publish(&mut self, publish: &PublishBuilder<'_>) -> Result<bool, Error> {
+            let mut buffer = ArrayBuffer::<8>::new();
+            let (mut tx, _rx) = buffer.split();
+
+            self.commit_publish(publish, tx.allocate(8).unwrap())
+        }
+
+        fn subscribe(&mut self) -> Result<NonZero<u16>, Error> {
+            let mut buffer = ArrayBuffer::<8>::new();
+            let (mut tx, _rx) = buffer.split();
+
+            self.commit_subscribe(|_| Ok(tx.allocate(8).unwrap()))
+        }
+
+        fn unsubscribe(&mut self) -> Result<NonZero<u16>, Error> {
+            let mut buffer = ArrayBuffer::<8>::new();
+            let (mut tx, _rx) = buffer.split();
+
+            self.commit_unsubscribe(|_| Ok(tx.allocate(8).unwrap()))
+        }
+
+        fn ack(&mut self, ack: PublishAck) -> Result<(), Error> {
+            let mut buffer = ArrayBuffer::<8>::new();
+            let (mut tx, _rx) = buffer.split();
+
+            self.commit_ack(ack, tx.allocate(8).unwrap())
+        }
+
+        fn resend(&mut self, mut packet: impl FnMut(Resend<'_>)) -> Result<bool, Error> {
+            let mut buffer = ArrayBuffer::<8>::new();
+            let (mut tx, _rx) = buffer.split();
+
+            let resent = self.commit_resend(|resend| {
+                packet(resend);
+
+                Ok(tx.allocate(8))
+            })?;
+
+            Ok(resent == Resent::Added)
+        }
+
+        fn queue(&mut self, publish: &PublishBuilder<'_>) {
+            let stored = PublishRef::new(publish).unwrap();
+
+            self.store
+                .set(publish.pkid().unwrap(), EntryRef::Queued(stored))
+                .unwrap();
+        }
     }
 
     fn receive(session: &mut AllocSession<MemoryStore>, header: u8, pkid: NonZero<u16>) -> Handled {
@@ -837,20 +871,19 @@ mod tests {
     fn publish_needs_a_reserved_pkid() {
         let mut session = session();
 
-        let write = || panic!("must not be written");
-        assert!(session.publish(&qos1(pkid(1), false), true, write).is_err());
-        assert!(session.publish(&qos1(pkid(1), true), true, write).is_err());
+        assert!(session.publish(&qos1(pkid(1), false)).is_err());
+        assert!(session.publish(&qos1(pkid(1), true)).is_err());
 
         let id = session.reserve().unwrap();
-        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
+        session.publish(&qos1(id, false)).unwrap();
 
         // Already sent
-        assert!(session.publish(&qos1(id, false), true, write).is_err());
-        assert!(session.publish(&qos2(id), true, write).is_err());
+        assert!(session.publish(&qos1(id, false)).is_err());
+        assert!(session.publish(&qos2(id)).is_err());
         assert!(session.release(id).is_err());
 
         // Sent again
-        session.publish(&qos1(id, true), true, || Ok(())).unwrap();
+        session.publish(&qos1(id, true)).unwrap();
     }
 
     #[test]
@@ -865,28 +898,14 @@ mod tests {
     }
 
     #[test]
-    fn invalid_publish_keeps_the_reservation() {
-        let mut session = session();
-        let id = session.reserve().unwrap();
-
-        let invalid = || Err(Error::new(ErrorKind::Invalid, "test"));
-        session
-            .publish(&qos1(id, false), true, invalid)
-            .unwrap_err();
-        assert_eq!(session.store.state(id).unwrap(), Some(EntryState::Reserved));
-
-        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
-    }
-
-    #[test]
     fn invalid_subscribe_releases_the_pkid() {
         let mut session = session();
 
         session
-            .subscribe(|_| Err(Error::new(ErrorKind::Invalid, "test")))
+            .commit_subscribe(|_| Err(Error::new(ErrorKind::Invalid, "test")))
             .unwrap_err();
 
-        assert_eq!(session.unsubscribe(|_| Ok(())).unwrap(), pkid(1));
+        assert_eq!(session.unsubscribe().unwrap(), pkid(1));
     }
 
     #[test]
@@ -897,7 +916,7 @@ mod tests {
         // Only reserved
         assert_eq!(receive(&mut session, PUBACK, id), Handled::SKIP);
 
-        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
+        session.publish(&qos1(id, false)).unwrap();
 
         for header in [PUBREC, PUBCOMP, UNSUBACK] {
             assert_eq!(receive(&mut session, header, id), Handled::SKIP);
@@ -913,12 +932,12 @@ mod tests {
         let mut session = session();
         let id = session.reserve().unwrap();
 
-        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
+        session.publish(&qos1(id, false)).unwrap();
         assert_eq!(receive(&mut session, PUBACK, id), Handled::FREED);
 
         // The application is still handling the PUBACK
         assert_ne!(session.reserve().unwrap(), id);
-        assert!(session.publish(&qos1(id, true), true, || Ok(())).is_err());
+        assert!(session.publish(&qos1(id, true)).is_err());
 
         session.start_recv().unwrap();
         assert_eq!(session.reserve().unwrap(), id);
@@ -928,7 +947,7 @@ mod tests {
     fn repeated_pubrec_is_answered_but_not_delivered() {
         let mut session = session();
         let id = session.reserve().unwrap();
-        session.publish(&qos2(id), true, || Ok(())).unwrap();
+        session.publish(&qos2(id)).unwrap();
 
         let response = Response::PubRel(id);
         assert_eq!(
@@ -949,12 +968,8 @@ mod tests {
         let acked = session.reserve().unwrap();
         let unacked = session.reserve().unwrap();
 
-        session
-            .publish(&qos1(acked, false), true, || Ok(()))
-            .unwrap();
-        session
-            .publish(&qos1(unacked, false), true, || Ok(()))
-            .unwrap();
+        session.publish(&qos1(acked, false)).unwrap();
+        session.publish(&qos1(unacked, false)).unwrap();
         assert_eq!(receive(&mut session, PUBACK, acked), Handled::FREED);
 
         assert_eq!(mcutt_test::unacked(&session.into_store()), [unacked]);
@@ -981,8 +996,6 @@ mod tests {
                     }
                     Resend::PubRel(response) => (response.pkid(), true),
                 });
-
-                Ok(())
             })
             .unwrap()
         {}
@@ -999,12 +1012,10 @@ mod tests {
 
         let ids: [_; 4] = std::array::from_fn(|_| session.reserve().unwrap());
         // Not in the order of the identifiers
-        session
-            .publish(&qos1(ids[2], false), true, || Ok(()))
-            .unwrap();
-        session.publish(&qos2(ids[1]), true, || Ok(())).unwrap();
-        session.publish(&qos2(ids[0]), true, || Ok(())).unwrap();
-        let subscribe = session.subscribe(|_| Ok(())).unwrap();
+        session.publish(&qos1(ids[2], false)).unwrap();
+        session.publish(&qos2(ids[1])).unwrap();
+        session.publish(&qos2(ids[0])).unwrap();
+        let subscribe = session.subscribe().unwrap();
         let _ = receive(&mut session, PUBREC, ids[0]);
 
         let mut session = AllocSession::new(session.into_store());
@@ -1036,9 +1047,7 @@ mod tests {
 
             let reserved = session.reserve().unwrap();
             let sent = session.reserve().unwrap();
-            session
-                .publish(&qos1(sent, false), true, || Ok(()))
-                .unwrap();
+            session.publish(&qos1(sent, false)).unwrap();
             session.store.insert_received(pkid(9)).unwrap();
 
             let mut session = AllocSession::new(session.into_store());
@@ -1088,7 +1097,7 @@ mod tests {
             session.connected(&connect, &connack(false)).unwrap();
             assert_eq!(session.handle(&publish).unwrap(), Handled::DELIVER);
             if acked {
-                session.ack(PublishAck::PubRec(pkid(9)), || Ok(())).unwrap();
+                session.ack(PublishAck::PubRec(pkid(9))).unwrap();
             }
 
             let mut session = AllocSession::new(session.into_store());
@@ -1104,7 +1113,7 @@ mod tests {
         let mut session = session();
         let qos0 = PublishBuilder::new("a/b", b"payload");
         assert!(!session.needs_slot(&qos0).unwrap());
-        assert!(!session.publish(&qos0, false, || Ok(())).unwrap());
+        assert!(!session.publish(&qos0).unwrap());
 
         assert!(session.needs_slot(&qos1(pkid(1), false)).is_err());
 
@@ -1114,20 +1123,13 @@ mod tests {
         assert!(session.needs_slot(&qos1(one, false)).unwrap());
         assert!(session.needs_slot(&qos2(two)).unwrap());
 
-        let write = || panic!("must not be written");
-        assert!(session.publish(&qos1(one, false), false, write).is_err());
-        // An invalid packet doesn't take the slot
-        let invalid = || Err(Error::new(ErrorKind::Invalid, "test"));
-        assert!(session.publish(&qos1(one, false), true, invalid).is_err());
-        assert!(session.needs_slot(&qos1(one, false)).unwrap());
-
-        assert!(session.publish(&qos1(one, false), true, || Ok(())).unwrap());
-        assert!(session.publish(&qos2(two), true, || Ok(())).unwrap());
+        assert!(session.publish(&qos1(one, false)).unwrap());
+        assert!(session.publish(&qos2(two)).unwrap());
 
         // In flight, the slot is not used
         assert!(session.needs_slot(&qos1(one, false)).is_err());
         assert!(!session.needs_slot(&qos1(one, true)).unwrap());
-        assert!(!session.publish(&qos1(one, true), true, || Ok(())).unwrap());
+        assert!(!session.publish(&qos1(one, true)).unwrap());
 
         // Acknowledged
         let _ = receive(&mut session, PUBACK, one);
@@ -1138,9 +1140,9 @@ mod tests {
     fn freed_by_the_last_acknowledgement() {
         let mut session = session();
         let [one, two, reserved] = std::array::from_fn(|_| session.reserve().unwrap());
-        session.publish(&qos1(one, false), true, || Ok(())).unwrap();
-        session.publish(&qos2(two), true, || Ok(())).unwrap();
-        let unsubscribe = session.unsubscribe(|_| Ok(())).unwrap();
+        session.publish(&qos1(one, false)).unwrap();
+        session.publish(&qos2(two)).unwrap();
+        let unsubscribe = session.unsubscribe().unwrap();
 
         for (header, pkid, freed) in [
             // Ignored
@@ -1174,12 +1176,10 @@ mod tests {
         );
 
         let ids: [_; 4] = std::array::from_fn(|_| session.reserve().unwrap());
-        session
-            .publish(&qos1(ids[0], false), true, || Ok(()))
-            .unwrap();
-        session.publish(&qos2(ids[1]), true, || Ok(())).unwrap();
-        session.publish(&qos2(ids[2]), true, || Ok(())).unwrap();
-        session.subscribe(|_| Ok(())).unwrap();
+        session.publish(&qos1(ids[0], false)).unwrap();
+        session.publish(&qos2(ids[1])).unwrap();
+        session.publish(&qos2(ids[2])).unwrap();
+        session.subscribe().unwrap();
         let _ = receive(&mut session, PUBREC, ids[1]);
 
         let mut session = AllocSession::new(session.into_store());
@@ -1190,7 +1190,7 @@ mod tests {
         );
         assert_eq!(session.in_flight().unwrap(), 3);
 
-        session.queue(&qos1(ids[3], false), true).unwrap();
+        session.queue(&qos1(ids[3], false));
         let clean = connect.clean_session();
         assert_eq!(
             session.connected(&clean, &connack(false)).unwrap(),
@@ -1207,9 +1207,9 @@ mod tests {
         session.connected(&connect, &connack(false)).unwrap();
 
         let ids: [_; 3] = std::array::from_fn(|_| session.reserve().unwrap());
-        session.publish(&qos2(ids[2]), true, || Ok(())).unwrap();
-        assert!(session.queue(&qos1(ids[1], false), true).unwrap());
-        assert!(session.queue(&qos2(ids[0]), true).unwrap());
+        session.publish(&qos2(ids[2])).unwrap();
+        session.queue(&qos1(ids[1], false));
+        session.queue(&qos2(ids[0]));
 
         let sent = |session: &mut AllocSession<MemoryStore>, count| {
             session.reset().unwrap();
@@ -1223,8 +1223,6 @@ mod tests {
                             panic!("unexpected {packet:?}");
                         };
                         sent.push((publish.pkid().unwrap(), publish.publish_qos().dup()));
-
-                        Ok(())
                     })
                     .unwrap()
             {}
@@ -1245,48 +1243,13 @@ mod tests {
     }
 
     #[test]
-    fn queue_needs_a_reserved_pkid_and_a_slot() {
-        let mut session = session();
-        let id = session.reserve().unwrap();
-
-        let qos0 = PublishBuilder::new("a/b", b"payload");
-        let err = session.queue(&qos0, true).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Closed);
-        assert!(session.queue(&qos1(pkid(9), false), true).is_err());
-        assert!(session.queue(&qos1(id, false), false).is_err());
-
-        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
-        // Already stored
-        assert!(!session.queue(&qos1(id, true), false).unwrap());
-        assert!(session.queue(&qos1(id, false), true).is_err());
-    }
-
-    #[test]
-    fn publish_is_stored_with_an_io_error() {
-        let mut session = session();
-        let id = session.reserve().unwrap();
-        let fail = || {
-            let kind = ErrorKind::StdIo(std::io::ErrorKind::BrokenPipe);
-
-            Err(Error::new(kind, "test"))
-        };
-
-        let qos0 = PublishBuilder::new("a/b", b"payload");
-        assert!(session.publish(&qos0, false, fail).is_err());
-
-        assert!(session.publish(&qos1(id, false), true, fail).unwrap());
-        assert!(!session.publish(&qos1(id, true), false, fail).unwrap());
-        assert_eq!(session.store.state(id).unwrap(), Some(EntryState::PubAck));
-    }
-
-    #[test]
     fn reset_forgets_the_previous_connection() {
         let connect = persistent("id");
         let mut session = session();
         session.connected(&connect, &connack(false)).unwrap();
 
         let id = session.reserve().unwrap();
-        session.publish(&qos1(id, false), true, || Ok(())).unwrap();
+        session.publish(&qos1(id, false)).unwrap();
         assert_eq!(receive(&mut session, PUBACK, id), Handled::FREED);
         let publish = Packet::consume(&[0x32, 5, 0, 1, b'a', 0, 9]).unwrap();
         assert_eq!(session.handle(&publish).unwrap(), Handled::DELIVER);

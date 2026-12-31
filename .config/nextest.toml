@@ -1,3 +1,7 @@
+[profile.default]
+# The timeout of a test can't stop an async one that blocks its thread
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 [profile.ci]
 global-timeout = "10m"
 retries = 3

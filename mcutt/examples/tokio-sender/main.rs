@@ -115,17 +115,8 @@ async fn main() -> color_eyre::Result<()> {
             let publish = PublishBuilder::new("interval/seconds", value.as_slice())
                 .qos(PublishQos::AtLeastOnce { pkid, dup: false });
 
-            // It's stored while the connection is lost, up to the maximum in flight
-            match writer.publish(publish).await {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::MaxInflight => {
-                    warn!(seconds, "too many messages stored, skipping one");
-
-                    unacked.lock().unwrap().remove(&pkid);
-                    writer.release_pkid(pkid)?;
-                }
-                Err(err) => return Err(color_eyre::Report::from(err)),
-            }
+            // It waits while the connection is lost, or if there are too many in flight
+            writer.publish(publish).await?;
         }
 
         // The broker could still have to receive them, if the connection was lost

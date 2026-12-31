@@ -12,6 +12,11 @@ pub struct UnsubscribeBuilder<T> {
 }
 
 impl<T> UnsubscribeBuilder<T> {
+    /// Changes the packet identifier, for a packet created before it's assigned.
+    pub fn set_pkid(&mut self, pkid: NonZero<u16>) {
+        self.pkid = pkid;
+    }
+
     /// Creates an unsubscribe packet with the packet identifier and the filters.
     pub fn new<S>(pkid: NonZero<u16>, topic_filters: T) -> Self
     where

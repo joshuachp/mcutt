@@ -27,21 +27,11 @@ mcutt-core = { workspace = true, features = ["std"] }
 mcutt-packets = { workspace = true, features = ["std", "mqtt_3_1_1"] }
 mcutt-session = { workspace = true, features = ["std"] }
 mcutt-store = { workspace = true, features = ["alloc"] }
-mio = { workspace = true, features = ["os-poll", "net", "os-ext"] }
+mio = { workspace = true, features = ["os-poll", "net"] }
 rustls = { workspace = true, optional = true, features = ["std"] }
 # Only for the spans, the events are logged with the macros of mcutt-core
 tracing = { workspace = true, optional = true, features = ["std", "attributes"] }
 url = { workspace = true, features = ["std"] }
-
-[target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["event", "time"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_System_Threading",
-] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true, features = ["pthread", "signal"] }

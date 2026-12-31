@@ -29,8 +29,8 @@ use mcutt_embedded::embedded_tls::{
 use mcutt_embedded::mcutt_packets::v3::packet::Packet;
 use mcutt_embedded::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_embedded::{
-    ConnectError, Connector, Receiver, Sender, TcpConnector, TcpError, TlsBuffers, TlsConnector,
-    TlsError,
+    Connect, ConnectError, Receiver, Sender, Split, TcpConnector, TcpError, TlsBuffers,
+    TlsConnector, TlsError,
 };
 use mcutt_test::tls::ServerTls;
 use pretty_assertions::assert_eq;
@@ -40,7 +40,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use self::common::{
-    CLIENT_ID, MockBroker, MockPeer, TestStore, connack, publish_qos1, qos1, timed, unacked,
+    AsyncBroker, AsyncPeer, CLIENT_ID, TEST_TIMEOUT, TestStore, connack, publish_qos1, qos1,
+    unacked,
 };
 
 const MTU: usize = 576;
@@ -218,49 +219,47 @@ async fn forward(stack: Stack<'_>, broker: std::net::SocketAddr, chunk: usize, s
 }
 
 /// Runs the two stacks and the test.
-fn with_stacks<F, Fut>(broker: MockBroker, chunk: usize, test: F)
+async fn with_stacks<F, Fut>(broker: AsyncBroker, chunk: usize, test: F)
 where
-    F: FnOnce(Stack<'static>, MockBroker) -> Fut + Send + 'static,
+    F: FnOnce(Stack<'static>, AsyncBroker) -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
-    with_recorded_stacks(broker, chunk, |stack, broker, _| test(stack, broker));
+    with_recorded_stacks(broker, chunk, |stack, broker, _| test(stack, broker)).await;
 }
 
 /// Like [`with_stacks`], but it also records the bytes sent by the client.
-fn with_recorded_stacks<F, Fut>(broker: MockBroker, chunk: usize, test: F)
+async fn with_recorded_stacks<F, Fut>(broker: AsyncBroker, chunk: usize, test: F)
 where
-    F: FnOnce(Stack<'static>, MockBroker, Sent) -> Fut + Send + 'static,
+    F: FnOnce(Stack<'static>, AsyncBroker, Sent) -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
-    timed(move || async move {
-        let (up, down) = <(Arc<Mutex<Pipe>>, Arc<Mutex<Pipe>>)>::default();
-        let cable = Cable {
-            rx: Arc::clone(&down),
-            tx: Arc::clone(&up),
-        };
-        let (client, mut client_runner) = stack([10, 0, 0, 1], cable, 1);
-        let (server, mut server_runner) = stack([10, 0, 0, 2], Cable { rx: up, tx: down }, 2);
-        let addr = broker.addr();
-        let sent = Sent::default();
+    let (up, down) = <(Arc<Mutex<Pipe>>, Arc<Mutex<Pipe>>)>::default();
+    let cable = Cable {
+        rx: Arc::clone(&down),
+        tx: Arc::clone(&up),
+    };
+    let (client, mut client_runner) = stack([10, 0, 0, 1], cable, 1);
+    let (server, mut server_runner) = stack([10, 0, 0, 2], Cable { rx: up, tx: down }, 2);
+    let addr = broker.addr();
+    let sent = Sent::default();
 
-        tokio::select! {
-            // The server must listen before the client connects
-            biased;
+    tokio::select! {
+        // The server must listen before the client connects
+        biased;
 
-            // One listens for the next connection while another one is closing
-            _ = async {
-                tokio::join!(
-                    forward(server, addr, chunk, &sent),
-                    forward(server, addr, chunk, &sent),
-                    forward(server, addr, chunk, &sent),
-                )
-            } => {}
-            () = dns(server) => {}
-            _ = client_runner.run() => {}
-            _ = server_runner.run() => {}
-            () = test(client, broker, Arc::clone(&sent)) => {}
-        }
-    });
+        // One listens for the next connection while another one is closing
+        _ = async {
+            tokio::join!(
+                forward(server, addr, chunk, &sent),
+                forward(server, addr, chunk, &sent),
+                forward(server, addr, chunk, &sent),
+            )
+        } => {}
+        () = dns(server) => {}
+        _ = client_runner.run() => {}
+        _ = server_runner.run() => {}
+        () = test(client, broker, Arc::clone(&sent)) => {}
+    }
 }
 
 fn tcp(stack: Stack<'static>, host: &'static str) -> TcpConnector<'static> {
@@ -319,11 +318,12 @@ fn tls<P: CryptoProvider>(
 
 type Client = mcutt_embedded::Client<'static, NoopRawMutex, TestStore, 8192, 8192>;
 
-fn client() -> Client {
-    mcutt_embedded::Client::builder(CLIENT_ID)
-        .store(TestStore::new())
-        .build()
-        .unwrap()
+fn client() -> Box<Client> {
+    common::with_big_stack(|| {
+        let builder = mcutt_embedded::Client::builder(CLIENT_ID).store(TestStore::new());
+
+        Box::new(builder.build().unwrap())
+    })
 }
 
 /// Polls the future only once.
@@ -345,22 +345,23 @@ fn payload(id: u16) -> Vec<u8> {
 }
 
 /// Sends the messages and answers the ones of the client.
-fn serve(mut peer: MockPeer) -> std::thread::JoinHandle<MockPeer> {
-    std::thread::spawn(move || {
+fn serve(mut peer: AsyncPeer) -> tokio::task::JoinHandle<AsyncPeer> {
+    tokio::spawn(async move {
         for id in 1..=MESSAGES {
-            peer.send(&publish_qos1("a/b", id, false, &payload(id)));
+            peer.send(&publish_qos1("a/b", id, false, &payload(id)))
+                .await;
         }
 
         let (mut acks, mut publishes) = (0, 0);
         while acks < MESSAGES || publishes < MESSAGES {
-            let packet = peer.expect_packet("PUBLISH or PUBACK");
+            let packet = peer.expect_packet("PUBLISH or PUBACK").await;
             if packet.packet_type() == 4 {
                 acks += 1;
                 assert_eq!(packet.pkid(), acks);
             } else {
                 publishes += 1;
                 assert_eq!(packet.publish().payload, payload(publishes));
-                peer.send(&common::puback(packet.pkid()));
+                peer.send(&common::puback(packet.pkid())).await;
             }
         }
 
@@ -369,20 +370,16 @@ fn serve(mut peer: MockPeer) -> std::thread::JoinHandle<MockPeer> {
 }
 
 /// Exchanges the messages in both directions, dropping all the futures each time they wait.
-async fn exchange<C: Connector>(connector: &mut C, broker: MockBroker)
-where
-    C::Error: std::fmt::Debug,
-{
+async fn exchange<C: Split>(connector: &mut C, broker: AsyncBroker) {
     let mut client = client();
+    let mut duplex = client.duplex(connector).unwrap();
+    let (mut reader, writer) = duplex.split();
 
-    // Also on a second connection
-    for _ in 0..2 {
+    // Also on the next connections, with the same halves
+    for connection in 0..4 {
         let accept = broker.accept_later(connack(false, 0));
-        let mut connection = client.connect(connector).await.unwrap();
-        let server = serve(accept.join().unwrap().0);
-
-        let mut duplex = connection.duplex();
-        let (mut reader, writer) = duplex.split();
+        assert!(reader.connect().await.is_ok());
+        let server = serve(accept.await.unwrap().0);
 
         let (mut received, mut acked, mut sent) = (0, 0, 0);
         let mut ack = None;
@@ -423,69 +420,94 @@ where
         while !server.is_finished() {
             assert!(once(reader.recv()).await.is_none());
         }
-        server.join().unwrap();
+        let mut peer = server.await.unwrap();
+
+        if connection % 2 == 0 {
+            // Closed by the Server
+            drop(peer);
+        } else {
+            // Closed by the client, for a protocol violation
+            peer.send(&connack(false, 0)).await;
+        }
+        assert!(reader.recv().await.is_err());
     }
 
-    assert_eq!(unacked(&client.into_store()), []);
+    drop(reader);
+    drop(duplex);
+    let sent = common::with_big_stack(|| unacked(&client.into_store()));
+    assert_eq!(sent, []);
 }
 
 #[rstest]
-fn tcp_loses_nothing(#[values(7, 2048)] chunk: usize) {
-    with_stacks(MockBroker::new(), chunk, |stack, broker| async move {
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn tcp_loses_nothing(#[values(7, 2048)] chunk: usize) {
+    with_stacks(AsyncBroker::new(), chunk, |stack, broker| async move {
         exchange(&mut tcp(stack, HOST), broker).await;
-    });
+    })
+    .await;
 }
 
 #[rstest]
-fn tls_loses_nothing(#[values(7, 2048)] chunk: usize) {
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn tls_loses_nothing(#[values(7, 2048)] chunk: usize) {
     let server = ServerTls::new();
 
-    with_stacks(MockBroker::tls(&server), chunk, move |stack, broker| {
+    with_stacks(AsyncBroker::tls(&server), chunk, move |stack, broker| {
         let provider = Provider::new(&server);
 
         async move { exchange(&mut tls(stack, "localhost", provider), broker).await }
-    });
+    })
+    .await;
 }
 
 /// The DISCONNECT is sent even if the connection is dropped immediately after it.
-#[test]
-fn disconnect_is_sent() {
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn disconnect_is_sent() {
     let server = ServerTls::new();
 
-    with_stacks(MockBroker::tls(&server), 2048, move |stack, broker| {
+    with_stacks(AsyncBroker::tls(&server), 2048, move |stack, broker| {
         let provider = Provider::new(&server);
 
         async move {
             let mut client = client();
             let mut connector = tls(stack, "localhost", provider);
             let accept = broker.accept_later(connack(false, 0));
-            let connection = client.connect(&mut connector).await.unwrap();
-            let mut peer = accept.join().unwrap().0;
+            let mut duplex = client.duplex(&mut connector).unwrap();
+            duplex.connect().await.unwrap();
+            let mut peer = accept.await.unwrap().0;
 
-            connection.disconnect().await.unwrap();
-            drop(connection);
+            duplex.disconnect().await.unwrap();
+            drop(duplex);
             connector.flush().await.unwrap();
             drop(connector);
 
-            let packet = tokio::task::spawn_blocking(move || {
-                let packet = peer.expect_packet("DISCONNECT");
-                peer.assert_closed();
+            let packet = tokio::spawn(async move {
+                let packet = peer.expect_packet("DISCONNECT").await;
+                peer.assert_closed().await;
 
                 packet
             });
             assert_eq!(packet.await.unwrap().header, 0xE0);
         }
-    });
+    })
+    .await;
 }
 
 /// The connector can be used again after its future was dropped at any point.
-#[test]
-fn dropped_connect_can_be_retried() {
-    with_stacks(MockBroker::new(), 2048, |stack, broker| async move {
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn dropped_connect_can_be_retried() {
+    with_stacks(AsyncBroker::new(), 2048, |stack, broker| async move {
         let mut connector = tcp(stack, HOST);
 
         for polls in 0..20 {
-            let mut connect = Box::pin(connector.connect());
+            let (mut reader, _writer) = connector.split();
+            let mut connect = Box::pin(reader.connect());
             for _ in 0..polls {
                 if once(&mut connect).await.is_some() {
                     break;
@@ -495,18 +517,19 @@ fn dropped_connect_can_be_retried() {
 
         let mut client = client();
         // The dropped connections could still be waiting to be accepted
-        let answer = std::thread::spawn(move || {
+        let answer = tokio::spawn(async move {
             loop {
-                let mut peer = broker.accept();
-                if peer.next_packet(common::WAIT).is_some() {
-                    peer.send(&connack(false, 0));
+                let mut peer = broker.accept().await;
+                if peer.next_packet(common::WAIT).await.is_some() {
+                    peer.send(&connack(false, 0)).await;
 
                     return peer;
                 }
             }
         });
+        let mut duplex = client.duplex(&mut connector).unwrap();
         loop {
-            match client.connect(&mut connector).await.map(drop) {
+            match duplex.connect().await.map(drop) {
                 Ok(()) => break,
                 // Nothing is listening while all the tasks still forward the dropped connections
                 Err(ConnectError::Connector(TcpError::Connect(
@@ -515,18 +538,82 @@ fn dropped_connect_can_be_retried() {
                 Err(err) => panic!("{err}"),
             }
         }
-        answer.join().unwrap();
-    });
+        answer.await.unwrap();
+    })
+    .await;
+}
+
+/// The connection of the TLS connector is dropped at any point, also in the middle of the handshake.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn dropped_tls_connect_can_be_retried() {
+    let server = ServerTls::new();
+
+    with_stacks(AsyncBroker::tls(&server), 2048, move |stack, broker| {
+        let provider = Provider::new(&server);
+
+        async move {
+            // A dropped one fails in its handshake
+            tokio::spawn(async move {
+                loop {
+                    let mut peer = broker.accept().await;
+                    tokio::spawn(async move {
+                        if peer.next_packet(common::WAIT).await.is_some() {
+                            peer.send(&connack(false, 0)).await;
+                            tokio::time::sleep(common::WAIT).await;
+                        }
+                    });
+                }
+            });
+
+            let mut connector = tls(stack, "localhost", provider);
+            let mut client = client();
+            let mut duplex = client.duplex(&mut connector).unwrap();
+
+            let mut dropped = 0;
+            for polls in 0..60 {
+                let mut connect = Box::pin(duplex.connect());
+                let mut connected = false;
+                for _ in 0..polls {
+                    if let Some(res) = once(&mut connect).await {
+                        connected = res.is_ok();
+                        break;
+                    }
+                }
+                drop(connect);
+
+                if connected {
+                    break;
+                }
+                dropped += 1;
+            }
+            assert!(dropped > 5, "{dropped}");
+
+            if duplex.connect().await.is_err() {
+                // The other tasks still forward the dropped connections, or it was already connected
+                while duplex.recv().await.is_ok() {}
+                while duplex.connect().await.is_err() {
+                    yield_now().await;
+                }
+            }
+            let publish = PublishBuilder::new("a/b", b"payload");
+            duplex.publish(publish).await.unwrap();
+        }
+    })
+    .await;
 }
 
 /// The Server must have a certificate for the name, signed by the authority.
 #[rstest]
 #[case::other_name("example.com", false)]
 #[case::other_authority("localhost", true)]
-fn tls_verifies_the_server(#[case] name: &'static str, #[case] other_authority: bool) {
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn tls_verifies_the_server(#[case] name: &'static str, #[case] other_authority: bool) {
     let server = ServerTls::new();
 
-    with_stacks(MockBroker::tls(&server), 2048, move |stack, broker| {
+    with_stacks(AsyncBroker::tls(&server), 2048, move |stack, broker| {
         let trusted = if other_authority {
             ServerTls::new()
         } else {
@@ -535,11 +622,16 @@ fn tls_verifies_the_server(#[case] name: &'static str, #[case] other_authority: 
         let provider = Provider::new(&trusted);
 
         async move {
-            let _accept = broker.accept_thread();
+            let _accept = broker.accept_task();
             let mut client = client();
             let mut connector = tls(stack, name, provider);
 
-            let err = client.connect(&mut connector).await.map(drop).unwrap_err();
+            let err = client
+                .duplex(&mut connector)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -550,53 +642,74 @@ fn tls_verifies_the_server(#[case] name: &'static str, #[case] other_authority: 
                 "{err}"
             );
         }
-    });
+    })
+    .await;
 }
 
 /// It's an error, instead of trusting any Server.
-#[test]
-fn tls_needs_a_verifier() {
-    with_stacks(MockBroker::new(), 2048, |stack, broker| async move {
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn tls_needs_a_verifier() {
+    with_stacks(AsyncBroker::new(), 2048, |stack, broker| async move {
         let mut client = client();
         let provider = UnsecureProvider::new::<Aes128GcmSha256>(OsRng);
         let mut connector = tls(stack, "localhost", provider);
 
-        let err = client.connect(&mut connector).await.map(drop).unwrap_err();
+        let err = client
+            .duplex(&mut connector)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, ConnectError::Connector(TlsError::NoVerifier)),
             "{err}"
         );
-        broker.assert_no_client();
-    });
+        broker.assert_no_client().await;
+    })
+    .await;
 }
 
-#[test]
-fn unknown_host() {
-    with_stacks(MockBroker::new(), 2048, |stack, _broker| async move {
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn unknown_host() {
+    with_stacks(AsyncBroker::new(), 2048, |stack, _broker| async move {
         let mut client = client();
         let mut connector = tcp(stack, "broker.example.com");
 
-        let err = client.connect(&mut connector).await.map(drop).unwrap_err();
+        let err = client
+            .duplex(&mut connector)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, ConnectError::Connector(TcpError::Dns(_))),
             "{err}"
         );
-    });
+    })
+    .await;
 }
 
 /// The first address never answers, the next one must be tried before the timeout.
-#[test]
-fn next_address_is_tried() {
-    with_stacks(MockBroker::new(), 2048, |stack, broker| async move {
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn next_address_is_tried() {
+    with_stacks(AsyncBroker::new(), 2048, |stack, broker| async move {
         let mut client = client();
         let mut connector = tcp(stack, NAME);
         let accept = broker.accept_later(connack(false, 0));
 
-        let connect = client.connect(&mut connector);
+        let mut duplex = client.duplex(&mut connector).unwrap();
+        let connect = duplex.connect();
         let res = tokio::time::timeout(std::time::Duration::from_secs(8), connect).await;
         assert!(matches!(res, Ok(Ok(_))), "{res:?}");
-        accept.join().unwrap();
-    });
+        accept.await.unwrap();
+    })
+    .await;
 }
 
 /// Returns the length of the encrypted records.
@@ -617,12 +730,14 @@ fn records(mut bytes: &[u8]) -> Vec<usize> {
 #[rstest]
 #[case::default(None, 16384)]
 #[case::negotiated(Some(MaxFragmentLength::Bits9), 512)]
-fn tls_records_are_not_too_big(#[case] max: Option<MaxFragmentLength>, #[case] limit: usize) {
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn tls_records_are_not_too_big(#[case] max: Option<MaxFragmentLength>, #[case] limit: usize) {
     const TX: usize = 32 * 1024;
     let server = ServerTls::new();
 
     with_recorded_stacks(
-        MockBroker::tls(&server),
+        AsyncBroker::tls(&server),
         2048,
         move |stack, broker, sent| {
             let provider = Provider::new(&server);
@@ -638,19 +753,23 @@ fn tls_records_are_not_too_big(#[case] max: Option<MaxFragmentLength>, #[case] l
                 if let Some(max) = max {
                     connector = connector.max_fragment_length(max);
                 }
-                let mut client = mcutt_embedded::Client::builder(CLIENT_ID)
-                    .store(TestStore::new())
-                    .build::<NoopRawMutex, 8192, TX>()
-                    .unwrap();
+                let mut client = common::with_big_stack(|| {
+                    let builder =
+                        mcutt_embedded::Client::builder(CLIENT_ID).store(TestStore::new());
+
+                    Box::new(builder.build::<NoopRawMutex, 8192, TX>().unwrap())
+                });
 
                 let accept = broker.accept_later(connack(false, 0));
-                let connection = client.connect(&mut connector).await.unwrap();
-                let mut peer = accept.join().unwrap().0;
+                let mut connection = client.duplex(&mut connector).unwrap();
+                connection.connect().await.unwrap();
+                let mut peer = accept.await.unwrap().0;
 
                 let payload = vec![0x42; limit + 4000];
                 let expected = payload.clone();
-                let received = tokio::task::spawn_blocking(move || {
+                let received = tokio::spawn(async move {
                     peer.next_packet(common::WAIT)
+                        .await
                         .map(|packet| packet.publish().payload)
                 });
                 connection
@@ -665,5 +784,6 @@ fn tls_records_are_not_too_big(#[case] max: Option<MaxFragmentLength>, #[case] l
                 assert!(received.is_some_and(|payload| payload == expected));
             }
         },
-    );
+    )
+    .await;
 }

@@ -5,9 +5,10 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group};
 use mcutt::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt::mcutt_tokio::Options;
 
 use crate::common::tokio_client::{self, bench_async, runtime};
-use crate::common::{PAYLOADS, sync_client};
+use crate::common::{MAX_SEND, PAYLOADS, sync_client};
 
 /// Messages sent before waiting for all of them to be received.
 ///
@@ -77,7 +78,7 @@ mod sync_receive {
 
     /// Connects the client that sends the messages, its acknowledgements are received by another thread.
     pub fn publisher() -> eyre::Result<WriterHalf> {
-        let client = connect("mcutt-bench-sync-publisher", Options::new())?;
+        let client = connect("mcutt-bench-sync-publisher", super::publisher_options())?;
         let (mut reader, writer) = client.split();
 
         // Until the connection is closed at the end of the benchmark
@@ -190,7 +191,7 @@ mod tokio_receive {
 
     /// Connects the client that sends the messages, its acknowledgements are received by another task.
     pub async fn publisher() -> eyre::Result<WriterHalf> {
-        let client = connect("mcutt-bench-tokio-publisher", Options::new()).await?;
+        let client = connect("mcutt-bench-tokio-publisher", super::publisher_options()).await?;
         let (mut reader, writer) = client.split();
 
         // Until the connection is closed at the end of the benchmark
@@ -257,6 +258,11 @@ mod tokio_receive {
     }
 }
 
+/// The biggest payload doesn't fit in the default limit, because of the headers.
+fn publisher_options() -> Options {
+    Options::new().max_send_size(MAX_SEND)
+}
+
 fn bench(c: &mut Criterion, name: &str, requested: RequestedQos) {
     let acked = requested != RequestedQos::AtMostOnce;
     let rt = runtime();
@@ -305,4 +311,8 @@ fn ack_qos1(c: &mut Criterion) {
     bench(c, "receive ack qos1", RequestedQos::AtLeastOnce);
 }
 
-criterion_group!(benches, qos0, ack_qos1);
+criterion_group! {
+    name = benches;
+    config = crate::config();
+    targets = qos0, ack_qos1
+}

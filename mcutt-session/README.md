@@ -14,7 +14,8 @@ Most applications should use the [`mcutt`][mcutt] crate instead of this one.
 ## Features
 
 - No I/O, the clients read and write the socket
-- State of the session, and the responses to the broker
+- State of the session, the send buffer, and the responses to the broker
+- Traits to send and receive, implemented by the clients
 - Parsing of the `mqtt://` and `mqtts://` URLs
 - Limits, detection of dead connections and backoff
 - State of the TLS sessions, with the `rustls` feature

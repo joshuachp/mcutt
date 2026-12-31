@@ -69,7 +69,7 @@ impl<'c> ClientBuilder<'c> {
     /// Sets the store that keeps the packets sent until they are acknowledged.
     ///
     /// It can have the packets of a previous client. The PUBLISH and PUBREL packets not acknowledged
-    /// are sent again after [`Client::connect`], with the same identifiers and before any other packet
+    /// are sent again after [`Duplex::connect`](crate::Duplex::connect), with the same identifiers and before any other packet
     /// [MQTT-4.4.0-1]. The packets are discarded with a clean session, or if the previous connection
     /// had one [MQTT-3.1.2-6]. The client id must be the same of the previous client.
     pub fn store<T>(self, store: T) -> ClientBuilder<'c, T>
@@ -120,7 +120,7 @@ impl<'c, T> ClientBuilder<'c, T> {
 
     /// Sets the username and the password.
     ///
-    /// They are sent in clear if the connector doesn't use TLS.
+    /// They are sent in clear if the socket doesn't use TLS.
     pub fn username_password(mut self, username: &'c str, password: &'c [u8]) -> Self {
         self.config.connect.username_password(username, password);
         self
@@ -129,7 +129,7 @@ impl<'c, T> ClientBuilder<'c, T> {
     /// Sets how long to wait for the Server, the default is
     /// [10 seconds](ClientBuilder::DEFAULT_TIMEOUT). With [`Duration::MAX`] it waits forever.
     ///
-    /// It's for the connector, and then for the CONNACK. It's used only when connecting.
+    /// It's for the socket, and then for the CONNACK. It's used only when connecting.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.config.timeout = timeout;
         self
@@ -160,7 +160,8 @@ where
     /// - `RX`: Size of the biggest packet that can be received. A bigger PUBLISH is acknowledged and
     ///   skipped, so the message is lost. For any other packet the connection is closed.
     /// - `TX`: Size of the biggest packet that can be sent. A bigger one is an error, also when it's
-    ///   one of the store.
+    ///   one of the store. It's also the size of the send buffer, so with a bigger one more packets can be
+    ///   written together.
     ///
     /// The sizes are for the whole packet, with the fixed header.
     ///
@@ -178,6 +179,8 @@ where
         let max_inflight = self
             .max_inflight
             .map_or(T::SLOTS, |max| max.get().min(T::SLOTS));
+        // Without a slot no identifier can be reserved
+        let max_inflight = NonZero::new(max_inflight).unwrap_or(NonZero::<u16>::MIN);
 
         Client::create(self.config, max_inflight, self.store)
     }
