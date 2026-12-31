@@ -202,7 +202,6 @@ impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVE
         let entry = self.slot(pkid).and_then(|slot| {
             Some(match slot.state? {
                 EntryState::Reserved => EntryRef::Reserved,
-                EntryState::Queued => EntryRef::Queued(slot.message.get()),
                 EntryState::PubAck | EntryState::PubRec => EntryRef::Publish(slot.message.get()),
                 EntryState::PubComp => EntryRef::PubRel,
                 EntryState::SubAck => EntryRef::Subscribe,
@@ -221,25 +220,11 @@ impl<const SLOTS: usize, const TOPIC: usize, const PAYLOAD: usize, const RECEIVE
             .filter(|slot| slot.state.is_some())
             .ok_or(Error::new(ErrorKind::Invalid, "packet identifier not used"))?;
 
-        if let EntryRef::Queued(publish) | EntryRef::Publish(publish) = &entry {
+        if let EntryRef::Publish(publish) = &entry {
             slot.message.set(publish)?;
         }
 
         slot.state = Some(entry.state());
-        slot.seq = seq;
-
-        Ok(())
-    }
-
-    fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        let seq = self.next_seq();
-
-        let slot = self
-            .slot_mut(pkid)
-            .filter(|slot| slot.state == Some(EntryState::Queued))
-            .ok_or(Error::new(ErrorKind::Invalid, "PUBLISH not queued"))?;
-
-        slot.state = Some(slot.message.qos.sent());
         slot.seq = seq;
 
         Ok(())
@@ -360,11 +345,9 @@ mod tests {
         let pkid = store.reserve().unwrap();
 
         for publish in [publish("long", b""), publish("a", b"too long")] {
-            for entry in [EntryRef::Queued(publish), EntryRef::Publish(publish)] {
-                let err = store.set(pkid, entry).unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::PacketTooBig);
-                assert_eq!(store.state(pkid).unwrap(), Some(EntryState::Reserved));
-            }
+            let err = store.set(pkid, EntryRef::Publish(publish)).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PacketTooBig);
+            assert_eq!(store.state(pkid).unwrap(), Some(EntryState::Reserved));
         }
 
         // The longest ones

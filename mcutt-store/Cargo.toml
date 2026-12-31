@@ -24,6 +24,8 @@ sqlite = ["alloc", "dep:rusqlite", "mcutt-core/std", "mcutt-packets/std"]
 vendored = ["rusqlite?/bundled"]
 # Generate the bindings of the native libraries of the enabled dependencies, it needs libclang
 bindgen = ["rusqlite?/buildtime_bindgen"]
+# Tests for the implementations of the store, not part of the public API
+conformance = []
 # Log with tracing in the SQLite store
 tracing = ["mcutt-core/tracing"]
 # Log with the log crate in the SQLite store

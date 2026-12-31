@@ -22,7 +22,8 @@ embedded systems, that uses [embassy](https://embassy.dev) and never allocates.
 - Client for embedded systems without an allocator, generic over the network stack
 - QoS 0, 1 and 2, the application acknowledges the messages after processing them
 - Persistent sessions, the messages not acknowledged are sent again after a reconnection
-- Pluggable store for the messages not acknowledged, in memory or in an SQLite database
+- Pluggable store for the messages not acknowledged, in memory, in an SQLite database, or on a NOR flash
+  for the embedded client
 - Keep alive, and detection of dead connections
 - Explicit reconnection, with a helper for the backoff
 - TLS using [rustls](https://docs.rs/rustls), or [embedded-tls](https://docs.rs/embedded-tls) for the

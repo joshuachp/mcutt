@@ -24,6 +24,9 @@ use tokio::net::{TcpSocket, TcpStream};
 
 pub use mcutt_test::*;
 
+#[cfg(feature = "flash")]
+pub mod flash;
+
 /// Discards the logs of `defmt`, that needs a global logger to link.
 #[cfg(feature = "defmt")]
 mod logger {

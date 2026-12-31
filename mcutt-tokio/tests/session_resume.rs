@@ -11,7 +11,7 @@ use mcutt_tokio::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_tokio::mcutt_store::{
     EntryRef, EntryState, MemoryStore, PublishRef, SqliteStore, Store, StoredQos,
 };
-use mcutt_tokio::{Receiver, Sender};
+use mcutt_tokio::{Options, Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -466,4 +466,73 @@ async fn resend_after_a_restart_with_sqlite() {
     assert!(matches!(client.recv().await.unwrap(), Packet::PubAck(_)));
 
     assert_eq!(unacked(&client.into_store()), [second, released]);
+}
+
+/// Only the packets in flight are in the database, and all of them are sent again before the new ones.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn only_the_packets_in_flight_are_stored() {
+    const MAX_SIZE: usize = 100;
+
+    let limits = |max| {
+        builder().options(
+            Options::new()
+                .max_inflight(NonZero::new(max).unwrap())
+                .max_send_size(MAX_SIZE),
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcutt.db");
+
+    let store = SqliteStore::open(&path).unwrap();
+    let (_broker, client, peer) = connect_with_store(store, limits(3), false).await;
+    let (mut reader, writer) = client.split();
+    // The header is 2 bytes, then the topic and the identifier
+    let big = [b'x'; MAX_SIZE - 2 - 5 - 2];
+    let payloads: [&[u8]; 3] = [b"first", &big, b"third"];
+    let mut sent = Vec::new();
+    for payload in payloads {
+        sent.push(send_publish(&writer, payload, qos1).await);
+    }
+
+    // It waits for an acknowledgement, and then for a connection
+    let pkid = writer.reserve_pkid().unwrap();
+    let waiting = PublishBuilder::new("a/b", b"waiting").qos(qos1(pkid));
+    tokio::time::timeout(SHORT, writer.publish(waiting))
+        .await
+        .unwrap_err();
+    let too_big = [b'x'; MAX_SIZE - 2 - 5 - 2 + 1];
+    let too_big = PublishBuilder::new("a/b", &too_big).qos(qos1(pkid));
+    let err = writer.publish(too_big).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PacketTooBig);
+    drop(peer);
+    reader.recv().await.unwrap_err();
+    tokio::time::timeout(SHORT, writer.publish(waiting))
+        .await
+        .unwrap_err();
+    drop((reader, writer));
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(unacked(&store), sent);
+
+    // Also with a lower limit
+    let (_broker, mut client, mut peer) = connect_with_store(store, limits(2), true).await;
+    let next = client.reserve_pkid().unwrap();
+    let publish = PublishBuilder::new("a/b", b"new").qos(qos1(next));
+    let err = client.publish(publish).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MaxInflight);
+    assert!(tokio::time::timeout(SHORT, client.recv()).await.is_err());
+    for (pkid, payload) in sent.iter().zip(payloads) {
+        assert_resent(&mut peer, *pkid, 1, payload).await;
+    }
+
+    for pkid in &sent[..2] {
+        let err = client.publish(publish).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MaxInflight);
+        peer.send(&puback(pkid.get())).await;
+        assert!(matches!(client.recv().await.unwrap(), Packet::PubAck(_)));
+    }
+    client.publish(publish).await.unwrap();
+    assert_eq!(peer.expect_packet("PUBLISH").await.pkid(), next.get());
 }

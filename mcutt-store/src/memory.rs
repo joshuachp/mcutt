@@ -106,26 +106,6 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        let seq = self.next_seq();
-
-        match self.slab.get_mut(index_from_pkid(pkid)) {
-            Some(item) if item.entry.state() == EntryState::Queued => {
-                // The placeholder is always replaced
-                if let Entry::Queued(publish) = core::mem::replace(&mut item.entry, Entry::Reserved)
-                {
-                    *item = Item {
-                        seq,
-                        entry: Entry::Publish(publish),
-                    };
-                }
-
-                Ok(())
-            }
-            _ => Err(Error::new(ErrorKind::Invalid, "PUBLISH not queued")),
-        }
-    }
-
     fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
         self.slab.remove(index_from_pkid(pkid));
 

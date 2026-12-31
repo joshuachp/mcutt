@@ -223,6 +223,8 @@ struct Traffic<I> {
     ping: bool,
     /// There could be packets of the previous connections to send again.
     resending: bool,
+    /// Size of the next packet to send again, if it was already read from the store and it didn't fit.
+    resend_len: usize,
     /// A packet was sent since the last keep alive tick.
     sent: bool,
     /// The socket was full on the last write.
@@ -245,6 +247,7 @@ impl<I> Traffic<I> {
             responses: Responses::default(),
             ping: false,
             resending: false,
+            resend_len: 0,
             sent: false,
             blocked: false,
             finished: false,
@@ -859,6 +862,26 @@ where
         self.add_responses()?;
 
         while self.traffic.resending {
+            let needed = self.traffic.resend_len;
+
+            // Without reading the packet from the store again
+            if !self.tx.fits(needed) {
+                if !consumer.read().is_empty() {
+                    // Added after these are written
+                    break;
+                }
+
+                if needed <= self.tx.capacity() {
+                    self.tx.reset(consumer);
+                } else if !self.tx.resize(consumer, needed) {
+                    // It could be stored when the limit was higher, so it's always sent
+                    return Err(Error::new(
+                        ErrorKind::PacketTooBig,
+                        "to send again the packets stored",
+                    ));
+                }
+            }
+
             let Self {
                 session,
                 traffic,
@@ -887,23 +910,15 @@ where
             })?;
 
             match resent {
-                Resent::Added => traffic.end += added as u64,
+                Resent::Added => {
+                    traffic.end += added as u64;
+                    traffic.resend_len = 0;
+                }
                 Resent::Finished => {
                     traffic.resending = false;
                     self.changed = true;
                 }
-                // The next ones are added after these are written
-                Resent::NoSpace if !consumer.read().is_empty() => break,
-                Resent::NoSpace if needed <= tx.capacity() => tx.reset(consumer),
-                // It could be stored when the limit was higher, so it's always sent
-                Resent::NoSpace => {
-                    if !tx.resize(consumer, needed) {
-                        return Err(Error::new(
-                            ErrorKind::PacketTooBig,
-                            "to send again the packets stored",
-                        ));
-                    }
-                }
+                Resent::NoSpace => traffic.resend_len = needed,
             }
         }
 
@@ -1215,6 +1230,7 @@ where
 mod tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
+    use core::cell::Cell;
 
     use mcutt_core::bip_buffer::{ArrayBuffer, HeapBuffer};
     use mcutt_core::bytes::Decode;
@@ -1737,9 +1753,10 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::PacketTooBig);
     }
 
-    /// Store that fails to change the entries.
+    /// Store that can fail to change the entries, and counts how many are read.
     struct FailingStore {
         store: MemoryStore,
+        reads: Cell<usize>,
         fail: bool,
     }
 
@@ -1766,17 +1783,13 @@ mod tests {
         where
             F: FnOnce(Option<EntryRef<'_>>) -> R,
         {
+            self.reads.set(self.reads.get() + 1);
             self.store.get(pkid, f)
         }
 
         fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error> {
             self.check()?;
             self.store.set(pkid, entry)
-        }
-
-        fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-            self.check()?;
-            self.store.mark_sent(pkid)
         }
 
         fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
@@ -1826,10 +1839,46 @@ mod tests {
         }
     }
 
+    /// Also if it's sent one byte at a time, a packet is read again only once if there was no space for it.
+    #[test]
+    fn packets_are_read_only_to_send_them_again() {
+        const COUNT: usize = 20;
+
+        let store = FailingStore {
+            store: MemoryStore::new(),
+            reads: Cell::new(0),
+            fail: false,
+        };
+        let options = small().max_inflight(NonZero::new(64).unwrap());
+        let mut client = Client::with_store(store, options);
+        client.connect();
+        let reads = |client: &Client<FailingStore>| client.state.session.store.reads.get();
+
+        for _ in 0..=COUNT {
+            let pkid = client.reserve();
+            added(client.publish(&qos1(pkid, b"1234567890")));
+            client.flush();
+        }
+        client.receive(0x40, NonZero::<u16>::MIN);
+        assert_eq!(reads(&client), 0);
+
+        client.lose();
+        client.connect();
+        client.take_sent();
+        while client.state.traffic.resending {
+            client.write(1);
+        }
+        client.flush();
+
+        assert_eq!(client.take_sent().len(), COUNT);
+        assert!(reads(&client) <= 2 * COUNT, "{} reads", reads(&client));
+    }
+
     #[test]
     fn nothing_is_sent_if_it_is_not_stored() {
         let store = FailingStore {
             store: MemoryStore::new(),
+            reads: Cell::new(0),
             fail: false,
         };
         let mut client = Client::with_store(store, Options::new());

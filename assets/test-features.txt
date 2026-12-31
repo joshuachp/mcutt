@@ -5,6 +5,7 @@ mcutt-core/std
 mcutt-core/tracing
 mcutt-embedded/embassy-net
 mcutt-embedded/embedded-tls
+mcutt-embedded/flash
 mcutt-embedded/log
 mcutt-packets/alloc
 mcutt-packets/mqtt_3_1_1
@@ -17,6 +18,7 @@ mcutt-session/std
 mcutt-session/tracing
 mcutt-store/alloc
 mcutt-store/bindgen
+mcutt-store/conformance
 mcutt-store/heapless
 mcutt-store/log
 mcutt-store/sqlite

@@ -19,6 +19,7 @@ enable the stores of this one.
 - `SqliteStore`, that keeps the packets in an SQLite database when the application restarts, with the
   `sqlite` feature
 - `HeaplessStore`, that has a fixed size and never allocates, with the `heapless` feature
+- The store on a NOR flash is in [`mcutt-embedded`](https://docs.rs/mcutt-embedded)
 - Logs of the `SqliteStore` with [tracing](https://docs.rs/tracing) or [log](https://docs.rs/log)
 - `Format` of [defmt](https://docs.rs/defmt) for the types, with the `defmt` feature
 - `no_std` without the `sqlite` feature
