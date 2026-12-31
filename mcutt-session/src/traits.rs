@@ -37,8 +37,10 @@ pub mod send {
     /// The identifier can be reserved again only after the next call to [`Receiver::recv`], so the
     /// application must be done with the acknowledgement before it.
     ///
-    /// The packets not acknowledged are kept in the [`Store`]. Without a clean session, they are sent again
-    /// automatically on the next connection, before any other packet.
+    /// The packets not acknowledged are kept in the [`Store`]. They are sent again automatically on the
+    /// next connection, before any other packet, if the Server still has the session. Otherwise they are
+    /// discarded, and the application must publish again the messages without a PUBACK or PUBREC, see
+    /// [lost session](mcutt_store#lost-session).
     ///
     /// # Lost connection
     ///
@@ -81,8 +83,9 @@ pub mod send {
         /// Sends a PUBLISH packet.
         ///
         /// The packet identifier of a PUBLISH with QoS 1 or 2 must be reserved with
-        /// [`Sender::reserve_pkid`]. On success the packet is in the [`Store`] until it's acknowledged,
-        /// but it could still have to be sent if the connection is lost. On error it was not accepted,
+        /// [`Sender::reserve_pkid`]. On success the packet is in the [`Store`] until the application
+        /// [handled](mcutt_store#states) its acknowledgement, or the session is lost. But it could still have to be
+        /// sent if the connection is lost. On error it was not accepted,
         /// and the identifier is still reserved.
         ///
         /// It waits:
@@ -104,7 +107,8 @@ pub mod send {
         /// A packet bigger than [`Options::max_send_size`] is an error with [`ErrorKind::PacketTooBig`].
         ///
         /// A PUBLISH that was not acknowledged can be sent again, with the same identifier and the DUP
-        /// flag. It's not needed on a new connection, since the Client already does it.
+        /// flag. It's not needed on a new connection: the Client already does it if the Server has the session, and
+        /// otherwise it must be a new message.
         fn publish(
             &self,
             publish: PublishBuilder<'_>,
@@ -161,6 +165,10 @@ pub mod send {
         /// and not returned [MQTT-4.3.3-2]. Neither is an acknowledgement that doesn't match a packet
         /// sent.
         ///
+        /// A message is delivered when its PUBACK or PUBREC is returned. The next call confirms that the
+        /// application handled it: only then the message is removed from the [`Store`], and the PUBREL is sent
+        /// for a PUBREC. See the [states](mcutt_store#states).
+        ///
         /// On any other error the Network Connection is closed, and the client can connect again.
         ///
         /// If nothing is received for a whole keep alive after a PINGREQ,
@@ -209,8 +217,10 @@ pub mod local {
     /// The identifier can be reserved again only after the next call to [`Receiver::recv`], so the
     /// application must be done with the acknowledgement before it.
     ///
-    /// The packets not acknowledged are kept in the [`Store`]. Without a clean session, they are sent again
-    /// automatically on the next connection, before any other packet.
+    /// The packets not acknowledged are kept in the [`Store`]. They are sent again automatically on the
+    /// next connection, before any other packet, if the Server still has the session. Otherwise they are
+    /// discarded, and the application must publish again the messages without a PUBACK or PUBREC, see
+    /// [lost session](mcutt_store#lost-session).
     ///
     /// # Lost connection
     ///
@@ -272,8 +282,9 @@ pub mod local {
         /// Sends a PUBLISH packet.
         ///
         /// The packet identifier of a PUBLISH with QoS 1 or 2 must be reserved with
-        /// [`Sender::reserve_pkid`]. On success the packet is in the [`Store`] until it's acknowledged,
-        /// but it could still have to be sent if the connection is lost. On error it was not accepted,
+        /// [`Sender::reserve_pkid`]. On success the packet is in the [`Store`] until the application
+        /// [handled](mcutt_store#states) its acknowledgement, or the session is lost. But it could still have to be
+        /// sent if the connection is lost. On error it was not accepted,
         /// and the identifier is still reserved.
         ///
         /// It waits:
@@ -295,7 +306,8 @@ pub mod local {
         /// A packet bigger than [`Options::max_send_size`] is an error with [`ErrorKind::PacketTooBig`].
         ///
         /// A PUBLISH that was not acknowledged can be sent again, with the same identifier and the DUP
-        /// flag. It's not needed on a new connection, since the Client already does it.
+        /// flag. It's not needed on a new connection: the Client already does it if the Server has the session, and
+        /// otherwise it must be a new message.
         async fn publish(&self, publish: PublishBuilder<'_>) -> Result<(), Self::Error>;
 
         /// Sends a SUBSCRIBE packet, returning the packet identifier assigned to it.
@@ -354,6 +366,10 @@ pub mod local {
         /// and not returned [MQTT-4.3.3-2]. Neither is an acknowledgement that doesn't match a packet
         /// sent.
         ///
+        /// A message is delivered when its PUBACK or PUBREC is returned. The next call confirms that the
+        /// application handled it: only then the message is removed from the [`Store`], and the PUBREL is sent
+        /// for a PUBREC. See the [states](mcutt_store#states).
+        ///
         /// On any other error the Network Connection is closed, and the client can connect again.
         ///
         /// If nothing is received for a whole keep alive after a PINGREQ, the connection is lost.
@@ -403,8 +419,10 @@ pub mod blocking {
     /// The identifier can be reserved again only after the next call to [`Receiver::recv`], so the
     /// application must be done with the acknowledgement before it.
     ///
-    /// The packets not acknowledged are kept in the [`Store`]. Without a clean session, they are sent again
-    /// automatically on the next connection, before any other packet.
+    /// The packets not acknowledged are kept in the [`Store`]. They are sent again automatically on the
+    /// next connection, before any other packet, if the Server still has the session. Otherwise they are
+    /// discarded, and the application must publish again the messages without a PUBACK or PUBREC, see
+    /// [lost session](mcutt_store#lost-session).
     ///
     /// # Lost connection
     ///
@@ -436,8 +454,9 @@ pub mod blocking {
         /// Sends a PUBLISH packet.
         ///
         /// The packet identifier of a PUBLISH with QoS 1 or 2 must be reserved with
-        /// [`Sender::reserve_pkid`]. On success the packet is in the [`Store`] until it's acknowledged,
-        /// but it could still have to be sent if the connection is lost. On error it was not accepted,
+        /// [`Sender::reserve_pkid`]. On success the packet is in the [`Store`] until the application
+        /// [handled](mcutt_store#states) its acknowledgement, or the session is lost. But it could still have to be
+        /// sent if the connection is lost. On error it was not accepted,
         /// and the identifier is still reserved.
         ///
         /// It waits:
@@ -459,7 +478,8 @@ pub mod blocking {
         /// A packet bigger than [`Options::max_send_size`] is an error with [`ErrorKind::PacketTooBig`].
         ///
         /// A PUBLISH that was not acknowledged can be sent again, with the same identifier and the DUP
-        /// flag. It's not needed on a new connection, since the Client already does it.
+        /// flag. It's not needed on a new connection: the Client already does it if the Server has the session, and
+        /// otherwise it must be a new message.
         fn publish(&self, publish: PublishBuilder<'_>) -> Result<(), Error>;
 
         /// Sends a PUBLISH packet, limiting how long it waits before it's added to the buffer.
@@ -518,6 +538,10 @@ pub mod blocking {
         /// otherwise an error is returned. A duplicate PUBLISH with QoS 2 is acknowledged by the Client
         /// and not returned [MQTT-4.3.3-2]. Neither is an acknowledgement that doesn't match a packet
         /// sent.
+        ///
+        /// A message is delivered when its PUBACK or PUBREC is returned. The next call confirms that the
+        /// application handled it: only then the message is removed from the [`Store`], and the PUBREL is sent
+        /// for a PUBREC. See the [states](mcutt_store#states).
         ///
         /// On any other error the Network Connection is closed, and the client can connect again.
         ///

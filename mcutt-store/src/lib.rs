@@ -12,6 +12,73 @@
 //! It's the Session state of the Client: the PUBLISH and PUBREL packets sent, and the PUBLISH packets
 //! with QoS 2 received, that are not completely acknowledged.
 //!
+//! # States
+//!
+//! A packet changes state only after the application _handled_ its acknowledgement: when it calls `recv` again
+//! after the one that returned it. To connect again, or to take the store from the client, is the same. Until then
+//! the message is in the store, so the application can first mark it as delivered.
+//!
+//! **A message is delivered at the PUBACK with QoS 1, and at the PUBREC with QoS 2.** The Server is then
+//! responsible for it [MQTT-4.3.3-2]. The PUBCOMP only frees the identifier.
+//!
+//! These are the states of a PUBLISH sent, see [`EntryState`]:
+//!
+//! | State | Event | Next state | In the store | Sent |
+//! | ----- | ----- | ---------- | ------------ | ---- |
+//! | `Reserved` | `publish` accepts it | `PubAck` with QoS 1, `PubRec` with QoS 2 | The message | PUBLISH |
+//! | `PubAck` | PUBACK received | `PubAck` | The message | |
+//! | `PubAck` | **PUBACK handled** | Free | Nothing | |
+//! | `PubRec` | PUBREC received | `PubRec` | The message | |
+//! | `PubRec` | **PUBREC handled** | `PubComp` | Only the identifier | PUBREL |
+//! | `PubComp` | PUBCOMP received | `PubComp` | Only the identifier | |
+//! | `PubComp` | **PUBCOMP handled** | Free | Nothing | |
+//! | `PubAck`, `PubRec` | Connected, the Server has the session | The same | The message | PUBLISH with DUP |
+//! | `PubComp` | Connected, the Server has the session | The same | Only the identifier | PUBREL |
+//! | `PubAck`, `PubRec`, `PubComp` | Connected, the session is lost or clean | Free | Nothing | |
+//!
+//! And these are the ones of a PUBLISH received with QoS 2, see [`Store::is_received`]:
+//!
+//! | State | Event | Next state | Sent |
+//! | ----- | ----- | ---------- | ---- |
+//! | Unknown | PUBLISH received, `recv` returns it | Unknown | |
+//! | Unknown | **`ack` called by the application** | Received | PUBREC |
+//! | Received | The same PUBLISH received, `recv` doesn't return it | Received | PUBREC |
+//! | Received | PUBREL received | Unknown | PUBCOMP |
+//! | Received | Connected, the session is lost or clean | Unknown | |
+//!
+//! ## Lost session
+//!
+//! The packets belong to a Session. The client discards them if it's a clean one, or if the Server doesn't have it
+//! anymore: the `session_present` of the CONNACK is `false`. It logs how many messages were discarded.
+//!
+//! Then **the application must publish again** the messages without a PUBACK or PUBREC, as new ones. The others
+//! were delivered, also if the PUBCOMP was not received. Some things to consider:
+//!
+//! - The identifiers of the messages discarded are free as soon as the client is connected. If the application
+//!   uses them as the key of a map, and inserting a new message returns an old one, the old one was discarded.
+//! - A message can be received twice, also with QoS 2: the Server could have it, but the acknowledgement was
+//!   lost. "Exactly once" is guaranteed only while the session exists.
+//! - Some brokers, like Mosquitto, send a message with QoS 2 to the subscribers only after the PUBREL. If they lose
+//!   the session between the PUBREC and the PUBREL that message is lost. See [below](#waiting-for-the-pubcomp) to
+//!   prefer a duplicate instead.
+//! - A `publish` that is still waiting is not discarded, since it's not in the store. It continues in the new session,
+//!   so the application must not publish that message again.
+//! - After a restart, a message could be only in the store. Keep a copy of it, or read it with [`Store::unacked`] and
+//!   [`Store::get`] before creating the client. An [`EntryRef::PubRel`] was already delivered.
+//! - If the store fails while connecting, or the system loses power, only some of the packets could be discarded. The
+//!   next connection can then have the session. After an [`ErrorKind::Store`](mcutt_core::bytes::ErrorKind::Store)
+//!   while connecting, consider all of them lost.
+//!
+//! ## Waiting for the PUBCOMP
+//!
+//! An application that prefers a duplicate over a lost message can consider the ones with QoS 2 delivered at the
+//! PUBCOMP, instead of the PUBREC. It must keep its own copy of the message until then, also after a restart, since
+//! only the identifier is in the store after the PUBREC. If the session is lost, it also publishes again the messages
+//! with a PUBREC but without a PUBCOMP.
+//!
+//! The message is received twice if the broker had already sent it to the subscribers: when only the PUBCOMP was lost,
+//! or always with the brokers that don't wait for the PUBREL.
+//!
 //! # Feature flags
 //!
 //! - `alloc`: Enables `MemoryStore`, and the owned `Entry`. It needs an allocator.
@@ -105,7 +172,7 @@ pub trait Store {
     ///
     /// If it fails while the packets are sent again, the connection is closed. The packets must be sent
     /// in order [MQTT-4.6.0-1], so it's the same for the next ones until the entry can be read, or it's
-    /// discarded by a clean session.
+    /// discarded by a clean session or since the Server [lost it](crate#lost-session).
     ///
     /// # Errors
     ///
@@ -159,7 +226,7 @@ pub trait Store {
     /// Calls the closure with the client id of the Session the packets belong to [MQTT-3.1.3-2].
     ///
     /// It's [`None`] if the Session must not be resumed, for example after a clean session
-    /// [MQTT-3.1.2-6].
+    /// [MQTT-3.1.2-6]. The Server must also have it, or the packets are [discarded](crate#lost-session).
     ///
     /// It returns the value of the closure.
     ///
@@ -290,7 +357,7 @@ pub enum EntryRef<'a> {
     Publish(PublishRef<'a>),
     /// PUBREL sent and not acknowledged by a PUBCOMP.
     ///
-    /// The message is not needed after the PUBREC, since it must not be sent again
+    /// The message was delivered with the PUBREC. It's not needed anymore, since it must not be sent again
     /// [MQTT-4.3.3-1].
     PubRel,
     /// SUBSCRIBE sent and not acknowledged by a SUBACK.
@@ -365,6 +432,8 @@ impl From<EntryRef<'_>> for Entry {
 }
 
 /// What a packet identifier in use is waiting for.
+///
+/// See the [states](crate#states) for when it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum EntryState {

@@ -11,6 +11,7 @@ use mcutt_tokio::mcutt_packets::v3::Qos;
 use mcutt_tokio::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_tokio::mcutt_packets::v3::subscribe::ack::SubAckCode;
 use mcutt_tokio::mcutt_packets::v3::subscribe::topic::RequestedQos;
+use mcutt_tokio::mcutt_store::{EntryRef, PublishRef, Store, StoredQos};
 use mcutt_tokio::{Options, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -760,5 +761,60 @@ async fn reconnects_after_losing_the_network() -> eyre::Result<()> {
     publisher.disconnect().await?;
 
     // Removes the session from the broker
+    TestClient::connect_with(&options).await?.disconnect().await
+}
+
+/// If the broker lost the session, the application sends again the messages that were not delivered.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the MQTT broker"]
+async fn lost_session_is_sent_again_by_the_application() -> eyre::Result<()> {
+    let topic = unique_topic("lost");
+    let mut subscriber = TestClient::connect("lost-subscriber").await?;
+    subscriber
+        .subscribe(&[(&topic, RequestedQos::ExactlyOnce)])
+        .await?;
+
+    let options = TestClient::builder("lost");
+    let persistent = options.clone().persistent_session();
+    let mut client = TestClient::connect_with(&persistent).await?;
+    // It also waits for the PUBCOMP, the broker delivers it only after the PUBREL
+    client
+        .publish(&topic, b"delivered", Qos::ExactlyOnce)
+        .await?;
+
+    // As if the connection was lost before the PUBCOMP, and before sending the other one
+    let mut store = client.into_store();
+    let released = store.reserve()?;
+    store.set(released, EntryRef::PubRel)?;
+    let lost = store.reserve()?;
+    let publish = PublishRef {
+        topic: &topic,
+        payload: b"lost",
+        qos: StoredQos::ExactlyOnce,
+        retain: false,
+    };
+    store.set(lost, EntryRef::Publish(publish))?;
+
+    // Removes the session from the broker
+    TestClient::connect_with(&options)
+        .await?
+        .disconnect()
+        .await?;
+
+    let mut client = TestClient::connect_with_store(&persistent, store).await?;
+    assert!(!client.session_present());
+    client.publish(&topic, b"lost", Qos::ExactlyOnce).await?;
+    client.publish(&topic, b"end", Qos::ExactlyOnce).await?;
+
+    for payload in ["delivered", "lost", "end"] {
+        let expected = Message::new(topic.as_str(), payload, Qos::ExactlyOnce);
+        assert_eq!(subscriber.recv_message().await?, expected);
+    }
+
+    client.disconnect().await?;
+    subscriber.disconnect().await?;
+
     TestClient::connect_with(&options).await?.disconnect().await
 }

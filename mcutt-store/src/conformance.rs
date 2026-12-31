@@ -44,16 +44,12 @@ macro_rules! store_tests {
     };
 }
 
-pub use crate::store_tests;
-
-const MESSAGE: PublishRef<'static> = PublishRef {
+const PUBLISH: EntryRef<'static> = EntryRef::Publish(PublishRef {
     topic: "a/b",
     payload: b"payload",
     qos: StoredQos::ExactlyOnce,
     retain: false,
-};
-
-const PUBLISH: EntryRef<'static> = EntryRef::Publish(MESSAGE);
+});
 
 /// Returns the identifiers not acknowledged.
 pub fn unacked(store: &impl Store) -> Vec<NonZero<u16>> {

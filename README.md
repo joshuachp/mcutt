@@ -21,7 +21,8 @@ embedded systems, that uses [embassy](https://embassy.dev) and never allocates.
 - Sync and tokio clients, that can be split to send and receive from different threads or tasks
 - Client for embedded systems without an allocator, generic over the network stack
 - QoS 0, 1 and 2, the application acknowledges the messages after processing them
-- Persistent sessions, the messages not acknowledged are sent again after a reconnection
+- Persistent sessions, the messages not acknowledged are sent again after a reconnection if the broker still
+  has the session
 - Pluggable store for the messages not acknowledged, in memory, in an SQLite database, or on a NOR flash
   for the embedded client
 - Keep alive, and detection of dead connections

@@ -15,7 +15,8 @@ It's also available from the [`mcutt`][mcutt] crate, with the `tokio` feature.
 
 - QoS 0, 1 and 2, the application acknowledges the messages after processing them
 - Can be split to send and receive from different tasks
-- Persistent sessions, the messages not acknowledged are sent again after a reconnection
+- Persistent sessions, the messages not acknowledged are sent again after a reconnection if the broker still
+  has the session
 - Pluggable store for the messages not acknowledged, in memory or in an SQLite database with the
   `sqlite` feature of [mcutt-store](https://docs.rs/mcutt-store)
 - Keep alive, and detection of dead connections

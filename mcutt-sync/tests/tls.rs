@@ -21,11 +21,12 @@ use pretty_assertions::assert_eq;
 use rstest::rstest;
 
 use self::common::{
-    CLIENT_ID, CONN_TIMEOUT, SHORT, WAIT, publish_later, recv_and_ack, send_publish, url,
+    CLIENT_ID, CONN_TIMEOUT, SHORT, WAIT, publish_later, recv_and_ack, recv_pubrec, send_publish,
+    url,
 };
 use mcutt_test::{
     MockBroker, MockPeer, TEST_TIMEOUT, connack, pingresp, puback, pubcomp, publish_qos0,
-    publish_qos1, pubrec, qos1, qos2,
+    publish_qos1, qos1, qos2,
 };
 
 /// Too big for the socket buffers.
@@ -95,8 +96,7 @@ fn sends_and_receives(#[case] version: &'static SupportedProtocolVersion) {
 
     let pkid = send_publish(&client, b"qos2", qos2);
     assert_eq!(peer.expect_packet("PUBLISH").publish().payload, b"qos2");
-    peer.send(&pubrec(pkid.get()));
-    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, pkid.get());
     assert_eq!(peer.expect_packet("PUBREL").pkid(), pkid.get());
     peer.send(&pubcomp(pkid.get()));
     assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));

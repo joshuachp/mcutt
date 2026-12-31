@@ -75,14 +75,6 @@ fn assert_max_inflight<S: Sender>(sender: &S) {
     sender.release_pkid(pkid).unwrap();
 }
 
-#[track_caller]
-fn assert_publish(peer: &mut MockPeer, pkid: NonZero<u16>, dup: bool, payload: &[u8]) {
-    let publish = peer.expect_packet("PUBLISH").publish();
-
-    assert_eq!((publish.pkid, publish.dup), (Some(pkid.get()), dup));
-    assert_eq!(publish.payload, payload);
-}
-
 /// Receives the PUBACK for a packet.
 fn acknowledge<R: Receiver>(client: &mut R, peer: &mut MockPeer, pkid: NonZero<u16>) {
     peer.send(&puback(pkid.get()));
@@ -754,4 +746,21 @@ fn many_writers_during_the_reconnections() {
             .collect();
         assert_eq!(order, Vec::from_iter(0..MESSAGES), "writer {id}");
     }
+}
+
+/// The packets of a lost session are discarded, so there is a slot for the one waiting.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+fn lost_session_frees_the_slots() {
+    let (broker, client, mut peer) = persistent_client(1);
+    let (mut reader, writer) = client.split();
+    let sent = send_publish(&writer, b"sent", qos1);
+    assert_publish(&mut peer, sent, false, b"sent");
+    let later = publish_later(&writer, [b"waiting"], qos1);
+
+    lose(&mut reader, peer);
+    let mut peer = reconnect!(broker, reader, false);
+    let [waiting] = later.join().unwrap();
+    assert_publish(&mut peer, waiting, false, b"waiting");
+    peer.assert_no_packet(SHORT);
 }

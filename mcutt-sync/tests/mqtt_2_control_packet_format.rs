@@ -7,7 +7,6 @@ use std::num::NonZero;
 use std::time::Duration;
 
 use mcutt_sync::mcutt_packets::v3::connect::KeepAlive;
-use mcutt_sync::mcutt_packets::v3::packet::Packet;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use mcutt_sync::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_sync::mcutt_packets::v3::subscribe::topic::RequestedQos;
@@ -105,8 +104,7 @@ fn mqtt_2_2_2_1_pubrel_reserved_flags() {
     let pkid = send_publish(&client, b"payload", qos2).get();
     peer.expect_packet("PUBLISH");
 
-    peer.send(&pubrec(pkid));
-    client.recv().expect("PUBREC");
+    recv_pubrec(&mut client, &mut peer, pkid);
 
     let pkt = peer.expect_packet("PUBREL");
     assert_eq!(pkt.header, 0x62);
@@ -252,8 +250,7 @@ fn mqtt_2_3_1_3_pkid_reusable_after_ack(#[case] kind: &'static str) {
             client.recv().expect("PUBACK");
         }
         "QOS2" => {
-            peer.send(&pubrec(pkid));
-            client.recv().expect("PUBREC");
+            recv_pubrec(&mut client, &mut peer, pkid);
             let rel = peer.expect_packet("PUBREL");
             assert_eq!(rel.header, 0x62);
             peer.send(&pubcomp(pkid));
@@ -357,8 +354,7 @@ fn mqtt_2_3_1_6_pubrel_has_publish_pkid() {
     let pkid = send_publish(&client, b"payload", qos2).get();
     peer.expect_packet("PUBLISH");
 
-    peer.send(&pubrec(pkid));
-    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, pkid);
 
     let rel = peer.expect_packet("PUBREL");
     assert_eq!(rel.header, 0x62);

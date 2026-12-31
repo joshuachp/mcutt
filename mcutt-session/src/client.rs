@@ -30,7 +30,7 @@ use core::time::Duration;
 
 use mcutt_core::bip_buffer::{Consumer, Grant, Handle, Producer};
 use mcutt_core::bytes::{Encode, Error, ErrorKind, Sink};
-use mcutt_core::logging::{debug, info};
+use mcutt_core::logging::{debug, info, warn};
 use mcutt_core::shared::Watched;
 use mcutt_packets::v3::connect::Connect;
 use mcutt_packets::v3::connect::ack::ConnAck;
@@ -48,7 +48,8 @@ use mcutt_store::Store;
 
 use crate::frame::SkippedPublish;
 use crate::{
-    Liveness, Options, PkidQueue, Resend, Resent, Session, State, Status, closed_error, packet_len,
+    Liveness, Options, PkidQueue, Resend, Resent, Resumed, Session, State, Status, closed_error,
+    packet_len,
 };
 
 /// How many times the socket is written before another one can do it.
@@ -889,29 +890,23 @@ where
                 ..
             } = self;
 
-            let mut added = 0;
             let mut needed = 0;
-            let resent = session.commit_resend(|packet| {
-                let grant = match packet {
-                    Resend::Publish(publish) => {
-                        needed = packet_len::<Publish, _>(&publish)?;
+            let resent = session.commit_resend(|packet| match packet {
+                Resend::Publish(publish) => {
+                    needed = packet_len::<Publish, _>(&publish)?;
 
-                        encode::<Publish, _, _>(tx, &publish)
-                    }
-                    Resend::PubRel(response) => {
-                        needed = packet_len::<Response, _>(&response)?;
+                    encode::<Publish, _, _>(tx, &publish)
+                }
+                Resend::PubRel(response) => {
+                    needed = packet_len::<Response, _>(&response)?;
 
-                        encode::<Response, _, _>(tx, &response)
-                    }
-                }?;
-                added = grant.as_ref().map_or(0, Grant::written);
-
-                Ok(grant)
+                    encode::<Response, _, _>(tx, &response)
+                }
             })?;
 
             match resent {
                 Resent::Added => {
-                    traffic.end += added as u64;
+                    traffic.end += needed as u64;
                     traffic.resend_len = 0;
                 }
                 Resent::Finished => {
@@ -1036,11 +1031,13 @@ where
         self.ensure_valid()?;
         self.state().ensure_connected()?;
 
-        if self.session.start_recv()? {
+        let released = self.session.start_recv()?;
+        if released.pkid {
             self.pkid_released();
         }
 
-        Ok(())
+        // There is space for it, no packet is read if there isn't
+        self.respond(released.response)
     }
 
     /// Updates the state for a packet received, returning whether it must be delivered to the application.
@@ -1212,8 +1209,19 @@ where
         self.ensure_valid()?;
         let status = self.status.accept(epoch)?;
 
+        let Resumed {
+            discarded,
+            in_flight,
+        } = self.session.connected(connect, connack)?;
+        if discarded > 0 {
+            warn!(
+                "the session was lost, discarded {} messages not acknowledged",
+                discarded
+            );
+        }
+
         // All of them are sent again
-        self.in_flight = self.session.connected(connect, connack)?.in_flight;
+        self.in_flight = in_flight;
         self.traffic.resending = self.in_flight > 0;
 
         let liveness = Liveness::new(connect.get_keepalive());
@@ -1248,7 +1256,6 @@ mod tests {
     type TestState<T = MemoryStore> = ClientState<T, Queue, Duration, Heap>;
 
     const KEEP_ALIVE: u16 = 10;
-    const CONNACK: [u8; 4] = [0x20, 2, 0, 0];
 
     /// Client that writes to a vector instead of a socket.
     struct Client<T = MemoryStore>
@@ -1268,6 +1275,10 @@ mod tests {
         ConnectBuilder::create("client")
             .unwrap()
             .keepalive(KeepAlive::from(KEEP_ALIVE))
+    }
+
+    fn connack(session_present: bool) -> ConnAck {
+        *ConnAck::consume(&[0x20, 2, session_present.into(), 0]).unwrap()
     }
 
     impl Client {
@@ -1295,7 +1306,19 @@ mod tests {
             }
         }
 
+        /// The Server has the session after the first connection.
         fn connect(&mut self) {
+            let session_present = self
+                .state
+                .session
+                .store
+                .session(|client_id| client_id.is_some())
+                .unwrap();
+
+            self.connect_with(session_present);
+        }
+
+        fn connect_with(&mut self, session_present: bool) {
             let connect = connect();
             let position = self
                 .state
@@ -1306,7 +1329,7 @@ mod tests {
                 .finish_connect(
                     position.epoch(),
                     &connect,
-                    ConnAck::consume(&CONNACK).unwrap(),
+                    &connack(session_present),
                     secs(0),
                 )
                 .unwrap();
@@ -1388,6 +1411,10 @@ mod tests {
 
     fn qos1(pkid: NonZero<u16>, payload: &[u8]) -> PublishBuilder<'_> {
         PublishBuilder::new("t", payload).qos(PublishQos::AtLeastOnce { pkid, dup: false })
+    }
+
+    fn qos2(pkid: NonZero<u16>, payload: &[u8]) -> PublishBuilder<'_> {
+        PublishBuilder::new("t", payload).qos(PublishQos::ExactlyOnce { pkid, dup: false })
     }
 
     fn ready<O>(poll: Poll<Result<O, Error>>) -> O {
@@ -1581,9 +1608,7 @@ mod tests {
         let mut client = Client::connected(small());
         client.flush();
         let pkid = client.reserve();
-        let publish =
-            PublishBuilder::new("t", b"a").qos(PublishQos::ExactlyOnce { pkid, dup: false });
-        added(client.publish(&publish));
+        added(client.publish(&qos2(pkid, b"a")));
         client.flush();
         client.take_sent();
 
@@ -1594,6 +1619,8 @@ mod tests {
 
         // PUBREC, the PUBREL doesn't fit
         assert!(client.receive(0x50, pkid));
+        assert_eq!(client.state.traffic.responses.len(), 0);
+        client.state.start_recv().unwrap();
         assert_eq!(client.state.traffic.responses.len(), 1);
         assert!(client.state.can_read());
         client.write(1);
@@ -1717,9 +1744,8 @@ mod tests {
 
         let position = state.start_connect(&connect, &mut consumer).unwrap();
         flush(&mut state, &mut consumer).unwrap();
-        let connack = ConnAck::consume(&CONNACK).unwrap();
         state
-            .finish_connect(position.epoch(), &connect, connack, secs(0))
+            .finish_connect(position.epoch(), &connect, &connack(false), secs(0))
             .unwrap();
         flush(&mut state, &mut consumer).unwrap();
 
@@ -1733,7 +1759,9 @@ mod tests {
         assert!(state.lose(1));
         let _ = state.start_connect(&connect, &mut consumer).unwrap();
         flush(&mut state, &mut consumer).unwrap();
-        state.finish_connect(2, &connect, connack, secs(0)).unwrap();
+        state
+            .finish_connect(2, &connect, &connack(true), secs(0))
+            .unwrap();
         flush(&mut state, &mut consumer).unwrap();
         assert_eq!(sent.iter().filter(|len| **len == 40).count(), 4);
 
@@ -1744,7 +1772,9 @@ mod tests {
         let _ = state.start_connect(&connect, &mut consumer).unwrap();
         let len = consumer.read().len();
         consumer.release(len);
-        state.finish_connect(1, &connect, connack, secs(0)).unwrap();
+        state
+            .finish_connect(1, &connect, &connack(true), secs(0))
+            .unwrap();
         // The first one fits
         state.fill(&mut consumer).unwrap();
         let len = consumer.read().len();
@@ -1754,6 +1784,7 @@ mod tests {
     }
 
     /// Store that can fail to change the entries, and counts how many are read.
+    #[derive(Default)]
     struct FailingStore {
         store: MemoryStore,
         reads: Cell<usize>,
@@ -1844,13 +1875,8 @@ mod tests {
     fn packets_are_read_only_to_send_them_again() {
         const COUNT: usize = 20;
 
-        let store = FailingStore {
-            store: MemoryStore::new(),
-            reads: Cell::new(0),
-            fail: false,
-        };
         let options = small().max_inflight(NonZero::new(64).unwrap());
-        let mut client = Client::with_store(store, options);
+        let mut client = Client::with_store(FailingStore::default(), options);
         client.connect();
         let reads = |client: &Client<FailingStore>| client.state.session.store.reads.get();
 
@@ -1876,12 +1902,7 @@ mod tests {
 
     #[test]
     fn nothing_is_sent_if_it_is_not_stored() {
-        let store = FailingStore {
-            store: MemoryStore::new(),
-            reads: Cell::new(0),
-            fail: false,
-        };
-        let mut client = Client::with_store(store, Options::new());
+        let mut client = Client::with_store(FailingStore::default(), Options::new());
         client.connect();
         client.flush();
         // PUBLISH with QoS 2
@@ -1918,6 +1939,56 @@ mod tests {
         assert_eq!(subscribe.get(), pkid.get() + 1);
         client.flush();
         assert_eq!(client.take_sent().len(), 3);
+    }
+
+    /// The PUBREL is sent only when the application handled the PUBREC, and it's stored.
+    #[test]
+    fn pubrel_is_sent_by_the_next_recv() {
+        let mut client = Client::with_store(FailingStore::default(), Options::new());
+        client.connect();
+        let pkid = client.reserve();
+        added(client.publish(&qos2(pkid, b"a")));
+        client.flush();
+        client.take_sent();
+
+        assert!(client.receive(0x50, pkid));
+        client.flush();
+        assert_eq!(client.sent, b"");
+        assert_eq!(client.entry(pkid), Some(EntryState::PubRec));
+
+        client.state.session.store.fail = true;
+        assert!(client.state.start_recv().is_err());
+        client.flush();
+        assert_eq!(client.sent, b"");
+        assert_eq!(client.entry(pkid), Some(EntryState::PubRec));
+
+        client.state.session.store.fail = false;
+        for _ in 0..2 {
+            client.state.start_recv().unwrap();
+        }
+        client.flush();
+        assert_eq!(client.sent, [0x62, 2, 0, 1]);
+        assert_eq!(client.entry(pkid), Some(EntryState::PubComp));
+        assert_eq!(client.state.in_flight, 1);
+    }
+
+    /// The packets are discarded, and the slots are free for the ones that are waiting.
+    #[test]
+    fn lost_session_frees_the_slots() {
+        let mut client = Client::connected(Options::new().max_inflight(NonZero::<u16>::MIN));
+        let sent = client.reserve();
+        let waiting = client.reserve();
+        added(client.publish(&qos1(sent, b"sent")));
+        client.lose();
+        assert!(client.publish(&qos1(waiting, b"waiting")).is_pending());
+
+        client.connect_with(false);
+        assert_eq!(client.state.in_flight, 0);
+        assert!(!client.state.has_output());
+        assert_eq!(client.entry(sent), None);
+        added(client.publish(&qos1(waiting, b"waiting")));
+        client.flush();
+        assert_eq!(client.take_sent(), [(0x32, b"waiting".to_vec())]);
     }
 
     /// An invalid packet is neither stored nor sent.

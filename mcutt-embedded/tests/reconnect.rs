@@ -104,11 +104,8 @@ async fn packets_not_acknowledged_are_sent_again() {
     let mut peer = accept(&mut reader, &broker, true).await;
     let lost = lost.await.unwrap();
     assert_eq!(peer.expect_packet("PUBREL").await.pkid(), released.get());
-    let again = peer.expect_packet("PUBLISH").await.publish();
-    assert_eq!((again.pkid, again.dup), (Some(sent.get()), true));
-    assert_eq!(again.payload, b"sent");
-    let last = peer.expect_packet("PUBLISH").await.publish();
-    assert_eq!((last.pkid, last.dup), (Some(lost.get()), false));
+    assert_publish(&mut peer, sent, true, b"sent").await;
+    assert_publish(&mut peer, lost, false, b"lost").await;
     peer.assert_no_packet(SHORT).await;
 }
 
@@ -470,4 +467,31 @@ async fn nothing_is_lost_with_many_reconnections() {
         }
     }
     server.await.unwrap();
+}
+
+/// If the Server lost the Session, all the slots are free before receiving anything else.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn packets_are_discarded_if_the_session_is_lost() {
+    let broker = AsyncBroker::new();
+    let mut client = build(builder());
+    let mut connector = connector(&broker);
+
+    let (mut connection, mut peer, _) = connect(&mut client, &mut connector, &broker, false).await;
+    let released = send_publish(&connection, b"released", qos2).await;
+    recv_pubrec(&mut connection, &mut peer, released.get()).await;
+    for _ in 1..SLOTS {
+        send_publish(&connection, b"payload", qos1).await;
+    }
+    assert!(connection.reserve_pkid().is_err());
+    drop(connection);
+
+    let (mut connection, mut peer, _) = connect(&mut client, &mut connector, &broker, false).await;
+    peer.assert_no_packet(SHORT).await;
+    for _ in 0..SLOTS {
+        let pkid = send_publish(&connection, b"again", qos1).await;
+        assert_publish(&mut peer, pkid, false, b"again").await;
+    }
+    recv_ping(&mut connection, &mut peer).await;
 }

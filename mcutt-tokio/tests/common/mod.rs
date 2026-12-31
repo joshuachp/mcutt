@@ -182,7 +182,7 @@ pub async fn publish_later<const N: usize>(
 }
 
 /// Receives a PINGRESP, so the identifier of the acknowledgement received before it is released.
-pub async fn recv_ping(client: &mut Client, peer: &mut AsyncPeer) {
+pub async fn recv_ping(client: &mut impl mcutt_tokio::Receiver, peer: &mut AsyncPeer) {
     peer.send(&pingresp()).await;
 
     let pkt = client.recv().await.expect("recv PINGRESP");
@@ -289,4 +289,27 @@ pub async fn assert_writers_in_order(writer: WriterHalf, peer: &mut AsyncPeer) {
     for task in tasks {
         task.await.expect("writer task");
     }
+}
+
+/// Receives a PUBREC and handles it, so the PUBREL is sent.
+pub async fn recv_pubrec(client: &mut impl mcutt_tokio::Receiver, peer: &mut AsyncPeer, pkid: u16) {
+    use mcutt_tokio::mcutt_packets::v3::packet::Packet;
+
+    peer.send(&pubrec(pkid)).await;
+
+    let pkt = client.recv().await.expect("recv PUBREC");
+    assert!(
+        matches!(pkt, Packet::PubRec(_)),
+        "expected PUBREC, got {pkt}"
+    );
+
+    recv_ping(client, peer).await;
+}
+
+/// Checks the next packet, that must be a PUBLISH.
+pub async fn assert_publish(peer: &mut AsyncPeer, pkid: NonZero<u16>, dup: bool, payload: &[u8]) {
+    let publish = peer.expect_packet("PUBLISH").await.publish();
+
+    assert_eq!((publish.pkid, publish.dup), (Some(pkid.get()), dup));
+    assert_eq!(publish.payload, payload);
 }

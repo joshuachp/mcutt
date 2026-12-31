@@ -192,7 +192,7 @@ mod tests {
 
     use super::*;
 
-    crate::conformance::store_tests!(MemoryStore::new, u16::MAX);
+    crate::store_tests!(MemoryStore::new, u16::MAX);
 
     #[test]
     fn reuses_the_first_free_identifier() {

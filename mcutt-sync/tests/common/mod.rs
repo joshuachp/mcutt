@@ -187,7 +187,7 @@ pub fn publish_later<const N: usize>(
 }
 
 /// Receives a PINGRESP, so the identifier of the acknowledgement received before it is released.
-pub fn recv_ping(client: &mut Client, peer: &mut MockPeer) {
+pub fn recv_ping(client: &mut impl mcutt_sync::Receiver, peer: &mut MockPeer) {
     use mcutt_sync::mcutt_packets::v3::packet::Packet;
 
     peer.send(&pingresp());
@@ -253,4 +253,28 @@ pub fn recv_until_sentinel(client: &mut Client) -> Vec<Received> {
             other => out.push(Received::Other(other.to_string())),
         }
     }
+}
+
+/// Receives a PUBREC and handles it, so the PUBREL is sent.
+pub fn recv_pubrec(client: &mut impl mcutt_sync::Receiver, peer: &mut MockPeer, pkid: u16) {
+    use mcutt_sync::mcutt_packets::v3::packet::Packet;
+
+    peer.send(&pubrec(pkid));
+
+    let pkt = client.recv().expect("recv PUBREC");
+    assert!(
+        matches!(pkt, Packet::PubRec(_)),
+        "expected PUBREC, got {pkt}"
+    );
+
+    recv_ping(client, peer);
+}
+
+/// Checks the next packet, that must be a PUBLISH.
+#[track_caller]
+pub fn assert_publish(peer: &mut MockPeer, pkid: NonZero<u16>, dup: bool, payload: &[u8]) {
+    let publish = peer.expect_packet("PUBLISH").publish();
+
+    assert_eq!((publish.pkid, publish.dup), (Some(pkid.get()), dup));
+    assert_eq!(publish.payload, payload);
 }

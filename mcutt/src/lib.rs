@@ -27,7 +27,9 @@
 //! - If the client uses [TLS](#tls), with `tls_config` or `without_tls`.
 //!
 //! The settings are kept by the client. When the connection is lost, call `connect` again: the messages
-//! with QoS 1 and 2 that were not acknowledged are sent again, unless it uses a clean session.
+//! with QoS 1 and 2 that were not acknowledged are sent again if the broker still has the session. If it lost it,
+//! or with a clean session, they are discarded and the application must publish them again, see
+//! [lost session](mcutt_store#lost-session).
 //!
 //! The scheme of the URL selects the transport:
 //!
@@ -210,7 +212,8 @@
 //! # Persistence
 //!
 //! With the `sqlite` feature, the messages with QoS 1 and 2 can be stored in an SQLite database. They are
-//! sent again after the application restarts, if it uses the same file and client id:
+//! sent again after the application restarts, if it uses the same file and client id, and the broker still has
+//! the session:
 //!
 //! ```
 //! # #[cfg(all(feature = "sync", feature = "sqlite"))]

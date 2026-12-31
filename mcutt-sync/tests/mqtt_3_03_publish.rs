@@ -3,9 +3,8 @@
 #[macro_use]
 mod common;
 
-use mcutt_sync::mcutt_packets::v3::packet::Packet;
+use mcutt_sync::Sender;
 use mcutt_sync::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
-use mcutt_sync::{Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -197,8 +196,7 @@ fn mqtt_3_6_1_1_pubrel_reserved_flags() {
     let pkid = send_publish(&client, b"payload", qos2).get();
     peer.expect_packet("PUBLISH");
 
-    peer.send(&pubrec(pkid));
-    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, pkid);
 
     let rel = peer.expect_packet("PUBREL");
     assert_eq!(rel.header, 0x62);

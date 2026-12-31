@@ -139,6 +139,9 @@ fn mqtt_4_3_3_1_qos2_sender() {
 
     peer.send(&pubrec(pkid));
     assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    // The application is still handling it
+    peer.assert_no_packet(SHORT);
+    recv_ping(&mut client, &mut peer);
 
     let rel = peer.expect_packet("PUBREL");
     assert_eq!((rel.header, rel.pkid()), (0x62, pkid));
@@ -174,8 +177,7 @@ fn mqtt_4_3_3_1_qos2_pkid_in_use_until_pubcomp() {
         "the Packet Identifier is still unacknowledged"
     );
 
-    peer.send(&pubrec(first.get()));
-    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, first.get());
     assert_eq!(peer.expect_packet("PUBREL").pkid(), first.get());
 
     // Still in use until the PUBCOMP
@@ -409,6 +411,7 @@ fn mqtt_4_6_0_4_pubrel_order() {
         peer.send(&pubrec(id));
         assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
     }
+    recv_ping(&mut client, &mut peer);
 
     let rels: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
         .map(|p| (p.header, p.pkid()))
