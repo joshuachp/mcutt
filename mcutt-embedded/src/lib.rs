@@ -168,8 +168,12 @@
 //! # Persistence
 //!
 //! With the [`HeaplessStore`] the packets not acknowledged are lost on a restart. The `FlashStore` keeps them on
-//! a NOR flash, with the `flash` feature. Without a [clean session](ClientBuilder::clean_session), the new client
-//! sends all of them again when it connects, before any other packet.
+//! a NOR flash, with the `flash` feature. If the Server still has the session, the new client sends all of them
+//! again when it connects, before any other packet.
+//!
+//! With a [clean session](ClientBuilder::clean_session), or if the Server lost it, they are discarded. The
+//! application must publish again the messages without a PUBACK or PUBREC, see
+//! [lost session](mcutt_store#lost-session). It's the same after a reconnection.
 //!
 //! A PUBLISH is stored only when it's sent, so only the ones in flight are. While it waits for a connection, or since
 //! there are too many in flight, it's lost on a restart and [`Sender::publish`] doesn't return.
@@ -349,16 +353,19 @@ where
         options.check_send_size::<ConnectPacket, _>(&connect)?;
         ConnectPacket::write(&mut Sink, &connect)?;
 
-        // Otherwise it would fail only after the Server accepted the connection
-        if !connect.is_clean_session() && connect.client_id().len() > T::MAX_CLIENT_ID {
-            return Err(mcutt_core::bytes::Error::new(
-                ErrorKind::NotEnoughSpace,
-                "client id, for the store",
-            ));
-        }
+        // A clean session discards the packets stored, it's needed if one of them can't be read or sent
+        if !connect.is_clean_session() {
+            // Otherwise it would fail only after the Server accepted the connection
+            if connect.client_id().len() > T::MAX_CLIENT_ID {
+                return Err(mcutt_core::bytes::Error::new(
+                    ErrorKind::NotEnoughSpace,
+                    "client id, for the store",
+                ));
+            }
 
-        check_stored(&store, &options)?;
-        Session::<_, T::Queue>::new(&mut store).check_session(&connect)?;
+            check_stored(&store, &options)?;
+            Session::<_, T::Queue>::new(&mut store).check_session(&connect)?;
+        }
 
         Ok(Self {
             config,
@@ -657,13 +664,17 @@ where
     ///
     /// The [`WriterHalf`] can be used in the meantime, a PUBLISH with QoS 1 or 2 waits for the connection.
     ///
-    /// Without a clean session, the PUBLISH and PUBREL packets not acknowledged are sent again. They
-    /// are written by the next calls to [`Receiver::recv`], or before the next packet sent. With a
-    /// clean session they are discarded [MQTT-3.1.2-6].
+    /// If the Server has the session, the PUBLISH and PUBREL packets not acknowledged are sent again. They
+    /// are written by the next calls to [`Receiver::recv`], or before the next packet sent.
     ///
-    /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. If the
-    /// [`ConnAck::session_present`] is `false` the Server lost the subscriptions, so the application
-    /// must subscribe again.
+    /// If the [`ConnAck::session_present`] is `false`, with a clean session [MQTT-3.1.2-6] or since the Server
+    /// lost it:
+    ///
+    /// - The packets not acknowledged are discarded. The application must publish again the messages without a
+    ///   PUBACK or PUBREC, see [lost session](mcutt_store#lost-session).
+    /// - The subscriptions are lost too, so the application must subscribe again.
+    ///
+    /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again.
     ///
     /// See [`ClientBuilder::timeout`] for how long it can wait. It also waits for a future that is still
     /// writing to the previous connection, so all of them must be polled or dropped.

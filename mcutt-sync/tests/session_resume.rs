@@ -17,6 +17,14 @@ use rstest::rstest;
 
 use self::common::*;
 
+/// Returns the path of a new database, that is deleted with the directory.
+fn database() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcutt.db");
+
+    (dir, path)
+}
+
 /// Payload of the packets that are too many for the socket buffers.
 const BIG: usize = 4 * 1024 * 1024;
 const BIG_COUNT: usize = 8;
@@ -104,8 +112,7 @@ fn mqtt_4_4_0_1_resend_on_reconnect() {
     assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
     peer.send(&puback(first.get()));
     assert!(matches!(client.recv().unwrap(), Packet::PubAck(_)));
-    peer.send(&pubrec(second.get()));
-    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, second.get());
     assert_eq!(peer.expect_packet("PUBREL").pkid(), second.get());
     peer.send(&pubcomp(second.get()));
     assert!(matches!(client.recv().unwrap(), Packet::PubComp(_)));
@@ -161,8 +168,7 @@ fn mqtt_4_6_0_4_resend_pubrel_in_order() {
     }
 
     let (_broker, mut client, mut peer) = resume(client.into_store(), true);
-    peer.send(&pubrec(pkids[1].get()));
-    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, pkids[1].get());
 
     let rels: Vec<_> = std::iter::from_fn(|| peer.next_packet(SHORT))
         .filter(|pkt| pkt.header == 0x62)
@@ -324,8 +330,7 @@ fn mqtt_4_1_0_2_session_lasts_for_connection() {
 
     // Both flows continue from the same state
     peer.send(&publish_qos2("a/b", 9, true, b"payload"));
-    peer.send(&pubrec(sent.get()));
-    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, sent.get());
     assert_eq!(peer.expect_packet("PUBREC").pkid(), 9);
     assert_eq!(peer.expect_packet("PUBREL").pkid(), sent.get());
 }
@@ -430,8 +435,7 @@ fn send_times_out_if_the_peer_does_not_read() {
 #[rstest]
 #[timeout(TEST_TIMEOUT)]
 fn resend_after_a_restart_with_sqlite() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mcutt.db");
+    let (_dir, path) = database();
 
     let store = SqliteStore::open(&path).unwrap();
     let (_broker, mut client, mut peer) = resume(store, false);
@@ -439,8 +443,7 @@ fn resend_after_a_restart_with_sqlite() {
     let first = send_publish(&client, b"first", qos1);
     let released = send_publish(&client, b"released", qos2);
     let second = send_publish(&client, b"second", qos2);
-    peer.send(&pubrec(released.get()));
-    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, released.get());
 
     // Without closing the connection or returning the store
     drop(client);
@@ -456,4 +459,83 @@ fn resend_after_a_restart_with_sqlite() {
     assert!(matches!(client.recv().unwrap(), Packet::PubAck(_)));
 
     assert_eq!(unacked(&client.into_store()), [second, released]);
+}
+
+/// If the Server lost the Session nothing is sent again, the application has to do it.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+fn packets_are_discarded_if_the_session_is_lost() {
+    let (_broker, mut client, mut peer) = resume(MemoryStore::new(), false);
+    let least = send_publish(&client, b"least", qos1);
+    let released = send_publish(&client, b"released", qos2);
+    let once = send_publish(&client, b"once", qos2);
+    let reserved = client.reserve_pkid().unwrap();
+    recv_pubrec(&mut client, &mut peer, released.get());
+
+    let (_broker, mut client, mut peer) = resume(client.into_store(), false);
+    recv_ping(&mut client, &mut peer);
+    peer.assert_no_packet(SHORT);
+
+    // As a new message, with one of the identifiers that are free
+    let again = send_publish(&client, b"least", qos1);
+    assert!([least, released, once].contains(&again));
+    assert_publish(&mut peer, again, false, b"least");
+
+    let store = client.into_store();
+    assert_eq!(unacked(&store), [again]);
+    assert_eq!(store.state(reserved).unwrap(), Some(EntryState::Reserved));
+
+    // The new one is of this session
+    let (_broker, mut client, mut peer) = resume(store, true);
+    recv_ping(&mut client, &mut peer);
+    assert_resent(&mut peer, again, 1, b"least");
+}
+
+/// Also after a restart, and they are removed from the database.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+fn packets_are_discarded_after_a_restart_with_sqlite() {
+    let (_dir, path) = database();
+
+    let store = SqliteStore::open(&path).unwrap();
+    let (_broker, client, _peer) = resume(store, false);
+    let sent = send_publish(&client, b"payload", qos2);
+    drop(client);
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(unacked(&store), [sent]);
+    let (_broker, mut client, mut peer) = resume(store, false);
+    recv_ping(&mut client, &mut peer);
+    peer.assert_no_packet(SHORT);
+    drop(client);
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(unacked(&store), []);
+    assert!(store.session(|id| id == Some(CLIENT_ID)).unwrap());
+}
+
+/// The application stopped before it could know that the message was delivered.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+fn pubrec_not_handled_before_a_restart() {
+    let (_dir, path) = database();
+
+    let store = SqliteStore::open(&path).unwrap();
+    let (_broker, mut client, mut peer) = resume(store, false);
+    let sent = send_publish(&client, b"payload", qos2);
+    peer.expect_packet("PUBLISH");
+    peer.send(&pubrec(sent.get()));
+    assert!(matches!(client.recv().unwrap(), Packet::PubRec(_)));
+    peer.assert_no_packet(SHORT);
+    drop(client);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let (_broker, mut client, mut peer) = resume(store, true);
+    recv_ping(&mut client, &mut peer);
+    assert_resent(&mut peer, sent, 2, b"payload");
+    peer.assert_no_packet(SHORT);
+
+    // The Server only sends the PUBREC again
+    recv_pubrec(&mut client, &mut peer, sent.get());
+    assert_eq!(peer.expect_packet("PUBREL").pkid(), sent.get());
 }

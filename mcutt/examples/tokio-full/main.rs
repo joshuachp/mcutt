@@ -14,7 +14,7 @@
 //! connection is closed without a DISCONNECT, so it's the broker that tells the other instances, by
 //! publishing the will.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZero;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,8 +64,39 @@ struct Args {
     count: Option<NonZero<u64>>,
 }
 
-/// Number of the messages waiting for the PUBACK or PUBREC.
-type Unacked = Mutex<HashMap<NonZero<u16>, u64>>;
+/// Messages that the broker could still not have.
+#[derive(Debug, Default)]
+struct Messages {
+    /// Their number, while they are waiting for the PUBACK or PUBREC.
+    sent: HashMap<NonZero<u16>, u64>,
+    /// The ones to send again, since the broker lost the session.
+    lost: VecDeque<u64>,
+}
+
+impl Messages {
+    /// Associates a message to the identifier, before it's sent.
+    fn insert(&mut self, pkid: NonZero<u16>, message: u64) {
+        // The identifier could be reserved again only since the client discarded the old message
+        if let Some(old) = self.sent.insert(pkid, message) {
+            self.lost.push_back(old);
+        }
+    }
+
+    /// The client discarded all the messages, and it's not known if the broker received them.
+    ///
+    /// One that is still waiting to be sent is also here, so it could be received twice.
+    fn session_lost(&mut self) {
+        let mut lost: Vec<_> = self.sent.drain().map(|(_, message)| message).collect();
+        lost.sort_unstable();
+        self.lost.extend(lost);
+    }
+
+    fn len(&self) -> usize {
+        self.sent.len() + self.lost.len()
+    }
+}
+
+type Unacked = Mutex<Messages>;
 
 fn status_topic(client_id: &str) -> String {
     format!("{TOPIC_PREFIX}{client_id}/status")
@@ -136,14 +167,14 @@ async fn receive(
             }
             // Before the next packet, the identifier can be reserved again after it
             Packet::PubAck(puback) => {
-                let number = unacked.lock().unwrap().remove(&puback.pkid().read());
+                let number = unacked.lock().unwrap().sent.remove(&puback.pkid().read());
                 info!(?number, "message with QoS 1 sent");
 
                 None
             }
             // The broker has the message, the client continues with the PUBREL by itself
             Packet::PubRec(pubrec) => {
-                let number = unacked.lock().unwrap().remove(&pubrec.pkid().read());
+                let number = unacked.lock().unwrap().sent.remove(&pubrec.pkid().read());
                 info!(?number, "message with QoS 2 sent");
 
                 None
@@ -193,7 +224,13 @@ async fn receive_task(
             let res = reader.connect(&broker).await;
 
             match res.and_then(|connack| connack.error_for_code()) {
-                Ok(connack) => break connack,
+                Ok(connack) => {
+                    if !connack.session_present() {
+                        unacked.lock().unwrap().session_lost();
+                    }
+
+                    break connack;
+                }
                 // Closed by the application
                 Err(err) if err.kind() == ErrorKind::Closed => return,
                 Err(err) => warn!(%err, "couldn't reconnect"),
@@ -216,8 +253,20 @@ async fn send_task(
     let topic = format!("{TOPIC_PREFIX}{client_id}/messages");
     let mut interval = tokio::time::interval(Duration::from_secs(1));
 
-    for number in 0..count.map_or(u64::MAX, NonZero::get) {
+    let mut numbers = 0..count.map_or(u64::MAX, NonZero::get);
+
+    loop {
         interval.tick().await;
+
+        let lost = unacked.lock().unwrap().lost.pop_front();
+        let Some(number) = lost.or_else(|| numbers.next()) else {
+            if unacked.lock().unwrap().len() == 0 {
+                return Ok(());
+            }
+
+            // The connection could still be lost before the acknowledgements
+            continue;
+        };
 
         let payload = format!("message {number}");
         let publish = PublishBuilder::new(&topic, payload.as_bytes());
@@ -244,12 +293,6 @@ async fn send_task(
         // It waits while the connection is lost, or if there are too many in flight
         writer.publish(publish.qos(qos)).await?;
     }
-
-    while !unacked.lock().unwrap().is_empty() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    Ok(())
 }
 
 /// Tells the other clients that this one is offline, then disconnects.
@@ -294,7 +337,8 @@ async fn main() -> color_eyre::Result<()> {
         "the client id can't be empty or contain '/', '+' or '#'"
     );
 
-    // Without a clean session, so no message with QoS 1 or 2 is lost if the connection is
+    // Without a clean session, so the client sends the messages again if the connection is lost. This
+    // example does it only if the broker lost the session.
     let mut client = Client::builder(client_id.as_str())
         .store(MemoryStore::new())
         .without_tls()

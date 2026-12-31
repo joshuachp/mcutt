@@ -22,7 +22,7 @@ tokio = ["broker", "dep:socket2", "dep:tokio"]
 
 [dependencies]
 mcutt-packets = { workspace = true, optional = true, features = ["std", "mqtt_3_1_1"] }
-mcutt-store = { workspace = true, optional = true }
+mcutt-store = { workspace = true, optional = true, features = ["conformance"] }
 rcgen = { workspace = true, optional = true, features = ["aws_lc_rs"] }
 rustls = { workspace = true, optional = true, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { workspace = true, optional = true }

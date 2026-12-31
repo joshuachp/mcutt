@@ -98,7 +98,8 @@ impl<T, L> ClientBuilder<T, L> {
     /// Uses a clean session.
     ///
     /// The Server discards the state of the session when the connection is closed, and the client the
-    /// packets not acknowledged when it connects again [MQTT-3.1.2-6].
+    /// packets not acknowledged when it connects again [MQTT-3.1.2-6]. The application must then publish again
+    /// the messages without a PUBACK or PUBREC, see [lost session](mcutt_store#lost-session).
     pub fn clean_session(mut self) -> Self {
         self.config.settings.set_clean_session();
         self
@@ -183,8 +184,8 @@ impl<L> ClientBuilder<NeedsStore, L> {
     /// [`Store::get`] before this call to know which ones they are, for example after the application
     /// restarts. To replace a connection that was lost, [`Client::connect`] is enough.
     ///
-    /// The packets are discarded when connecting with a clean session, or if the previous
-    /// connection had one [MQTT-3.1.2-6]. The client id must be the same of the previous client.
+    /// The packets are discarded when connecting with a clean session, if the previous connection had
+    /// one [MQTT-3.1.2-6], or if the Server [lost the session](mcutt_store#lost-session). The client id must be the same of the previous client.
     pub fn store<T>(self, store: T) -> ClientBuilder<T, L>
     where
         T: Store,

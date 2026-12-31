@@ -321,13 +321,13 @@ mod tests {
 
     type TestStore = HeaplessStore<8, 3, 7, 2>;
 
-    crate::conformance::store_tests!(TestStore::new, 8);
+    crate::store_tests!(TestStore::new, 8);
 
     /// With the mutable reference, like for a store in a `static`.
     mod by_ref {
         use super::TestStore;
 
-        crate::conformance::store_tests!(|| std::boxed::Box::leak(TestStore::new().into()), 8);
+        crate::store_tests!(|| std::boxed::Box::leak(TestStore::new().into()), 8);
     }
 
     fn publish<'a>(topic: &'a str, payload: &'a [u8]) -> PublishRef<'a> {

@@ -1,8 +1,6 @@
 //! Section 3.3: PUBLISH, and 3.6: PUBREL.
 
-use crate::client::Receiver;
 use crate::client::Sender;
-use crate::client::mcutt_packets::v3::packet::Packet;
 use crate::client::mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -186,8 +184,7 @@ async fn mqtt_3_6_1_1_pubrel_reserved_flags() {
     let pkid = send_publish(&client, b"payload", qos2).await.get();
     peer.expect_packet("PUBLISH").await;
 
-    peer.send(&pubrec(pkid)).await;
-    assert!(matches!(client.recv().await.unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, pkid).await;
 
     let rel = peer.expect_packet("PUBREL").await;
     assert_eq!(rel.header, 0x62);

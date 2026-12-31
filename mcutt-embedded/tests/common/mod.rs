@@ -408,3 +408,28 @@ pub async fn recv_until_sentinel(
         }
     }
 }
+
+/// Receives a PUBREC and handles it, so the PUBREL is sent.
+pub async fn recv_pubrec(
+    client: &mut impl Receiver<Error = Error>,
+    peer: &mut AsyncPeer,
+    pkid: u16,
+) {
+    peer.send(&pubrec(pkid)).await;
+
+    let pkt = client.recv().await.expect("recv PUBREC");
+    assert!(
+        matches!(pkt, Packet::PubRec(_)),
+        "expected PUBREC, got {pkt}"
+    );
+
+    recv_ping(client, peer).await;
+}
+
+/// Checks the next packet, that must be a PUBLISH.
+pub async fn assert_publish(peer: &mut AsyncPeer, pkid: NonZero<u16>, dup: bool, payload: &[u8]) {
+    let publish = peer.expect_packet("PUBLISH").await.publish();
+
+    assert_eq!((publish.pkid, publish.dup), (Some(pkid.get()), dup));
+    assert_eq!(publish.payload, payload);
+}

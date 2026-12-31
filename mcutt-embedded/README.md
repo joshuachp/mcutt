@@ -19,7 +19,8 @@ library and never allocates. It uses the [embassy](https://embassy.dev) timers, 
 - TLS using [embedded-tls](https://docs.rs/embedded-tls), with the `embedded-tls` feature. It supports
   only TLS 1.3, and the application must provide the verifier for the certificates
 - Can be split to send and receive at the same time, from the same task or from different ones
-- Persistent sessions, the messages not acknowledged are sent again after a reconnection
+- Persistent sessions, the messages not acknowledged are sent again after a reconnection if the broker still
+  has the session
 - Store on a NOR flash with the `flash` feature, to also keep the messages after a restart. It uses
   the flashes that implement [embedded-storage](https://docs.rs/embedded-storage)
 - Fixed size for the buffers and for the store of the messages, chosen by the application

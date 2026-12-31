@@ -78,13 +78,6 @@ async fn assert_max_inflight<S: Sender + Sync>(sender: &S) {
     sender.release_pkid(pkid).unwrap();
 }
 
-async fn assert_publish(peer: &mut AsyncPeer, pkid: NonZero<u16>, dup: bool, payload: &[u8]) {
-    let publish = peer.expect_packet("PUBLISH").await.publish();
-
-    assert_eq!((publish.pkid, publish.dup), (Some(pkid.get()), dup));
-    assert_eq!(publish.payload, payload);
-}
-
 /// Receives the PUBACK for a packet.
 async fn acknowledge<R: Receiver>(client: &mut R, peer: &mut AsyncPeer, pkid: NonZero<u16>) {
     peer.send(&puback(pkid.get())).await;
@@ -939,4 +932,22 @@ async fn paused_publish_does_not_block_the_reconnection() {
     waiting.await.unwrap();
     assert_publish(&mut peer, pkid, false, b"waiting").await;
     assert_eq!(writing.await.unwrap_err().kind(), ErrorKind::Closed);
+}
+
+/// The packets of a lost session are discarded, so there is a slot for the one waiting.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn lost_session_frees_the_slots() {
+    let (broker, client, mut peer) = persistent_client(1).await;
+    let (mut reader, writer) = client.split();
+    let sent = send_publish(&writer, b"sent", qos1).await;
+    assert_publish(&mut peer, sent, false, b"sent").await;
+    let later = publish_later(&writer, [b"waiting"], qos1).await;
+
+    lose(&mut reader, peer).await;
+    let mut peer = reconnect!(broker, reader, false);
+    let [waiting] = later.await.unwrap();
+    assert_publish(&mut peer, waiting, false, b"waiting").await;
+    peer.assert_no_packet(SHORT).await;
 }

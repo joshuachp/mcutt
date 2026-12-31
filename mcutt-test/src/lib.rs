@@ -11,8 +11,6 @@ mod async_broker;
 mod broker;
 pub mod snapshot;
 #[cfg(feature = "broker")]
-mod store;
-#[cfg(feature = "broker")]
 mod stream;
 #[cfg(feature = "broker")]
 pub mod tls;
@@ -22,4 +20,4 @@ pub use self::async_broker::*;
 #[cfg(feature = "broker")]
 pub use self::broker::*;
 #[cfg(feature = "broker")]
-pub use self::store::unacked;
+pub use mcutt_store::conformance::unacked;

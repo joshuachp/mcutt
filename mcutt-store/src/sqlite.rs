@@ -86,6 +86,8 @@ struct Slot {
 
 /// Stores the packets in an SQLite database, so they are sent again after the application restarts.
 ///
+/// They are discarded instead if the Server [lost the session](crate#lost-session) in the meantime.
+///
 /// The messages with QoS 1 and 2, and the state to complete their delivery, are written to the
 /// database before they are sent. The packet identifiers that are only reserved are not: they are
 /// free when the database is opened again, and the application must reserve new ones.
@@ -206,7 +208,7 @@ impl SqliteStore {
         seq: i64,
         kind: u8,
         publish: Option<PublishRef<'_>>,
-    ) -> rusqlite::Result<usize> {
+    ) -> rusqlite::Result<()> {
         self.execute(
             "INSERT OR REPLACE INTO packets (pkid, seq, kind, qos, retain, topic, payload) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -222,7 +224,9 @@ impl SqliteStore {
                 publish.map(|publish| publish.topic),
                 publish.map(|publish| publish.payload),
             ],
-        )
+        )?;
+
+        Ok(())
     }
 
     /// Deletes a packet, if it's in the database.
@@ -399,10 +403,8 @@ impl Store for SqliteStore {
         let seq = self.next_seq;
 
         match entry {
-            EntryRef::Publish(publish) => {
-                self.write(pkid, seq, KIND_PUBLISH, Some(publish)).map(drop)
-            }
-            EntryRef::PubRel => self.write(pkid, seq, KIND_PUBREL, None).map(drop),
+            EntryRef::Publish(publish) => self.write(pkid, seq, KIND_PUBLISH, Some(publish)),
+            EntryRef::PubRel => self.write(pkid, seq, KIND_PUBREL, None),
             // Not needed on another connection
             EntryRef::Reserved | EntryRef::Subscribe | EntryRef::Unsubscribe => self.delete(pkid),
         }
@@ -554,7 +556,7 @@ mod tests {
 
     use super::*;
 
-    crate::conformance::store_tests!(
+    crate::store_tests!(
         || { SqliteStore::from_connection(Connection::open_in_memory().unwrap()).unwrap() },
         u16::MAX
     );

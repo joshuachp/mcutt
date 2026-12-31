@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZero;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -24,8 +24,39 @@ struct Args {
     count: Option<NonZero<u64>>,
 }
 
-/// Messages waiting for the PUBACK.
-type Unacked = Mutex<HashMap<NonZero<u16>, u64>>;
+/// Messages that the broker could still not have.
+#[derive(Debug, Default)]
+struct Messages {
+    /// Their content, while they are waiting for the PUBACK.
+    sent: HashMap<NonZero<u16>, u64>,
+    /// The ones to send again, since the broker lost the session.
+    lost: VecDeque<u64>,
+}
+
+impl Messages {
+    /// Associates a message to the identifier, before it's sent.
+    fn insert(&mut self, pkid: NonZero<u16>, message: u64) {
+        // The identifier could be reserved again only since the client discarded the old message
+        if let Some(old) = self.sent.insert(pkid, message) {
+            self.lost.push_back(old);
+        }
+    }
+
+    /// The client discarded all the messages, and it's not known if the broker received them.
+    ///
+    /// One that is still waiting to be sent is also here, so it could be received twice.
+    fn session_lost(&mut self) {
+        let mut lost: Vec<_> = self.sent.drain().map(|(_, message)| message).collect();
+        lost.sort_unstable();
+        self.lost.extend(lost);
+    }
+
+    fn len(&self) -> usize {
+        self.sent.len() + self.lost.len()
+    }
+}
+
+type Unacked = Mutex<Messages>;
 
 /// Receives the packets, reconnecting when the connection is lost.
 ///
@@ -41,7 +72,7 @@ async fn receive(mut reader: ReaderHalf, broker: &BrokerUrl, unacked: &Unacked) 
 
                 if let Packet::PubAck(puback) = packet {
                     // Before the next packet, the identifier can be reserved again after it
-                    let seconds = unacked.lock().unwrap().remove(&puback.pkid().read());
+                    let seconds = unacked.lock().unwrap().sent.remove(&puback.pkid().read());
                     debug!(?seconds, "message sent");
                 }
 
@@ -58,6 +89,9 @@ async fn receive(mut reader: ReaderHalf, broker: &BrokerUrl, unacked: &Unacked) 
             match res.and_then(|connack| connack.error_for_code()) {
                 Ok(connack) => {
                     info!(%connack, "connected again");
+                    if !connack.session_present() {
+                        unacked.lock().unwrap().session_lost();
+                    }
                     backoff.reset();
 
                     break;
@@ -85,7 +119,8 @@ async fn main() -> color_eyre::Result<()> {
 
     let keep_alive = KeepAlive::try_from(Duration::from_secs(30))?;
 
-    // Without a clean session, so the messages not acknowledged are sent again
+    // Without a clean session, so the client sends again the messages not acknowledged. This example does it
+    // only if the broker lost the session.
     let mut client = Client::builder("mcutt-tokio-sender")
         .store(MemoryStore::new())
         .without_tls()
@@ -102,10 +137,24 @@ async fn main() -> color_eyre::Result<()> {
     let (reader, writer) = client.split();
 
     let send = async {
-        for _ in 0..args.count.map_or(u64::MAX, NonZero::get) {
+        let mut left = args.count.map_or(u64::MAX, NonZero::get);
+
+        loop {
             interval.tick().await;
 
-            let seconds = instant.elapsed().as_secs();
+            let lost = unacked.lock().unwrap().lost.pop_front();
+            let seconds = if let Some(lost) = lost {
+                lost
+            } else if left > 0 {
+                left -= 1;
+
+                instant.elapsed().as_secs()
+            } else if unacked.lock().unwrap().len() > 0 {
+                // The broker could still have to receive them, if the connection was lost
+                continue;
+            } else {
+                break;
+            };
             let value = seconds.to_be_bytes();
 
             // The message is associated to the identifier before it's sent
@@ -117,11 +166,6 @@ async fn main() -> color_eyre::Result<()> {
 
             // It waits while the connection is lost, or if there are too many in flight
             writer.publish(publish).await?;
-        }
-
-        // The broker could still have to receive them, if the connection was lost
-        while !unacked.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
         writer.disconnect().await?;

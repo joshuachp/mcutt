@@ -9,7 +9,7 @@ use mcutt_embedded::embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use mcutt_embedded::mcutt_core::bytes::ErrorKind;
 use mcutt_embedded::mcutt_packets::v3::packet::Packet;
 use mcutt_embedded::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt_embedded::mcutt_store::conformance::{session, unacked};
+use mcutt_embedded::mcutt_store::conformance::session;
 use mcutt_embedded::mcutt_store::{EntryRef, EntryState, PublishRef, Store, StoredQos};
 use mcutt_embedded::{FlashError, FlashStore, HeaplessStore, Receiver, Sender, flash_buffer_size};
 use pretty_assertions::assert_eq;
@@ -48,10 +48,6 @@ mod conformance {
 /// With the mutable reference, like for a store in a `static`.
 mod by_ref {
     mcutt_embedded::mcutt_store::store_tests!(|| Box::leak(super::new_store().into()), 8);
-}
-
-fn pkid(pkid: u16) -> NonZero<u16> {
-    NonZero::new(pkid).unwrap()
 }
 
 fn publish(payload: &[u8]) -> PublishRef<'_> {
@@ -162,23 +158,39 @@ fn only_what_changes_is_written() {
     assert_eq!(flash.words(), words);
 }
 
+/// Change of a store, to do the same on another one.
+#[derive(Debug, Clone, Copy)]
+enum Operation<'a> {
+    Reserve,
+    Set(NonZero<u16>, EntryRef<'a>),
+    Remove(NonZero<u16>),
+    InsertReceived(NonZero<u16>),
+    RemoveReceived(NonZero<u16>),
+    SetSession(&'a str),
+}
+
+impl Operation<'_> {
+    /// Returns the identifier only if it was reserved.
+    fn apply(self, store: &mut impl Store) -> Result<Option<NonZero<u16>>, ErrorKind> {
+        match self {
+            Operation::Reserve => return store.reserve().map(Some).map_err(|err| err.kind()),
+            Operation::Set(id, entry) => store.set(id, entry),
+            Operation::Remove(id) => store.remove(id),
+            Operation::InsertReceived(id) => store.insert_received(id),
+            Operation::RemoveReceived(id) => store.remove_received(id),
+            Operation::SetSession(client_id) => store.set_session(Some(client_id)),
+        }
+        .map(|()| None)
+        .map_err(|err| err.kind())
+    }
+}
+
 /// Changes something in the store, both stores are always changed in the same way.
 fn random_operation(
     rand: &mut impl FnMut(u32) -> u32,
     store: &mut impl Store,
     model: &mut impl Store,
 ) {
-    fn both<T: PartialEq + std::fmt::Debug, A: Store, B: Store>(
-        store: &mut A,
-        model: &mut B,
-        first: impl FnOnce(&mut A) -> Result<T, mcutt_embedded::mcutt_core::bytes::Error>,
-        second: impl FnOnce(&mut B) -> Result<T, mcutt_embedded::mcutt_core::bytes::Error>,
-    ) {
-        let res = first(store).map_err(|err| err.kind());
-        // Never for the space on the flash
-        assert_eq!(res, second(model).map_err(|err| err.kind()));
-    }
-
     let id = pkid(u16::try_from(rand(SLOTS as u32) + 1).unwrap());
     let payload = vec![0x42; rand((SIZE - 6 - "a/è".len() + 1) as u32) as usize];
     let entry = match rand(4) {
@@ -186,33 +198,22 @@ fn random_operation(
         1 => EntryRef::Subscribe,
         _ => EntryRef::Publish(publish(&payload)),
     };
+    let client_id;
 
-    match rand(12) {
-        0..=2 => both(store, model, |s| s.reserve(), |s| s.reserve()),
-        3..=6 => both(store, model, |s| s.set(id, entry), |s| s.set(id, entry)),
-        7..=8 => both(store, model, |s| s.remove(id), |s| s.remove(id)),
-        9 => both(
-            store,
-            model,
-            |s| s.insert_received(id),
-            |s| s.insert_received(id),
-        ),
-        10 => both(
-            store,
-            model,
-            |s| s.remove_received(id),
-            |s| s.remove_received(id),
-        ),
+    let operation = match rand(12) {
+        0..=2 => Operation::Reserve,
+        3..=6 => Operation::Set(id, entry),
+        7..=8 => Operation::Remove(id),
+        9 => Operation::InsertReceived(id),
+        10 => Operation::RemoveReceived(id),
         _ => {
-            let id = "i".repeat(rand(65) as usize);
-            both(
-                store,
-                model,
-                |s| s.set_session(Some(&id)),
-                |s| s.set_session(Some(&id)),
-            );
+            client_id = "i".repeat(rand(65) as usize);
+            Operation::SetSession(&client_id)
         }
-    }
+    };
+
+    // Never an error for the space on the flash
+    assert_eq!(operation.apply(store), operation.apply(model));
 }
 
 /// Pseudo random numbers, always the same.
@@ -308,7 +309,6 @@ fn power_failure() {
         let mut rand = random(7);
         flash.lose_power_after(words);
 
-        let mut before = snapshot(&model);
         let mut lost = false;
         for operation in 0..OPERATIONS {
             let payload = vec![operation as u8; rand(240) as usize];
@@ -320,37 +320,31 @@ fn power_failure() {
                 Err(_) => pkid(u16::try_from(rand(SLOTS as u32) + 1).unwrap()),
             };
 
-            let kind = rand(8);
-            let res = match kind {
-                0..=4 => store.set(id, EntryRef::Publish(publish(&payload))),
-                5 => store.set(id, EntryRef::PubRel),
-                6 => store.remove(id),
-                _ if model.is_received(id).unwrap() => store.remove_received(id),
-                _ => store.insert_received(id),
+            let operation = match rand(8) {
+                0..=4 => Operation::Set(id, EntryRef::Publish(publish(&payload))),
+                5 => Operation::Set(id, EntryRef::PubRel),
+                6 => Operation::Remove(id),
+                _ if model.is_received(id).unwrap() => Operation::RemoveReceived(id),
+                _ => Operation::InsertReceived(id),
             };
-            match kind {
-                0..=4 => model.set(id, EntryRef::Publish(publish(&payload))),
-                5 => model.set(id, EntryRef::PubRel),
-                6 => model.remove(id),
-                _ if model.is_received(id).unwrap() => model.remove_received(id),
-                _ => match model.insert_received(id) {
-                    // Also in the other one
-                    Err(_) if res.is_err() => continue,
-                    res => res,
-                },
+            let res = operation.apply(&mut store);
+            let before = res.is_err().then(|| snapshot(&model));
+            if let Err(err) = operation.apply(&mut model) {
+                // Too many received, also for the other one
+                assert_eq!(res, Err(err));
+                continue;
             }
-            .unwrap();
-            let after = snapshot(&model);
 
             if let Err(err) = res {
-                assert_eq!(err.kind(), ErrorKind::Store);
+                let after = snapshot(&model);
+                assert_eq!(err, ErrorKind::Store);
                 assert!(flash.power_on());
                 lost = true;
 
                 let mut store = open(&flash).unwrap_or_else(|err| panic!("{words}: {err}"));
                 let found = snapshot(&store);
                 assert!(
-                    found == before || found == after,
+                    before.as_ref() == Some(&found) || found == after,
                     "{words}: {found:?}\n{before:?}\n{after:?}"
                 );
 
@@ -368,8 +362,6 @@ fn power_failure() {
 
                 break;
             }
-
-            before = after;
         }
 
         if !lost {
@@ -645,4 +637,85 @@ async fn sends_again_the_packets_after_a_restart() {
         () = recv => {}
         ((), ()) = async { tokio::join!(send, server) } => {}
     }
+}
+
+/// If the Server lost the Session the packets are discarded, also from the flash.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn packets_are_discarded_if_the_session_is_lost() {
+    let flash = Flash::new(PAGES);
+    let broker = AsyncBroker::new();
+    let (_reader, writer, _peer) = connect!(restart(&flash, 3), broker, false);
+    for qos in [qos1, qos2] {
+        send_publish(&writer, b"payload", qos).await;
+    }
+    assert_eq!(unacked(&open(&flash)).len(), 2);
+
+    let (mut reader, _writer, mut peer) = connect!(restart(&flash, 3), broker, false);
+    recv_ping(&mut reader, &mut peer).await;
+    peer.assert_no_packet(SHORT).await;
+    let store = open(&flash);
+    assert_eq!(unacked(&store), []);
+    assert_eq!(session(&store).as_deref(), Some(CLIENT_ID));
+}
+
+/// The message is on the flash until the application handled the PUBREC.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn pubrec_before_a_restart() {
+    for handled in [false, true] {
+        let flash = Flash::new(PAGES);
+        let broker = AsyncBroker::new();
+        let (mut reader, writer, mut peer) = connect!(restart(&flash, 3), broker, false);
+        let sent = send_publish(&writer, b"payload", qos2).await;
+        peer.expect_packet("PUBLISH").await;
+        peer.send(&pubrec(sent.get())).await;
+        assert!(matches!(reader.recv().await.unwrap(), Packet::PubRec(_)));
+        if handled {
+            recv_ping(&mut reader, &mut peer).await;
+            assert_eq!(peer.expect_packet("PUBREL").await.pkid(), sent.get());
+        }
+
+        let (mut reader, _writer, mut peer) = connect!(restart(&flash, 3), broker, true);
+        recv_ping(&mut reader, &mut peer).await;
+        if handled {
+            assert_eq!(peer.expect_packet("PUBREL").await.pkid(), sent.get());
+        } else {
+            assert_publish(&mut peer, sent, true, b"payload").await;
+        }
+        peer.assert_no_packet(SHORT).await;
+    }
+}
+
+/// Only a clean session can be used if a message can't be read, since it's discarded.
+#[rstest]
+#[timeout(TEST_TIMEOUT)]
+#[tokio::test]
+async fn clean_session_discards_a_damaged_message() {
+    let flash = Flash::new(PAGES);
+    let broker = AsyncBroker::new();
+    let (_reader, writer, _peer) = connect!(restart(&flash, 3), broker, false);
+    send_publish(&writer, b"a message", qos1).await;
+
+    let store = open(&flash);
+    assert_eq!(flash.replace(b"message", b"massage"), 1);
+    let build =
+        |builder: Builder, store| -> Result<FlashClient, _> { builder.store(store).build() };
+    let err = build(builder(), store).map(drop).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Store);
+
+    // It was read when it was opened, before the damage
+    assert_eq!(flash.replace(b"massage", b"message"), 1);
+    let store = open(&flash);
+    assert_eq!(flash.replace(b"message", b"massage"), 1);
+    let client = Box::leak(Box::new(build(builder().clean_session(), store).unwrap()));
+    let (mut reader, writer, mut peer) = connect!(client, broker, false);
+    recv_ping(&mut reader, &mut peer).await;
+    send_publish(&writer, b"new", qos1).await;
+    assert_eq!(
+        peer.expect_packet("PUBLISH").await.publish().payload,
+        b"new"
+    );
 }

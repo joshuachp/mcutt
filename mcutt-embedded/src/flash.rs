@@ -18,12 +18,12 @@ use embedded_storage_async::nor_flash::{
     NorFlash as AsyncNorFlash, ReadNorFlash as AsyncReadNorFlash,
 };
 use heapless::{Deque, String, Vec};
-use mcutt_core::bytes::{Error, ErrorKind};
+use mcutt_core::bytes::{Error, ErrorKind, SliceWriter, WriteBytes};
 use mcutt_core::logging::error;
 use mcutt_store::{EntryRef, EntryState, PublishRef, Store, StoredQos};
 use sequential_storage::cache::Cache;
-use sequential_storage::cache::Uncached;
 use sequential_storage::cache::key_pointers::ArrayKeyPointers;
+use sequential_storage::cache::page_pointers::ArrayPagePointers;
 use sequential_storage::cache::page_states::CalculatedPageStates;
 use sequential_storage::map::{MapConfig, MapStorage, SerializationError, Value};
 
@@ -38,6 +38,9 @@ const MAX_CLIENT_ID: usize = 64;
 
 /// Biggest word of a flash supported by [`sequential_storage`].
 const MAX_WORD: usize = 32;
+
+/// Pages with the position of their free space in RAM, the other ones are scanned for each record written.
+const CACHED_PAGES: usize = 16;
 
 /// Key of a record.
 type Key = [u8; 3];
@@ -68,7 +71,18 @@ const FLAG_RETAIN: u8 = 1 << 1;
 /// flags and the length of the topic.
 const PUBLISH_OVERHEAD: usize = size_of::<Key>() + 1 + 8 + 1 + 2;
 
-/// Same for a PUBLISH packet: the shortest fixed header, the length of the topic and the identifier.
+const VERSION_LEN: usize = size_of::<Key>() + 2;
+
+/// Length of the biggest session record.
+const SESSION_LEN: usize = size_of::<Key>() + 1 + MAX_CLIENT_ID;
+
+/// Length of the biggest record of the identifiers received.
+const fn received_len(received: usize) -> usize {
+    size_of::<Key>() + 1 + 2 * received
+}
+
+/// Same as [`PUBLISH_OVERHEAD`] for a PUBLISH packet: the shortest fixed header, the length of the topic and the
+/// identifier.
 const PACKET_OVERHEAD: usize = 2 + 2 + 2;
 
 /// Content of a record.
@@ -93,18 +107,15 @@ enum Record<'a> {
 
 /// Copies the parts of a record, returning its length.
 fn write_all(buffer: &mut [u8], parts: &[&[u8]]) -> Result<usize, SerializationError> {
-    let mut len = 0;
+    let mut writer = SliceWriter::new(buffer);
 
     for part in parts {
-        buffer
-            .get_mut(len..)
-            .and_then(|space| space.get_mut(..part.len()))
-            .ok_or(SerializationError::BufferTooSmall)?
-            .copy_from_slice(part);
-        len += part.len();
+        writer
+            .write_bytes(part, "record")
+            .map_err(|_| SerializationError::BufferTooSmall)?;
     }
 
-    Ok(len)
+    Ok(writer.written())
 }
 
 impl<'a> Value<'a> for Record<'a> {
@@ -149,6 +160,13 @@ impl<'a> Value<'a> for Record<'a> {
     }
 }
 
+/// Splits the position in the order of the packets from the rest of a record.
+fn split_seq(record: &[u8]) -> Option<(u64, &[u8])> {
+    let (seq, rest) = record.split_first_chunk()?;
+
+    Some((u64::from_le_bytes(*seq), rest))
+}
+
 /// Parses a whole record, or returns [`None`] if it's not valid.
 fn parse(buffer: &[u8]) -> Option<Record<'_>> {
     let (kind, rest) = buffer.split_first()?;
@@ -164,33 +182,31 @@ fn parse(buffer: &[u8]) -> Option<Record<'_>> {
 
             Record::Received(pkids)
         }
-        KIND_EMPTY | KIND_PUBREL | KIND_PUBLISH => {
-            let (seq, rest) = rest.split_first_chunk()?;
-            let seq = u64::from_le_bytes(*seq);
+        KIND_EMPTY => Record::Empty {
+            seq: split_seq(rest)?.0,
+        },
+        KIND_PUBREL => Record::PubRel {
+            seq: split_seq(rest)?.0,
+        },
+        KIND_PUBLISH => {
+            let (seq, rest) = split_seq(rest)?;
+            let (flags, rest) = rest.split_first()?;
+            let (topic_len, rest) = rest.split_first_chunk()?;
+            let topic_len = u16::from_le_bytes(*topic_len);
+            let (topic, payload) = rest.split_at_checked(topic_len.into())?;
 
-            match *kind {
-                KIND_EMPTY => Record::Empty { seq },
-                KIND_PUBREL => Record::PubRel { seq },
-                _ => {
-                    let (flags, rest) = rest.split_first()?;
-                    let (topic_len, rest) = rest.split_first_chunk()?;
-                    let topic_len = u16::from_le_bytes(*topic_len);
-                    let (topic, payload) = rest.split_at_checked(topic_len.into())?;
+            let publish = PublishRef {
+                topic: str::from_utf8(topic).ok()?,
+                payload,
+                qos: if flags & FLAG_QOS2 == 0 {
+                    StoredQos::AtLeastOnce
+                } else {
+                    StoredQos::ExactlyOnce
+                },
+                retain: flags & FLAG_RETAIN != 0,
+            };
 
-                    let publish = PublishRef {
-                        topic: str::from_utf8(topic).ok()?,
-                        payload,
-                        qos: if flags & FLAG_QOS2 == 0 {
-                            StoredQos::AtLeastOnce
-                        } else {
-                            StoredQos::ExactlyOnce
-                        },
-                        retain: flags & FLAG_RETAIN != 0,
-                    };
-
-                    Record::Publish { seq, publish }
-                }
-            }
+            Record::Publish { seq, publish }
         }
         _ => return None,
     })
@@ -309,7 +325,7 @@ where
 struct Buffer<const BUF: usize>([u8; BUF]);
 
 type RecordsCache<const SLOTS: usize> =
-    Cache<CalculatedPageStates, Uncached, ArrayKeyPointers<Key, SLOTS>, Key>;
+    Cache<CalculatedPageStates, ArrayPagePointers<CACHED_PAGES>, ArrayKeyPointers<Key, SLOTS>, Key>;
 
 /// Records on the flash.
 struct Records<F, const SLOTS: usize, const BUF: usize>
@@ -349,7 +365,7 @@ where
 
         let cache = Cache::new(
             CalculatedPageStates::new(pages),
-            Uncached,
+            ArrayPagePointers::new(),
             ArrayKeyPointers::new(),
         );
 
@@ -438,10 +454,6 @@ struct Index<const SLOTS: usize, const RECEIVED: usize> {
     session: Option<String<MAX_CLIENT_ID>>,
     /// In little endian, like in the record.
     received: Vec<[u8; 2], RECEIVED>,
-    /// There are more identifiers received than the space for them.
-    too_many_received: bool,
-    /// Biggest identifier that is not in the slots, if the store had more of them.
-    last_outside: u16,
 }
 
 impl<const SLOTS: usize, const RECEIVED: usize> Index<SLOTS, RECEIVED> {
@@ -454,8 +466,6 @@ impl<const SLOTS: usize, const RECEIVED: usize> Index<SLOTS, RECEIVED> {
             next_seq: 0,
             session: None,
             received: Vec::new(),
-            too_many_received: false,
-            last_outside: 0,
         }
     }
 
@@ -463,50 +473,34 @@ impl<const SLOTS: usize, const RECEIVED: usize> Index<SLOTS, RECEIVED> {
         self.slots.get(usize::from(pkid.get()) - 1).copied()
     }
 
+    fn slot_mut(&mut self, pkid: NonZero<u16>) -> Option<&mut Slot> {
+        self.slots.get_mut(usize::from(pkid.get()) - 1)
+    }
+
     /// Updates an identifier after it was written, moving it last in the order.
     fn update(&mut self, pkid: NonZero<u16>, state: Option<EntryState>) {
-        if let Some(slot) = self.slots.get_mut(usize::from(pkid.get()) - 1) {
-            *slot = Slot {
-                state,
-                seq: self.next_seq,
-            };
+        let seq = self.next_seq;
+
+        if let Some(slot) = self.slot_mut(pkid) {
+            *slot = Slot { state, seq };
             self.next_seq += 1;
         }
     }
 
-    /// Updates the index with a record, or returns [`None`] if it's not valid.
+    /// Updates the index with the record of a packet, or returns [`None`] if it's not valid.
     ///
-    /// The records replaced are also loaded, so one that doesn't fit could be fine.
-    fn load(&mut self, key: Key, record: Record<'_>) -> Option<()> {
-        match (key, record) {
-            (KEY_VERSION, Record::Version(_)) => {}
-            (KEY_SESSION, Record::Session(client_id)) => {
-                self.session = client_id.map(String::try_from).transpose().ok()?;
-            }
-            (KEY_RECEIVED, Record::Received(pkids)) => {
-                let received = Vec::from_slice(pkids);
-                self.too_many_received = received.is_err();
-                self.received = received.unwrap_or_default();
-            }
-            ([0, low, high], record) => {
-                let pkid = NonZero::new(u16::from_le_bytes([low, high]))?;
-                let (seq, state) = match record {
-                    Record::Empty { seq } => (seq, None),
-                    Record::PubRel { seq } => (seq, Some(EntryState::PubComp)),
-                    Record::Publish { seq, publish } => {
-                        (seq, Some(EntryRef::Publish(publish).state()))
-                    }
-                    _ => return None,
-                };
-
-                self.next_seq = self.next_seq.max(seq.checked_add(1)?);
-
-                match self.slots.get_mut(usize::from(pkid.get()) - 1) {
-                    Some(slot) => *slot = Slot { state, seq },
-                    None => self.last_outside = self.last_outside.max(pkid.get()),
-                }
-            }
+    /// A packet outside the slots is ignored.
+    fn load(&mut self, pkid: NonZero<u16>, record: Record<'_>) -> Option<()> {
+        let (seq, state) = match record {
+            Record::Empty { seq } => (seq, None),
+            Record::PubRel { seq } => (seq, Some(EntryState::PubComp)),
+            Record::Publish { seq, publish } => (seq, Some(EntryRef::Publish(publish).state())),
             _ => return None,
+        };
+
+        self.next_seq = self.next_seq.max(seq.checked_add(1)?);
+        if let Some(slot) = self.slot_mut(pkid) {
+            *slot = Slot { state, seq };
         }
 
         Some(())
@@ -539,7 +533,8 @@ fn pkids() -> impl Iterator<Item = NonZero<u16>> {
 /// The type parameters are:
 ///
 /// - `SLOTS`: Packet identifiers that can be in use at the same time. It includes the ones only reserved,
-///   and the ones of the SUBSCRIBE and UNSUBSCRIBE packets.
+///   and the ones of the SUBSCRIBE and UNSUBSCRIBE packets. With at least 3 more than the ones really used the
+///   flash is read much less, since the position of all the records is in RAM.
 /// - `RECEIVED`: PUBLISH with QoS 2 that can be received and not released yet by the Server. When it's
 ///   full another one can't be acknowledged.
 /// - `BUF`: Size of the buffer for a message. Use [`flash_buffer_size`] with the size of the biggest packet that
@@ -547,7 +542,7 @@ fn pkids() -> impl Iterator<Item = NonZero<u16>> {
 ///   packet that can be sent can also be stored. If it's smaller, a message that doesn't fit is refused
 ///   with [`ErrorKind::PacketTooBig`].
 ///
-/// It uses about `BUF + SLOTS * 32` bytes of RAM. The client id can be at most 64 bytes, without a clean
+/// It uses about `BUF + SLOTS * 32 + 128` bytes of RAM. The client id can be at most 64 bytes, without a clean
 /// session.
 ///
 /// ```no_run
@@ -588,7 +583,8 @@ fn pkids() -> impl Iterator<Item = NonZero<u16>> {
 ///
 /// - A message that can't be read is an error only when it's sent again. The connection is then closed with
 ///   [`ErrorKind::Store`], and so are the next ones since the order must be kept. Connect with a
-///   [clean session](crate::ClientBuilder::clean_session) to discard all the packets.
+///   [clean session](crate::ClientBuilder::clean_session) to discard all the packets, they are also
+///   discarded if the Server [lost the session](mcutt_store#lost-session).
 /// - A record that is damaged before [`FlashStore::open`] is ignored. The CRC finds the error, but not which
 ///   packet it was, so that message is lost.
 ///
@@ -608,9 +604,11 @@ where
 #[must_use]
 pub const fn flash_buffer_size(packet: usize) -> usize {
     let publish = packet.saturating_sub(PACKET_OVERHEAD) + PUBLISH_OVERHEAD;
-    let session = size_of::<Key>() + 1 + MAX_CLIENT_ID;
-
-    let size = if publish > session { publish } else { session };
+    let size = if publish > SESSION_LEN {
+        publish
+    } else {
+        SESSION_LEN
+    };
 
     // The records are padded to a word
     size.next_multiple_of(MAX_WORD)
@@ -625,11 +623,7 @@ where
     pub const MAX_CLIENT_ID: usize = MAX_CLIENT_ID;
 
     /// Lengths of the records that are not packets.
-    const OTHERS: [usize; 3] = [
-        size_of::<Key>() + 2,
-        size_of::<Key>() + 1 + MAX_CLIENT_ID,
-        size_of::<Key>() + 1 + 2 * RECEIVED,
-    ];
+    const OTHERS: [usize; 3] = [VERSION_LEN, SESSION_LEN, received_len(RECEIVED)];
 
     /// Opens the store in a range of addresses of the flash, with the packets of the previous one.
     ///
@@ -671,7 +665,7 @@ where
                 "use `flash_buffer_size` for the size of the buffer"
             );
             assert!(
-                BUF >= Self::OTHERS[1] && BUF >= Self::OTHERS[2],
+                BUF >= SESSION_LEN && BUF >= received_len(RECEIVED),
                 "the buffer is too small for the client id or the identifiers received"
             );
         }
@@ -686,31 +680,38 @@ where
 
             // Before the other records, since they could be different in another version. It also repairs the
             // flash if the power was lost while erasing a page, `load` would fail
-            let version = match records.read(KEY_VERSION).await? {
-                None => None,
-                Some(Record::Version(version)) => Some(version),
+            let is_new = match records.read(KEY_VERSION).await? {
+                None => true,
+                Some(Record::Version(VERSION)) => false,
+                Some(Record::Version(version)) => return Err(FlashError::Version(version)),
                 Some(_) => return Err(FlashError::Invalid),
             };
-            if let Some(version) = version
-                && version != VERSION
-            {
-                return Err(FlashError::Version(version));
-            }
 
-            let mut is_empty = true;
+            // Biggest identifier that is not in the slots, if the store had more of them
+            let mut last_outside = 0;
             records
-                .load(|key, record| {
-                    is_empty = false;
+                .load(|key, record| match (key, record) {
+                    // There can't be other records without the version
+                    _ if is_new => Err(FlashError::Invalid),
+                    // Read later, since the ones replaced are also here
+                    (KEY_VERSION, Record::Version(_))
+                    | (KEY_SESSION, Record::Session(_))
+                    | (KEY_RECEIVED, Record::Received(_)) => Ok(()),
+                    ([0, low, high], record) => {
+                        let pkid = NonZero::new(u16::from_le_bytes([low, high]))
+                            .ok_or(FlashError::Invalid)?;
+                        if index.slot(pkid).is_none() {
+                            last_outside = last_outside.max(pkid.get());
+                        }
 
-                    index.load(key, record).ok_or(FlashError::Invalid)
+                        index.load(pkid, record).ok_or(FlashError::Invalid)
+                    }
+                    _ => Err(FlashError::Invalid),
                 })
                 .await?;
 
-            if index.too_many_received {
-                return Err(FlashError::Invalid);
-            }
-            // The store had more slots, but they could be all free
-            for pkid in pkids().take(index.last_outside.into()).skip(SLOTS) {
+            // The slots could be all free
+            for pkid in pkids().take(last_outside.into()).skip(SLOTS) {
                 if !matches!(
                     records.read(packet_key(pkid)).await?,
                     None | Some(Record::Empty { .. })
@@ -719,13 +720,26 @@ where
                 }
             }
 
-            match version {
-                Some(_) => Ok(()),
-                None if is_empty => {
-                    Ok(records.write(KEY_VERSION, Record::Version(VERSION)).await?)
+            index.session = match records.read(KEY_SESSION).await? {
+                None | Some(Record::Session(None)) => None,
+                Some(Record::Session(Some(client_id))) => {
+                    Some(String::try_from(client_id).map_err(|_| FlashError::Invalid)?)
                 }
-                None => Err(FlashError::Invalid),
+                Some(_) => return Err(FlashError::Invalid),
+            };
+            index.received = match records.read(KEY_RECEIVED).await? {
+                None => Vec::new(),
+                Some(Record::Received(pkids)) => {
+                    Vec::from_slice(pkids).map_err(|_| FlashError::Invalid)?
+                }
+                Some(_) => return Err(FlashError::Invalid),
+            };
+
+            if is_new {
+                records.write(KEY_VERSION, Record::Version(VERSION)).await?;
             }
+
+            Ok(())
         })?;
 
         Ok(Self {

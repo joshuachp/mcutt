@@ -129,9 +129,13 @@
 //! ```
 //!
 //! The messages with QoS 1 and 2 not acknowledged are in the store. They are sent again after the
-//! reconnection, before the new ones, unless the client uses a
-//! [clean session](ClientBuilder::clean_session). The subscriptions are not stored by the client: subscribe
-//! again if the Server doesn't have the session.
+//! reconnection, before the new ones, if the Server still has the session.
+//!
+//! It doesn't with a [clean session](ClientBuilder::clean_session), or if it lost it: the
+//! [`ConnAck::session_present`](mcutt_packets::v3::connect::ack::ConnAck::session_present) is `false`. The packets
+//! are then discarded, and the application must publish again the messages without a PUBACK or PUBREC, see
+//! [lost session](mcutt_store#lost-session). It must also subscribe again, since the subscriptions are not
+//! stored by the client.
 //!
 //! To send a new message with QoS 1 or 2, the [`WriterHalf`]s wait for the reconnection. It's not in the
 //! store in the meantime, so it's lost if the application exits. The thread that connects can't wait for one of them at the same time.
@@ -714,16 +718,20 @@ where
     /// used in the meantime as described in [`Sender`]. It tries only once and it can be called again
     /// if it fails, use [`Backoff`] for the delay between the attempts.
     ///
-    /// Without a clean session, the PUBLISH and PUBREL packets not acknowledged are sent again, see
+    /// If the Server has the session, the PUBLISH and PUBREL packets not acknowledged are sent again, see
     /// [`ClientBuilder::store`]. The ones that can't be written immediately are written by the next calls
-    /// to [`Receiver::recv`], or before the next packet sent. With a clean session they are discarded
-    /// [MQTT-3.1.2-6].
+    /// to [`Receiver::recv`], or before the next packet sent.
     ///
     /// Then the ones waiting to publish continue, see [`Sender`].
     ///
-    /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. If the
-    /// [`ConnAck::session_present`] is `false` the Server lost the subscriptions, so the application
-    /// must subscribe again.
+    /// If the [`ConnAck::session_present`] is `false`, with a clean session [MQTT-3.1.2-6] or since the Server
+    /// lost it:
+    ///
+    /// - The packets not acknowledged are discarded. The application must publish again the messages without a
+    ///   PUBACK or PUBREC, see [lost session](mcutt_store#lost-session).
+    /// - The subscriptions are lost too, so the application must subscribe again.
+    ///
+    /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again.
     ///
     /// See [`ClientBuilder::timeout`] for how long it can wait.
     ///

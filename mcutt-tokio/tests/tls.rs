@@ -22,11 +22,11 @@ use rstest::rstest;
 
 use self::common::{
     CLIENT_ID, CONN_TIMEOUT, SHORT, WAIT, assert_writers_in_order, publish_later, recv_and_ack,
-    send_publish, url,
+    recv_pubrec, send_publish, url,
 };
 use mcutt_test::{
     AsyncBroker, AsyncPeer, TEST_TIMEOUT, connack, pingresp, puback, pubcomp, publish_qos0,
-    publish_qos1, pubrec, qos1, qos2,
+    publish_qos1, qos1, qos2,
 };
 
 /// Too big for the socket buffers.
@@ -110,8 +110,7 @@ async fn sends_and_receives(#[case] version: &'static SupportedProtocolVersion) 
         peer.expect_packet("PUBLISH").await.publish().payload,
         b"qos2"
     );
-    peer.send(&pubrec(pkid.get())).await;
-    assert!(matches!(client.recv().await.unwrap(), Packet::PubRec(_)));
+    recv_pubrec(&mut client, &mut peer, pkid.get()).await;
     assert_eq!(peer.expect_packet("PUBREL").await.pkid(), pkid.get());
     peer.send(&pubcomp(pkid.get())).await;
     assert!(matches!(client.recv().await.unwrap(), Packet::PubComp(_)));
