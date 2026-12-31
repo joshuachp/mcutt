@@ -55,6 +55,8 @@ memchr = { version = "2.7.6", default-features = false }
 mio = "1.1.1"
 nix = "0.32.0"
 percent-encoding = { version = "2.3.2", default-features = false }
+portable-atomic = { version = "1.15.0", default-features = false }
+portable-atomic-util = { version = "0.2.8", default-features = false }
 pretty_assertions = "1.4.1"
 rand = { version = "0.10.5", default-features = false }
 # The version of embedded-tls
