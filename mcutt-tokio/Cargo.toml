@@ -29,7 +29,7 @@ mcutt-session = { workspace = true, features = ["std"] }
 mcutt-store = { workspace = true, features = ["alloc"] }
 rustls = { workspace = true, optional = true, features = ["std"] }
 socket2 = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { workspace = true, optional = true }
 # Only for the spans, the events are logged with the macros of mcutt-core
 tracing = { workspace = true, optional = true, features = ["std", "attributes"] }
@@ -43,4 +43,4 @@ rstest = { workspace = true }
 rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 rustls-platform-verifier = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }

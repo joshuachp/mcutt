@@ -3,24 +3,22 @@
 //! The packets are records of a map of [`sequential_storage`], that only appends and erases a page when it's
 //! full. Each change is a single record, so it's either stored or not if the power is lost.
 //!
-//! - The [`Index`] has the state of all the identifiers in RAM, without the messages.
-//! - The [`Records`] are on the flash, their operations are async. The [`Store`] is not, so it uses only the
-//!   [`Blocking`] flashes, that are always ready.
+//! - The [`SlotTable`] has the state of all the identifiers in RAM, without the messages.
+//! - The [`FlashRecords`] are on the flash, their operations are async.
 
-use core::cell::RefCell;
 use core::fmt::{Debug, Display};
 use core::num::NonZero;
 use core::ops::Range;
 
-use embassy_futures::block_on;
-use embedded_storage::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
-use embedded_storage_async::nor_flash::{
-    NorFlash as AsyncNorFlash, ReadNorFlash as AsyncReadNorFlash,
-};
-use heapless::{Deque, String, Vec};
+use embedded_storage::nor_flash as blocking;
+use embedded_storage_async::nor_flash::{ErrorType, NorFlash, ReadNorFlash};
+use heapless::Deque;
 use mcutt_core::bytes::{Error, ErrorKind, SliceWriter, WriteBytes};
 use mcutt_core::logging::error;
-use mcutt_store::{EntryRef, EntryState, PublishRef, Store, StoredQos};
+use mcutt_store::asynchronous::Index;
+use mcutt_store::asynchronous::local::{AsyncStore, Records};
+use mcutt_store::table::{MAX_CLIENT_ID, ReceivedSet, Slot, SlotTable, Table};
+use mcutt_store::{EntryRef, EntryState, PublishRef, StoredQos};
 use sequential_storage::cache::Cache;
 use sequential_storage::cache::key_pointers::ArrayKeyPointers;
 use sequential_storage::cache::page_pointers::ArrayPagePointers;
@@ -32,9 +30,6 @@ use crate::macros::impl_debug;
 
 /// Version of the records, it's stored with them.
 const VERSION: u8 = 1;
-
-/// Longest client id that can be stored, in bytes.
-const MAX_CLIENT_ID: usize = 64;
 
 /// Biggest word of a flash supported by [`sequential_storage`].
 const MAX_WORD: usize = 32;
@@ -279,19 +274,26 @@ fn failed<E>(msg: &'static str) -> impl FnOnce(MapError<E>) -> Error {
     }
 }
 
-/// Flash without async operations, its futures are always ready.
-struct Blocking<F>(F);
+/// Uses a flash driver without async operations for a [`FlashStore`].
+///
+/// The [`NorFlash`](blocking::NorFlash) of the driver blocks the executor for each operation, but the state of the
+/// client is not locked in the meantime. So the interrupts are never disabled by the store.
+///
+/// An erase can take from some milliseconds to more than a second, see the datasheet of the flash. Smaller pages are
+/// better.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockingFlash<F>(pub F);
 
-impl<F> ErrorType for Blocking<F>
+impl<F> ErrorType for BlockingFlash<F>
 where
     F: ErrorType,
 {
     type Error = F::Error;
 }
 
-impl<F> AsyncReadNorFlash for Blocking<F>
+impl<F> ReadNorFlash for BlockingFlash<F>
 where
-    F: ReadNorFlash,
+    F: blocking::ReadNorFlash,
 {
     const READ_SIZE: usize = F::READ_SIZE;
 
@@ -304,9 +306,9 @@ where
     }
 }
 
-impl<F> AsyncNorFlash for Blocking<F>
+impl<F> NorFlash for BlockingFlash<F>
 where
-    F: NorFlash,
+    F: blocking::NorFlash,
 {
     const WRITE_SIZE: usize = F::WRITE_SIZE;
     const ERASE_SIZE: usize = F::ERASE_SIZE;
@@ -327,18 +329,25 @@ struct Buffer<const BUF: usize>([u8; BUF]);
 type RecordsCache<const SLOTS: usize> =
     Cache<CalculatedPageStates, ArrayPagePointers<CACHED_PAGES>, ArrayKeyPointers<Key, SLOTS>, Key>;
 
-/// Records on the flash.
-struct Records<F, const SLOTS: usize, const BUF: usize>
+/// Records of a [`FlashStore`], see [`Records`].
+pub struct FlashRecords<F, const SLOTS: usize, const RECEIVED: usize, const BUF: usize>
 where
-    F: AsyncNorFlash,
+    F: NorFlash,
 {
     map: MapStorage<Key, F, RecordsCache<SLOTS>>,
     buffer: Buffer<BUF>,
+    /// The identifiers that could have a packet on the flash.
+    stored: [bool; SLOTS],
+    /// The identifiers received, in little endian.
+    received: ReceivedSet<RECEIVED>,
+    /// The last write of the identifiers received was completed.
+    received_written: bool,
 }
 
-impl<F, const SLOTS: usize, const BUF: usize> Records<F, SLOTS, BUF>
+impl<F, const SLOTS: usize, const RECEIVED: usize, const BUF: usize>
+    FlashRecords<F, SLOTS, RECEIVED, BUF>
 where
-    F: AsyncNorFlash,
+    F: NorFlash,
 {
     /// The smallest part of the flash that can be both read and written.
     const WORD: usize = if F::WRITE_SIZE > F::READ_SIZE {
@@ -372,6 +381,9 @@ where
         Ok(Self {
             map: MapStorage::new(flash, config, cache),
             buffer: Buffer([0; BUF]),
+            stored: [false; SLOTS],
+            received: ReceivedSet::new(),
+            received_written: true,
         })
     }
 
@@ -407,12 +419,12 @@ where
     }
 
     /// Writes a record, replacing the one with the same key.
-    async fn write(&mut self, key: Key, record: Record<'_>) -> Result<(), MapError<F::Error>> {
+    async fn store(&mut self, key: Key, record: Record<'_>) -> Result<(), MapError<F::Error>> {
         self.map.store_item(&mut self.buffer.0, &key, &record).await
     }
 
     /// Reads a record, or returns [`None`] if there isn't one.
-    async fn read(&mut self, key: Key) -> Result<Option<Record<'_>>, MapError<F::Error>> {
+    async fn fetch(&mut self, key: Key) -> Result<Option<Record<'_>>, MapError<F::Error>> {
         self.map.fetch_item(&mut self.buffer.0, &key).await
     }
 
@@ -429,96 +441,162 @@ where
 
         Ok(())
     }
-}
 
-/// State of a packet identifier, that is the index + 1.
-#[derive(Debug, Clone, Copy)]
-struct Slot {
-    /// It's [`None`] if the identifier is not in use.
-    state: Option<EntryState>,
-    /// Position in the order the packets were sent.
-    seq: u64,
-}
+    /// Returns if the identifier could have a packet on the flash.
+    fn stored(&mut self, pkid: NonZero<u16>) -> Result<&mut bool, Error> {
+        self.stored
+            .get_mut(usize::from(pkid.get()) - 1)
+            .ok_or(Error::new(ErrorKind::Invalid, "packet identifier"))
+    }
 
-impl Slot {
-    /// Only the packets in flight are on the flash, the others are not needed after a restart.
-    fn is_stored(self) -> bool {
-        self.state.is_some_and(EntryState::is_unacked)
+    async fn write_packet(&mut self, pkid: NonZero<u16>, record: Record<'_>) -> Result<(), Error> {
+        // Also if it fails or it's cancelled
+        *self.stored(pkid)? = true;
+
+        self.store(packet_key(pkid), record)
+            .await
+            .map_err(failed("couldn't write a packet"))
+    }
+
+    async fn write_received(&mut self, received: ReceivedSet<RECEIVED>) -> Result<(), Error> {
+        self.received_written = false;
+        self.store(KEY_RECEIVED, Record::Received(received.as_bytes()))
+            .await
+            .map_err(failed("couldn't write the received identifiers"))?;
+
+        self.received = received;
+        self.received_written = true;
+
+        Ok(())
+    }
+
+    async fn write_session(&mut self, client_id: Option<&str>) -> Result<(), Error> {
+        self.store(KEY_SESSION, Record::Session(client_id))
+            .await
+            .map_err(failed("couldn't write the session"))
     }
 }
 
-/// What is in the records, except for the messages.
-struct Index<const SLOTS: usize, const RECEIVED: usize> {
-    slots: [Slot; SLOTS],
-    next_seq: u64,
-    session: Option<String<MAX_CLIENT_ID>>,
-    /// In little endian, like in the record.
-    received: Vec<[u8; 2], RECEIVED>,
-}
-
-impl<const SLOTS: usize, const RECEIVED: usize> Index<SLOTS, RECEIVED> {
-    const fn new() -> Self {
-        Self {
-            slots: [Slot {
-                state: None,
-                seq: 0,
-            }; SLOTS],
-            next_seq: 0,
-            session: None,
-            received: Vec::new(),
+impl<F, const SLOTS: usize, const RECEIVED: usize, const BUF: usize> Records
+    for FlashRecords<F, SLOTS, RECEIVED, BUF>
+where
+    F: NorFlash,
+{
+    async fn write(
+        &mut self,
+        pkid: NonZero<u16>,
+        seq: u64,
+        publish: PublishRef<'_>,
+    ) -> Result<(), Error> {
+        if publish.message_len() > BUF - PUBLISH_OVERHEAD {
+            return Err(Error::new(
+                ErrorKind::PacketTooBig,
+                "for the buffer of the store",
+            ));
         }
+
+        self.write_packet(pkid, Record::Publish { seq, publish })
+            .await
     }
 
-    fn slot(&self, pkid: NonZero<u16>) -> Option<Slot> {
-        self.slots.get(usize::from(pkid.get()) - 1).copied()
+    async fn write_pubrel(&mut self, pkid: NonZero<u16>, seq: u64) -> Result<(), Error> {
+        self.write_packet(pkid, Record::PubRel { seq }).await
     }
 
-    fn slot_mut(&mut self, pkid: NonZero<u16>) -> Option<&mut Slot> {
-        self.slots.get_mut(usize::from(pkid.get()) - 1)
-    }
+    async fn read<T, R>(&mut self, pkid: NonZero<u16>, f: T) -> Result<R, Error>
+    where
+        T: FnOnce(PublishRef<'_>) -> R,
+    {
+        const MSG: &str = "couldn't read a packet";
 
-    /// Updates an identifier after it was written, moving it last in the order.
-    fn update(&mut self, pkid: NonZero<u16>, state: Option<EntryState>) {
-        let seq = self.next_seq;
+        let record = self.fetch(packet_key(pkid)).await.map_err(failed(MSG))?;
 
-        if let Some(slot) = self.slot_mut(pkid) {
-            *slot = Slot { state, seq };
-            self.next_seq += 1;
-        }
-    }
+        let Some(Record::Publish { publish, .. }) = record else {
+            error!("the packet {} is not on the flash anymore", pkid);
 
-    /// Updates the index with the record of a packet, or returns [`None`] if it's not valid.
-    ///
-    /// A packet outside the slots is ignored.
-    fn load(&mut self, pkid: NonZero<u16>, record: Record<'_>) -> Option<()> {
-        let (seq, state) = match record {
-            Record::Empty { seq } => (seq, None),
-            Record::PubRel { seq } => (seq, Some(EntryState::PubComp)),
-            Record::Publish { seq, publish } => (seq, Some(EntryRef::Publish(publish).state())),
-            _ => return None,
+            return Err(Error::new(ErrorKind::Store, MSG));
         };
 
-        self.next_seq = self.next_seq.max(seq.checked_add(1)?);
-        if let Some(slot) = self.slot_mut(pkid) {
-            *slot = Slot { state, seq };
-        }
-
-        Some(())
+        Ok(f(publish))
     }
 
-    /// Returns the next packet in flight, in the order they were sent.
-    fn next_unacked(&self, last: Option<u64>) -> Option<(u64, NonZero<u16>)> {
-        pkids()
-            .zip(&self.slots)
-            .filter(|(_, slot)| slot.is_stored() && last.is_none_or(|last| slot.seq > last))
-            .map(|(pkid, slot)| (slot.seq, pkid))
-            .min()
+    /// The record is replaced by an empty one, so it doesn't need a flash that can write a word twice.
+    async fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        if !*self.stored(pkid)? {
+            return Ok(());
+        }
+
+        // There is no order without a packet
+        self.store(packet_key(pkid), Record::Empty { seq: 0 })
+            .await
+            .map_err(failed("couldn't remove a packet"))?;
+        *self.stored(pkid)? = false;
+
+        Ok(())
+    }
+
+    async fn insert_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        let mut received = self.received.clone();
+        if !received.insert(pkid)? && self.received_written {
+            return Ok(());
+        }
+
+        self.write_received(received).await
+    }
+
+    async fn remove_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        let mut received = self.received.clone();
+        if !received.remove(pkid) && self.received_written {
+            return Ok(());
+        }
+
+        self.write_received(received).await
+    }
+
+    async fn reset(&mut self, client_id: Option<&str>) -> Result<(), Error> {
+        if client_id.is_some_and(|client_id| client_id.len() > MAX_CLIENT_ID) {
+            return Err(Error::new(
+                ErrorKind::NotEnoughSpace,
+                "client id, for the store",
+            ));
+        }
+
+        // If it's interrupted the packets left are not of a Session
+        self.write_session(None).await?;
+        for pkid in SlotTable::<SLOTS, RECEIVED>::pkids() {
+            self.remove(pkid).await?;
+        }
+        if !self.received.is_empty() || !self.received_written {
+            self.write_received(ReceivedSet::new()).await?;
+        }
+
+        match client_id {
+            Some(_) => self.write_session(client_id).await,
+            None => Ok(()),
+        }
     }
 }
 
-/// Returns all the packet identifiers, in the order of the slots.
-fn pkids() -> impl Iterator<Item = NonZero<u16>> {
-    (1..=u16::MAX).filter_map(NonZero::new)
+/// Updates the table with the record of a packet, or returns [`None`] if it's not valid.
+///
+/// A packet outside the slots is ignored.
+fn load_packet<const SLOTS: usize, const RECEIVED: usize>(
+    table: &mut SlotTable<SLOTS, RECEIVED>,
+    pkid: NonZero<u16>,
+    record: Record<'_>,
+) -> Option<()> {
+    let slot = match record {
+        Record::Empty { seq } => Slot::synced(None, seq, 0),
+        Record::PubRel { seq } => Slot::synced(Some(EntryState::PubComp), seq, 0),
+        Record::Publish { seq, publish } => {
+            let entry = EntryRef::Publish(publish);
+
+            Slot::synced(Some(entry.state()), seq, entry.message_len())
+        }
+        _ => return None,
+    };
+
+    table.load(pkid, slot)
 }
 
 /// Stores the packets on a NOR flash, so they are kept after a restart or if the power is lost.
@@ -527,8 +605,8 @@ fn pkids() -> impl Iterator<Item = NonZero<u16>> {
 /// reserved, and the SUBSCRIBE and UNSUBSCRIBE packets are not. The messages are only on the flash, and they are
 /// read only to send them again on a new connection.
 ///
-/// It uses the [`NorFlash`] of the HAL or of the driver, and it needs a range that is not used by
-/// anything else. A mutable reference to the flash can also be used.
+/// It uses the async [`NorFlash`] of the HAL or of the driver, or a [`BlockingFlash`] if it's not async. It needs a
+/// range that is not used by anything else. A mutable reference to the flash can also be used.
 ///
 /// The type parameters are:
 ///
@@ -542,12 +620,12 @@ fn pkids() -> impl Iterator<Item = NonZero<u16>> {
 ///   packet that can be sent can also be stored. If it's smaller, a message that doesn't fit is refused
 ///   with [`ErrorKind::PacketTooBig`].
 ///
-/// It uses about `BUF + SLOTS * 32 + 128` bytes of RAM. The client id can be at most 64 bytes, without a clean
-/// session.
+/// It uses about `BUF + SLOTS * 25 + RECEIVED * 4 + 350` bytes of RAM. The client id can be at most 64 bytes, without
+/// a clean session.
 ///
 /// ```no_run
 /// use mcutt_embedded::embassy_sync::blocking_mutex::raw::NoopRawMutex;
-/// use mcutt_embedded::embedded_storage::nor_flash::NorFlash;
+/// use mcutt_embedded::embedded_storage_async::nor_flash::NorFlash;
 /// use mcutt_embedded::{Client, FlashStore, flash_buffer_size};
 ///
 /// /// Size of the biggest packet.
@@ -555,23 +633,26 @@ fn pkids() -> impl Iterator<Item = NonZero<u16>> {
 ///
 /// type Store<F> = FlashStore<F, 8, 8, { flash_buffer_size(SIZE) }>;
 ///
-/// fn client<F: NorFlash>(flash: F) -> Client<'static, NoopRawMutex, Store<F>, SIZE, SIZE> {
+/// async fn client<F: NorFlash>(flash: F) -> Client<'static, NoopRawMutex, Store<F>, SIZE, SIZE> {
 ///     // The addresses reserved for the store, for example in the linker script
-///     let store = Store::open(flash, 0x1F_0000..0x1F_4000).expect("valid store");
+///     let store = Store::open(flash, 0x1F_0000..0x1F_4000).await.expect("valid store");
 ///
 ///     Client::builder("client-id").store(store).build().expect("valid settings")
 /// }
 /// ```
 ///
-/// # Blocking
+/// # Waiting for the flash
 ///
-/// The operations of the flash are not async: nothing else runs on the executor while a record is written,
-/// or a page is erased when the last one is full. An erase can take from some milliseconds to more than a second,
-/// see the datasheet of the flash. Smaller pages are better.
+/// A record is written by the future that needs it, or by any other one of the client that is waiting. The state of the
+/// client is not locked in the meantime: the other futures can reserve the identifiers, and write the packets that are
+/// already in the buffer. The next operation waits for it, so all the futures of the client must be polled or dropped.
 ///
-/// The state of the client is locked in the meantime, so with a
-/// [`CriticalSectionRawMutex`](embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex) the interrupts are also
-/// disabled. Use a [`NoopRawMutex`](embassy_sync::blocking_mutex::raw::NoopRawMutex) if it's possible.
+/// The page of the oldest records is erased when the last one is full. It can take more than a second, see the
+/// datasheet of the flash: smaller pages are better, and the [keep alive](crate::ClientBuilder::keep_alive) must be
+/// longer. The packets are not received while [`Receiver::recv`](crate::Receiver::recv) is waiting for it.
+///
+/// If a future is dropped while it's writing a record, the flash continues to be valid. The record is written again when
+/// it's needed, so dropping many of them wears the flash.
 ///
 /// # Wear
 ///
@@ -595,9 +676,8 @@ pub struct FlashStore<F, const SLOTS: usize, const RECEIVED: usize, const BUF: u
 where
     F: NorFlash,
 {
-    index: Index<SLOTS, RECEIVED>,
-    /// The flash is needed also to read.
-    records: RefCell<Records<Blocking<F>, SLOTS, BUF>>,
+    index: Index<SlotTable<SLOTS, RECEIVED>>,
+    records: FlashRecords<F, SLOTS, RECEIVED, BUF>,
 }
 
 /// Returns the size of the buffer of a [`FlashStore`], to store all the packets of at most `packet` bytes.
@@ -641,8 +721,8 @@ where
     /// # Errors
     ///
     /// If the flash failed, the range is not valid or too small, or the content is not valid.
-    pub fn open(flash: F, range: Range<u32>) -> Result<Self, FlashError<F::Error>> {
-        Self::create(flash, range, false)
+    pub async fn open(flash: F, range: Range<u32>) -> Result<Self, FlashError<F::Error>> {
+        Self::create(flash, range, false).await
     }
 
     /// Erases the range of the flash, then opens an empty store like [`FlashStore::open`].
@@ -650,16 +730,16 @@ where
     /// # Errors
     ///
     /// If the flash failed, or the range is not valid or too small.
-    pub fn format(flash: F, range: Range<u32>) -> Result<Self, FlashError<F::Error>> {
-        Self::create(flash, range, true)
+    pub async fn format(flash: F, range: Range<u32>) -> Result<Self, FlashError<F::Error>> {
+        Self::create(flash, range, true).await
     }
 
-    fn create(flash: F, range: Range<u32>, erase: bool) -> Result<Self, FlashError<F::Error>> {
+    async fn create(
+        flash: F,
+        range: Range<u32>,
+        erase: bool,
+    ) -> Result<Self, FlashError<F::Error>> {
         const {
-            assert!(
-                SLOTS > 0 && SLOTS <= u16::MAX as usize,
-                "the slots must be between 1 and 65535"
-            );
             assert!(
                 BUF.is_multiple_of(MAX_WORD) && BUF <= u16::MAX as usize,
                 "use `flash_buffer_size` for the size of the buffer"
@@ -670,313 +750,146 @@ where
             );
         }
 
-        let mut records = Records::new(Blocking(flash), range, &Self::OTHERS)?;
-        let mut index = Index::new();
+        let mut records = FlashRecords::new(flash, range, &Self::OTHERS)?;
+        let mut table = SlotTable::<SLOTS, RECEIVED>::new();
 
-        block_on(async {
-            if erase {
-                records.erase_all().await?;
-            }
+        if erase {
+            records.erase_all().await?;
+        }
 
-            // Before the other records, since they could be different in another version. It also repairs the
-            // flash if the power was lost while erasing a page, `load` would fail
-            let is_new = match records.read(KEY_VERSION).await? {
-                None => true,
-                Some(Record::Version(VERSION)) => false,
-                Some(Record::Version(version)) => return Err(FlashError::Version(version)),
-                Some(_) => return Err(FlashError::Invalid),
-            };
+        // Before the other records, since they could be different in another version. It also repairs the
+        // flash if the power was lost while erasing a page, `load` would fail
+        let is_new = match records.fetch(KEY_VERSION).await? {
+            None => true,
+            Some(Record::Version(VERSION)) => false,
+            Some(Record::Version(version)) => return Err(FlashError::Version(version)),
+            Some(_) => return Err(FlashError::Invalid),
+        };
 
-            // Biggest identifier that is not in the slots, if the store had more of them
-            let mut last_outside = 0;
-            records
-                .load(|key, record| match (key, record) {
-                    // There can't be other records without the version
-                    _ if is_new => Err(FlashError::Invalid),
-                    // Read later, since the ones replaced are also here
-                    (KEY_VERSION, Record::Version(_))
-                    | (KEY_SESSION, Record::Session(_))
-                    | (KEY_RECEIVED, Record::Received(_)) => Ok(()),
-                    ([0, low, high], record) => {
-                        let pkid = NonZero::new(u16::from_le_bytes([low, high]))
-                            .ok_or(FlashError::Invalid)?;
-                        if index.slot(pkid).is_none() {
-                            last_outside = last_outside.max(pkid.get());
-                        }
-
-                        index.load(pkid, record).ok_or(FlashError::Invalid)
+        // Biggest identifier that is not in the slots, if the store had more of them
+        let mut last_outside = 0;
+        records
+            .load(|key, record| match (key, record) {
+                // There can't be other records without the version
+                _ if is_new => Err(FlashError::Invalid),
+                // Read later, since the ones replaced are also here
+                (KEY_VERSION, Record::Version(_))
+                | (KEY_SESSION, Record::Session(_))
+                | (KEY_RECEIVED, Record::Received(_)) => Ok(()),
+                ([0, low, high], record) => {
+                    let pkid =
+                        NonZero::new(u16::from_le_bytes([low, high])).ok_or(FlashError::Invalid)?;
+                    if !table.contains(pkid) {
+                        last_outside = last_outside.max(pkid.get());
                     }
-                    _ => Err(FlashError::Invalid),
-                })
-                .await?;
 
-            // The slots could be all free
-            for pkid in pkids().take(last_outside.into()).skip(SLOTS) {
-                if !matches!(
-                    records.read(packet_key(pkid)).await?,
-                    None | Some(Record::Empty { .. })
-                ) {
-                    return Err(FlashError::Invalid);
+                    load_packet(&mut table, pkid, record).ok_or(FlashError::Invalid)
                 }
+                _ => Err(FlashError::Invalid),
+            })
+            .await?;
+
+        // The slots could be all free
+        for pkid in (1..=last_outside).skip(SLOTS).filter_map(NonZero::new) {
+            if !matches!(
+                records.fetch(packet_key(pkid)).await?,
+                None | Some(Record::Empty { .. })
+            ) {
+                return Err(FlashError::Invalid);
             }
+        }
 
-            index.session = match records.read(KEY_SESSION).await? {
-                None | Some(Record::Session(None)) => None,
-                Some(Record::Session(Some(client_id))) => {
-                    Some(String::try_from(client_id).map_err(|_| FlashError::Invalid)?)
-                }
-                Some(_) => return Err(FlashError::Invalid),
-            };
-            index.received = match records.read(KEY_RECEIVED).await? {
-                None => Vec::new(),
-                Some(Record::Received(pkids)) => {
-                    Vec::from_slice(pkids).map_err(|_| FlashError::Invalid)?
-                }
-                Some(_) => return Err(FlashError::Invalid),
-            };
-
-            if is_new {
-                records.write(KEY_VERSION, Record::Version(VERSION)).await?;
+        match records.fetch(KEY_SESSION).await? {
+            None | Some(Record::Session(None)) => {}
+            Some(Record::Session(client_id)) => table
+                .set_session(client_id)
+                .map_err(|_| FlashError::Invalid)?,
+            Some(_) => return Err(FlashError::Invalid),
+        }
+        match records.fetch(KEY_RECEIVED).await? {
+            None => {}
+            Some(Record::Received(pkids)) => {
+                let received = ReceivedSet::from_bytes(pkids).ok_or(FlashError::Invalid)?;
+                table.set_received(received.clone());
+                records.received = received;
             }
+            Some(_) => return Err(FlashError::Invalid),
+        }
 
-            Ok(())
-        })?;
+        if is_new {
+            records.store(KEY_VERSION, Record::Version(VERSION)).await?;
+        }
+
+        table
+            .unacked(|pkid| records.stored(pkid).map(|stored| *stored = true))
+            .map_err(|_| FlashError::Invalid)?;
 
         Ok(Self {
-            index,
-            records: RefCell::new(records),
+            index: Index::new(table),
+            records,
         })
     }
 
     /// Returns the flash, the packets are still stored.
+    ///
+    /// An acknowledgement received just before could be not stored yet, then its packet is sent again.
     #[must_use]
     pub fn into_flash(self) -> F {
-        let (Blocking(flash), _) = self.records.into_inner().map.destroy();
-
-        flash
+        self.records.map.destroy().0
     }
 
-    /// Writes a record before the index is updated, so nothing changes on error.
-    fn write(&mut self, key: Key, record: Record<'_>, msg: &'static str) -> Result<(), Error> {
-        block_on(self.records.get_mut().write(key, record)).map_err(failed(msg))
-    }
-
-    /// Removes a packet from the flash, if it's there.
+    /// Calls the closure with the identifiers of the packets not acknowledged, in the order they were sent.
     ///
-    /// The record is replaced by an empty one, so it doesn't need a flash that can write a word twice.
-    fn erase(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        if self.index.slot(pkid).is_some_and(Slot::is_stored) {
-            let seq = self.index.next_seq;
-
-            self.write(
-                packet_key(pkid),
-                Record::Empty { seq },
-                "couldn't remove a packet",
-            )?;
-        }
-
-        Ok(())
+    /// For example to know which messages were not delivered before a restart.
+    ///
+    /// # Errors
+    ///
+    /// The first one of the closure.
+    pub fn unacked<T>(&self, f: T) -> Result<(), Error>
+    where
+        T: FnMut(NonZero<u16>) -> Result<(), Error>,
+    {
+        self.index.table().unacked(f)
     }
 
-    fn write_received(&mut self, received: Vec<[u8; 2], RECEIVED>) -> Result<(), Error> {
-        self.write(
-            KEY_RECEIVED,
-            Record::Received(&received),
-            "couldn't write the received identifiers",
-        )?;
+    /// Reads a packet, the closure is called with [`None`] if the identifier is free.
+    ///
+    /// # Errors
+    ///
+    /// If the flash failed.
+    pub async fn get<T, R>(&mut self, pkid: NonZero<u16>, f: T) -> Result<R, Error>
+    where
+        T: FnOnce(Option<EntryRef<'_>>) -> R,
+    {
+        let Some(state) = self.index.table().state(pkid) else {
+            return Ok(f(None));
+        };
 
-        self.index.received = received;
-
-        Ok(())
+        match EntryRef::without_message(state) {
+            Some(entry) => Ok(f(Some(entry))),
+            None => {
+                self.records
+                    .read(pkid, |publish| f(Some(EntryRef::Publish(publish))))
+                    .await
+            }
+        }
     }
 }
 
-// The index is always updated after the flash, so it's not changed on error
-impl<F, const SLOTS: usize, const RECEIVED: usize, const BUF: usize> Store
+impl<F, const SLOTS: usize, const RECEIVED: usize, const BUF: usize> AsyncStore
     for FlashStore<F, SLOTS, RECEIVED, BUF>
 where
     F: NorFlash,
 {
-    fn reserve(&mut self) -> Result<NonZero<u16>, Error> {
-        let (pkid, _) = pkids()
-            .zip(&self.index.slots)
-            .find(|(_, slot)| slot.state.is_none())
-            .ok_or(Error::new(
-                ErrorKind::OutOfRange,
-                "no free packet identifier",
-            ))?;
+    type Index = Index<SlotTable<SLOTS, RECEIVED>>;
 
-        self.index.update(pkid, Some(EntryState::Reserved));
-
-        Ok(pkid)
-    }
-
-    fn state(&self, pkid: NonZero<u16>) -> Result<Option<EntryState>, Error> {
-        Ok(self.index.slot(pkid).and_then(|slot| slot.state))
-    }
-
-    fn get<T, R>(&self, pkid: NonZero<u16>, f: T) -> Result<R, Error>
+    type Records<'a>
+        = &'a mut FlashRecords<F, SLOTS, RECEIVED, BUF>
     where
-        T: FnOnce(Option<EntryRef<'_>>) -> R,
-    {
-        let entry = match self.state(pkid)? {
-            None => None,
-            Some(EntryState::Reserved) => Some(EntryRef::Reserved),
-            Some(EntryState::PubAck | EntryState::PubRec) => {
-                let mut records = self.records.borrow_mut();
-                let record = block_on(records.read(packet_key(pkid)))
-                    .map_err(failed("couldn't read a packet"))?;
+        Self: 'a;
 
-                let Some(Record::Publish { publish, .. }) = record else {
-                    error!("the packet {} is not on the flash anymore", pkid);
-
-                    return Err(Error::new(ErrorKind::Store, "couldn't read a packet"));
-                };
-
-                return Ok(f(Some(EntryRef::Publish(publish))));
-            }
-            Some(EntryState::PubComp) => Some(EntryRef::PubRel),
-            Some(EntryState::SubAck) => Some(EntryRef::Subscribe),
-            Some(EntryState::UnsubAck) => Some(EntryRef::Unsubscribe),
-        };
-
-        Ok(f(entry))
-    }
-
-    fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error> {
-        if self.state(pkid)?.is_none() {
-            return Err(Error::new(ErrorKind::Invalid, "packet identifier not used"));
-        }
-
-        let seq = self.index.next_seq;
-
-        match entry {
-            EntryRef::Publish(publish) => {
-                if publish.topic.len() + publish.payload.len() > BUF - PUBLISH_OVERHEAD {
-                    return Err(Error::new(
-                        ErrorKind::PacketTooBig,
-                        "for the buffer of the store",
-                    ));
-                }
-
-                self.write(
-                    packet_key(pkid),
-                    Record::Publish { seq, publish },
-                    "couldn't write a packet",
-                )?;
-            }
-            EntryRef::PubRel => self.write(
-                packet_key(pkid),
-                Record::PubRel { seq },
-                "couldn't write a packet",
-            )?,
-            // Not needed on another connection
-            EntryRef::Reserved | EntryRef::Subscribe | EntryRef::Unsubscribe => self.erase(pkid)?,
-        }
-
-        self.index.update(pkid, Some(entry.state()));
-
-        Ok(())
-    }
-
-    fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        self.erase(pkid)?;
-        self.index.update(pkid, None);
-
-        Ok(())
-    }
-
-    /// The packets are removed one at a time, so only some of them could be removed on error.
-    fn retain<T>(&mut self, mut f: T) -> Result<(), Error>
-    where
-        T: FnMut(EntryState) -> bool,
-    {
-        for pkid in pkids().take(SLOTS) {
-            if self.state(pkid)?.is_some_and(|state| !f(state)) {
-                self.remove(pkid)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn unacked<T>(&self, mut f: T) -> Result<(), Error>
-    where
-        T: FnMut(NonZero<u16>) -> Result<(), Error>,
-    {
-        let mut last = None;
-
-        // The slots are few, so they are not copied to sort them
-        while let Some((seq, pkid)) = self.index.next_unacked(last) {
-            f(pkid)?;
-            last = Some(seq);
-        }
-
-        Ok(())
-    }
-
-    fn session<T, R>(&self, f: T) -> Result<R, Error>
-    where
-        T: FnOnce(Option<&str>) -> R,
-    {
-        Ok(f(self.index.session.as_deref()))
-    }
-
-    fn set_session(&mut self, client_id: Option<&str>) -> Result<(), Error> {
-        if self.index.session.as_deref() == client_id {
-            return Ok(());
-        }
-
-        let session = client_id
-            .map(String::try_from)
-            .transpose()
-            .map_err(|_| Error::new(ErrorKind::NotEnoughSpace, "client id, for the store"))?;
-
-        self.write(
-            KEY_SESSION,
-            Record::Session(client_id),
-            "couldn't write the session",
-        )?;
-
-        self.index.session = session;
-
-        Ok(())
-    }
-
-    fn is_received(&self, pkid: NonZero<u16>) -> Result<bool, Error> {
-        Ok(self.index.received.contains(&pkid.get().to_le_bytes()))
-    }
-
-    fn insert_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        if self.is_received(pkid)? {
-            return Ok(());
-        }
-
-        let mut received = self.index.received.clone();
-        received
-            .push(pkid.get().to_le_bytes())
-            .map_err(|_| Error::new(ErrorKind::Store, "too many PUBLISH received with QoS 2"))?;
-
-        self.write_received(received)
-    }
-
-    fn remove_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        if !self.is_received(pkid)? {
-            return Ok(());
-        }
-
-        let mut received = self.index.received.clone();
-        received.retain(|received| *received != pkid.get().to_le_bytes());
-
-        self.write_received(received)
-    }
-
-    fn clear_received(&mut self) -> Result<(), Error> {
-        if self.index.received.is_empty() {
-            return Ok(());
-        }
-
-        self.write_received(Vec::new())
+    fn parts(&mut self) -> (&mut Self::Index, Self::Records<'_>) {
+        (&mut self.index, &mut self.records)
     }
 }
 
@@ -999,4 +912,6 @@ where
 impl_debug! {
     [F: NorFlash, const SLOTS: usize, const RECEIVED: usize, const BUF: usize]
         "FlashStore" FlashStore<F, SLOTS, RECEIVED, BUF>;
+    [F: NorFlash, const SLOTS: usize, const RECEIVED: usize, const BUF: usize]
+        "FlashRecords" FlashRecords<F, SLOTS, RECEIVED, BUF>;
 }

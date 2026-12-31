@@ -20,8 +20,11 @@ where
     P: Encode<V>,
     V: ?Sized,
 {
-    let remaining = P::encode_len(value)?;
+    len_with_header(P::encode_len(value)?)
+}
 
+/// Returns the size of a packet from its remaining length, see [`packet_len`].
+pub(crate) fn len_with_header(remaining: usize) -> Result<usize, Error> {
     u32::try_from(remaining)
         .ok()
         .and_then(|remaining| RemainingLengthSlice::encode_len(&remaining).ok())
@@ -195,7 +198,16 @@ impl Options {
         P: Encode<V>,
         V: ?Sized,
     {
-        if packet_len::<P, V>(value)? > self.max_send_size {
+        self.check_send_len(packet_len::<P, V>(value)?)
+    }
+
+    /// Checks the size of a packet to send, like [`Options::check_send_size`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ErrorKind::PacketTooBig`] if it's bigger than [`Options::max_send_size`].
+    pub fn check_send_len(&self, len: usize) -> Result<(), Error> {
+        if len > self.max_send_size {
             return Err(TOO_BIG);
         }
 

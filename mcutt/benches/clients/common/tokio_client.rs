@@ -8,7 +8,7 @@ use mcutt::mcutt_packets::v3::Qos;
 use mcutt::mcutt_packets::v3::connect::KeepAlive;
 use mcutt::mcutt_packets::v3::packet::Packet;
 use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
-use mcutt::mcutt_store::Store;
+use mcutt::mcutt_store::asynchronous::send::AsyncStore;
 use mcutt::mcutt_tokio::{
     BrokerUrl, Client, ClientBuilder, MemoryStore, Options, ReaderHalf, Receiver, Sender,
     TlsChosen, WriterHalf,
@@ -46,7 +46,7 @@ pub async fn connect_tls(client_id: &str, options: Options) -> eyre::Result<Clie
 /// Connects to the broker without TLS, using a store.
 pub async fn connect_store<T>(client_id: &str, store: T) -> eyre::Result<Client<T>>
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     let builder = Client::builder(client_id)
         .store(store)
@@ -65,7 +65,7 @@ async fn connect_with<T>(
     broker: &str,
 ) -> eyre::Result<Client<T>>
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     let broker: BrokerUrl = broker.parse()?;
 
@@ -100,7 +100,7 @@ where
 /// Publishes a message and waits until it's completely acknowledged.
 pub async fn publish_acked<T>(client: &mut Client<T>, message: PublishBuilder<'_>, qos: Qos)
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     let pkid = client.reserve_pkid().unwrap();
     let qos = publish_qos(qos, pkid);
@@ -124,7 +124,7 @@ where
 /// Publishes messages with QoS 1 from another task, while receiving their acknowledgements.
 pub async fn publish_inflight<T>(reader: &mut ReaderHalf<T>, writer: &WriterHalf<T>, count: u64)
 where
-    T: Store + Send + 'static,
+    T: AsyncStore,
 {
     let writer = writer.clone();
     let send = tokio::spawn(async move {

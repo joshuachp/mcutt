@@ -204,7 +204,7 @@ use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
 use mcutt_session::client::{Position, Unavailable};
 use mcutt_session::frame::{Frame, FrameBuffer};
 use mcutt_session::{Transport, closed_error};
-use mcutt_store::Store;
+use mcutt_store::asynchronous::send::AsyncStore;
 
 use self::builder::Config;
 use self::shared::{Interest, LoseGuard, Shared, writable};
@@ -279,9 +279,10 @@ impl Connect for Connector<'_> {
 /// Create it with [`Client::builder`], then open the Network Connection with [`Client::connect`]. It's
 /// closed when the client is dropped.
 ///
-/// The [`Store`] keeps the packets sent until they are acknowledged.
+/// The [store](AsyncStore) keeps the packets sent until they are acknowledged. Its I/O is done by short tasks of the
+/// runtime used to [connect](Client::connect), or by its blocking threads.
 #[derive(Debug)]
-pub struct Client<T = MemoryStore> {
+pub struct Client<T: AsyncStore = MemoryStore> {
     reader: ReaderHalf<T>,
     writer: WriterHalf<T>,
 }
@@ -315,7 +316,7 @@ impl Client {
 
 impl<T> Client<T>
 where
-    T: Store,
+    T: AsyncStore,
 {
     /// Creates a client that is not connected.
     fn create(config: Config, tls: TlsChosen, options: Options, store: T) -> Result<Self, Error> {
@@ -342,7 +343,7 @@ where
 
 impl<T> Client<T>
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     /// Connects to the broker, for the first time or after the connection was lost.
     ///
@@ -367,20 +368,27 @@ where
     /// Pass it to [`ClientBuilder::store`] to continue the session on a new connection.
     ///
     /// The DISCONNECT is not sent, call [`Sender::disconnect`] before it if needed.
-    #[must_use]
-    pub fn into_store(self) -> T {
+    ///
+    /// It waits for the operation of the store in progress, also if the future that started it was dropped. The
+    /// store is lost if this future is dropped.
+    ///
+    /// # Panics
+    ///
+    /// If the store panicked.
+    pub async fn into_store(self) -> T {
         let Self { reader, writer } = self;
         drop(reader);
 
         writer
             .into_store()
+            .await
             .expect("the state is shared only between the two halves")
     }
 }
 
 impl<T> Sender for Client<T>
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     fn reserve_pkid(&self) -> Result<NonZero<u16>, Error> {
         self.writer.reserve_pkid()
@@ -422,7 +430,7 @@ where
 
 impl<T> Receiver for Client<T>
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     async fn recv(&mut self) -> Result<Packet<'_>, Error> {
         self.reader.recv().await
@@ -433,24 +441,26 @@ where
 ///
 /// It can be cloned to send packets from many tasks.
 #[derive(Debug)]
-pub struct WriterHalf<T = MemoryStore> {
+pub struct WriterHalf<T: AsyncStore = MemoryStore> {
     shared: Arc<Shared<T>>,
 }
 
 impl<T> WriterHalf<T>
 where
-    T: Store,
+    T: AsyncStore,
 {
     /// Returns the store with the packets not acknowledged, if it's the last half.
     ///
     /// Otherwise the half is dropped and it returns [`None`]. See [`Client::into_store`].
-    #[must_use]
-    pub fn into_store(self) -> Option<T> {
-        Arc::into_inner(self.shared).map(Shared::into_store)
+    pub async fn into_store(self) -> Option<T> {
+        match Arc::into_inner(self.shared) {
+            Some(shared) => Some(shared.into_store().await),
+            None => None,
+        }
     }
 }
 
-impl<T> Clone for WriterHalf<T> {
+impl<T: AsyncStore> Clone for WriterHalf<T> {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
@@ -460,7 +470,7 @@ impl<T> Clone for WriterHalf<T> {
 
 impl<T> Sender for WriterHalf<T>
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     fn reserve_pkid(&self) -> Result<NonZero<u16>, Error> {
         self.shared.with(|output| output.client.reserve_pkid())
@@ -531,7 +541,7 @@ where
 
 /// Reader half of an MQTT connection.
 #[derive(Debug)]
-pub struct ReaderHalf<T = MemoryStore> {
+pub struct ReaderHalf<T: AsyncStore = MemoryStore> {
     /// The current socket, replaced only by the reader. It's empty until the first connection.
     stream: Option<Arc<Stream>>,
     buf: FrameBuffer<Box<[u8]>>,
@@ -542,7 +552,7 @@ pub struct ReaderHalf<T = MemoryStore> {
     shared: Arc<Shared<T>>,
 }
 
-impl<T> Drop for ReaderHalf<T> {
+impl<T: AsyncStore> Drop for ReaderHalf<T> {
     fn drop(&mut self) {
         // No acknowledgement can be received, and the client can't reconnect
         self.shared.drop_reader();
@@ -560,17 +570,19 @@ enum Event {
 
 impl<T> ReaderHalf<T>
 where
-    T: Store,
+    T: AsyncStore,
 {
     /// Returns the store with the packets not acknowledged, if it's the last half.
     ///
     /// Otherwise the half is dropped and it returns [`None`]. See [`Client::into_store`].
-    #[must_use]
-    pub fn into_store(self) -> Option<T> {
+    pub async fn into_store(self) -> Option<T> {
         let shared = Arc::clone(&self.shared);
         drop(self);
 
-        Arc::into_inner(shared).map(Shared::into_store)
+        match Arc::into_inner(shared) {
+            Some(shared) => Some(shared.into_store().await),
+            None => None,
+        }
     }
 
     /// Checks if the Server answered after the deadline, otherwise the connection is dead.
@@ -608,7 +620,7 @@ where
             let ((can_read, next_tick, deadline), full) = self.shared.push(|output| {
                 let client = &mut output.client;
 
-                client.status().ensure_open(epoch)?;
+                client.check_open(epoch)?;
                 client.tick(Instant::now())?;
 
                 Ok((client.can_read(), client.next_tick(), client.deadline()))
@@ -726,6 +738,8 @@ where
             return Ok(connack);
         }
 
+        shared.reset(connect, &connack).await?;
+
         // Starts to send the packets stored, without waiting for all of them. The error of the write is
         // returned by the next call.
         let ((), _) = shared.push(|output| {
@@ -799,7 +813,7 @@ async fn wait_until(deadline: Option<Instant>) {
 
 impl<T> ReaderHalf<T>
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     /// Connects to the broker, for the first time or after the connection was lost.
     ///
@@ -887,7 +901,7 @@ where
 
 impl<T> Receiver for ReaderHalf<T>
 where
-    T: Store + Send,
+    T: AsyncStore,
 {
     /// Receives from the socket.
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
@@ -902,9 +916,8 @@ where
         // Malformed packets, protocol violations and transient errors MUST close the Network
         // Connection [MQTT-4.8.0-1] [MQTT-4.8.0-2]
         if let Err(err) = self.read_next(epoch).await {
+            let err = self.shared.fail(epoch, err);
             warn!("closing the connection on error: {}", err);
-
-            self.shared.lose(epoch);
 
             return Err(err);
         }

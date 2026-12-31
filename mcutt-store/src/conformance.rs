@@ -4,16 +4,227 @@
 
 #![allow(missing_docs, clippy::missing_panics_doc, clippy::must_use_candidate)]
 
+#[cfg(any(feature = "alloc", feature = "heapless"))]
+use core::cell::RefCell;
 use core::num::NonZero;
+use core::task::{Context, Poll, Waker};
 use std::collections::HashSet;
 use std::string::String;
 use std::vec::Vec;
 
+#[cfg(any(feature = "alloc", feature = "heapless"))]
+use mcutt_core::bytes::Error;
 use mcutt_core::bytes::ErrorKind;
 #[cfg(test)]
 use pretty_assertions::assert_eq;
 
+#[cfg(feature = "heapless")]
+use crate::asynchronous::local;
+#[cfg(feature = "alloc")]
+use crate::asynchronous::send;
+#[cfg(any(feature = "alloc", feature = "heapless"))]
+use crate::table::{Slot, Stored};
 use crate::{EntryRef, EntryState, PublishRef, Store, StoredQos};
+
+/// Polls a future until it's ready.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+}
+
+/// Uses the two parts of an async store as a [`Store`], doing the I/O immediately like a client.
+macro_rules! driven {
+    ($(#[$attr:meta])* $name:ident, $module:ident, |$records:ident, $pkid:ident, $f:ident| $read:expr, $new:item) => {
+        $(#[$attr])*
+        #[derive(Debug)]
+        pub struct $name<I, T> {
+            index: I,
+            records: RefCell<T>,
+        }
+
+        $(#[$attr])*
+        impl<I: Store, T: $module::Records> $name<I, T> {
+            $new
+
+            /// Discards everything and starts a new session.
+            pub fn reset(&mut self, client_id: Option<&str>) {
+                block_on($module::Records::reset(self.records.get_mut(), client_id)).unwrap();
+
+                self.index.slots_mut().unwrap().clear_stored();
+                reset(&mut self.index, client_id);
+            }
+
+            /// Removes the packets of the identifiers that are free.
+            fn remove_stale(&mut self) -> Result<(), Error> {
+                while let Some(pkid) = self.index.slots().unwrap().next_stale() {
+                    block_on($module::Records::remove(self.records.get_mut(), pkid))?;
+                    self.index.slots_mut().unwrap().set_stored(pkid, Stored::Nothing);
+                }
+
+                Ok(())
+            }
+        }
+
+        $(#[$attr])*
+        impl<I: Store, T: $module::Records> Store for $name<I, T> {
+            fn reserve(&mut self) -> Result<NonZero<u16>, Error> {
+                self.index.reserve()
+            }
+
+            fn state(&self, pkid: NonZero<u16>) -> Result<Option<EntryState>, Error> {
+                self.index.state(pkid)
+            }
+
+            fn get<F, R>(&self, $pkid: NonZero<u16>, $f: F) -> Result<R, Error>
+            where
+                F: FnOnce(Option<EntryRef<'_>>) -> R,
+            {
+                match self.index.state($pkid)? {
+                    Some(EntryState::PubAck | EntryState::PubRec) => {
+                        let mut records = self.records.borrow_mut();
+                        let $records = &mut *records;
+
+                        block_on(async { $read })
+                    }
+                    _ => self.index.get($pkid, $f),
+                }
+            }
+
+            fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error> {
+                if self.index.state(pkid)?.is_none() {
+                    return self.index.set(pkid, entry);
+                }
+
+                let stored = match entry {
+                    EntryRef::Publish(publish) => {
+                        let slots = self.index.slots_mut().unwrap();
+                        let seq = slots.take_seq();
+                        let slot = slots.slot(pkid);
+                        slots.set_slot(pkid, Slot { seq, ..slot });
+
+                        block_on($module::Records::write(self.records.get_mut(), pkid, seq, publish))?;
+                        self.index.set(pkid, entry)?;
+
+                        Stored::Other
+                    }
+                    EntryRef::PubRel => {
+                        self.index.set(pkid, entry)?;
+                        let seq = self.index.slots().unwrap().slot(pkid).seq;
+                        block_on($module::Records::write_pubrel(self.records.get_mut(), pkid, seq))?;
+
+                        Stored::PubRel
+                    }
+                    _ => {
+                        self.index.set(pkid, entry)?;
+                        block_on($module::Records::remove(self.records.get_mut(), pkid))?;
+
+                        Stored::Nothing
+                    }
+                };
+                self.index.slots_mut().unwrap().set_stored(pkid, stored);
+
+                Ok(())
+            }
+
+            fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+                self.index.remove(pkid)?;
+
+                self.remove_stale()
+            }
+
+            fn retain<F>(&mut self, f: F) -> Result<(), Error>
+            where
+                F: FnMut(EntryState) -> bool,
+            {
+                self.index.retain(f)?;
+
+                self.remove_stale()
+            }
+
+            fn unacked<F>(&self, f: F) -> Result<(), Error>
+            where
+                F: FnMut(NonZero<u16>) -> Result<(), Error>,
+            {
+                self.index.unacked(f)
+            }
+
+            fn session<F, R>(&self, f: F) -> Result<R, Error>
+            where
+                F: FnOnce(Option<&str>) -> R,
+            {
+                self.index.session(f)
+            }
+
+            /// Only the client id, it's always changed by a reset in the clients.
+            fn set_session(&mut self, client_id: Option<&str>) -> Result<(), Error> {
+                self.index.set_session(client_id)
+            }
+
+            fn is_received(&self, pkid: NonZero<u16>) -> Result<bool, Error> {
+                self.index.is_received(pkid)
+            }
+
+            fn insert_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+                self.index.insert_received(pkid)?;
+
+                block_on($module::Records::insert_received(self.records.get_mut(), pkid))
+            }
+
+            fn remove_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+                self.index.remove_received(pkid)?;
+
+                block_on($module::Records::remove_received(self.records.get_mut(), pkid))
+            }
+
+            fn clear_received(&mut self) -> Result<(), Error> {
+                self.index.clear_received()
+            }
+        }
+    };
+}
+
+driven!(
+    #[cfg(feature = "alloc")]
+    Driven,
+    send,
+    |records, pkid, f| {
+        let publish = send::Records::read(records, pkid).await?;
+
+        Ok(f(Some(EntryRef::Publish(publish.as_publish_ref()))))
+    },
+    pub fn new<S>(store: S) -> Self
+    where
+        S: send::AsyncStore<Index = I, Records = T>,
+    {
+        let (index, records) = store.into_parts();
+
+        Self {
+            index,
+            records: RefCell::new(records),
+        }
+    }
+);
+
+driven!(
+    #[cfg(feature = "heapless")]
+    LocalDriven,
+    local,
+    |records, pkid, f| {
+        local::Records::read(records, pkid, |publish| f(Some(EntryRef::Publish(publish)))).await
+    },
+    pub fn new((index, records): (I, T)) -> Self {
+        Self {
+            index,
+            records: RefCell::new(records),
+        }
+    }
+);
 
 /// Declares the tests for a store, with a function that creates an empty one and how many identifiers
 /// it can reserve.
@@ -69,6 +280,38 @@ pub fn session(store: &impl Store) -> Option<String> {
     store
         .session(|client_id| client_id.map(String::from))
         .unwrap()
+}
+
+/// Discards everything and starts a new session, only the identifiers reserved are kept.
+pub fn reset(store: &mut impl Store, client_id: Option<&str>) {
+    store.retain(|state| state == EntryState::Reserved).unwrap();
+    store.clear_received().unwrap();
+    store.set_session(client_id).unwrap();
+}
+
+/// Everything that is kept after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// In order, with the debug format of the entry.
+    pub packets: Vec<(NonZero<u16>, String)>,
+    pub session: Option<String>,
+    /// Only the first identifiers.
+    pub received: Vec<u16>,
+}
+
+pub fn snapshot(store: &impl Store) -> Snapshot {
+    let debug = |pkid| store.get(pkid, |entry| std::format!("{entry:?}")).unwrap();
+
+    Snapshot {
+        packets: unacked(store)
+            .into_iter()
+            .map(|pkid| (pkid, debug(pkid)))
+            .collect(),
+        session: session(store),
+        received: (1..100)
+            .filter(|id| store.is_received(NonZero::new(*id).unwrap()).unwrap())
+            .collect(),
+    }
 }
 
 /// Returns a copy of an entry.

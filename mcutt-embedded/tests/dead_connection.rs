@@ -11,6 +11,7 @@ use mcutt_embedded::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_embedded::{Error, Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
+use tokio::task::JoinHandle;
 
 use self::common::*;
 
@@ -20,8 +21,13 @@ const KEEP_ALIVE: Duration = Duration::from_secs(1);
 const LONG: Duration = Duration::from_secs(3);
 /// Too big for the socket buffers.
 const BIG: usize = TX / 4 * 3;
-/// Receive buffer of a slow server, it's read in much less than the keep alive.
-const SLOW_BUFFER: usize = 64 * 1024;
+/// Send buffer of the client for a slow server, it must contain [`SLOW_BIG`].
+const SLOW_TX: usize = 8 * 1024 * 1024;
+/// Payload read by a slow server in about 3 seconds, see [`read_slowly`].
+///
+/// It must be a lot bigger than the buffers of the system. The socket could be writable again only after a
+/// big part of them is read, for example on macOS, and it must take a lot less than the keep alive.
+const SLOW_BIG: usize = 4 * 1024 * 1024;
 
 /// Connects a client with a keep alive in seconds.
 async fn client(keep_alive: u16) -> (AsyncBroker, Duplex<'static>, AsyncPeer) {
@@ -31,6 +37,22 @@ async fn client(keep_alive: u16) -> (AsyncBroker, Duplex<'static>, AsyncPeer) {
     let (broker, client, peer, _connect) = connected(builder).await;
 
     (broker, client, peer)
+}
+
+/// Connects a client with the shortest keep alive to a slow server, the client is never dropped.
+async fn slow_client() -> (AsyncBroker, Duplex<'static, TestStore, SLOW_TX>, AsyncPeer) {
+    let broker = AsyncBroker::new();
+    let client = Box::leak(build_sized(builder().keep_alive(KeepAlive::from(1))));
+    let connector = Box::leak(Box::new(connector(&broker)));
+
+    let (client, peer, _connect) = connect(client, connector, &broker, false).await;
+
+    (broker, client, peer)
+}
+
+/// Reads [`SLOW_BIG`] bytes from another task, a few at a time.
+fn read_slowly(peer: AsyncPeer) -> JoinHandle<AsyncPeer> {
+    peer.read_slowly(SLOW_BIG, 16 * 1024, Duration::from_millis(12))
 }
 
 /// Receives until the first error.
@@ -255,15 +277,13 @@ async fn blocked_publish_is_woken_up() {
 #[timeout(TEST_TIMEOUT)]
 #[tokio::test]
 async fn slow_upload_is_not_interrupted() {
-    let (_broker, client, peer) = client(1).await;
-    let (mut reader, writer) = split(client);
+    let (_broker, client, peer) = slow_client().await;
+    let (mut reader, writer) = Box::leak(Box::new(client)).split();
     let recv = tokio::spawn(async move { recv_err(&mut reader).await });
 
-    peer.limit_receive_buffer(SLOW_BUFFER);
-    // About 3 seconds
-    let peer = peer.read_slowly(BIG, 3 * 1024, Duration::from_millis(12));
+    let peer = read_slowly(peer);
     let start = Instant::now();
-    let payload = vec![0x42; BIG];
+    let payload = vec![0x42; SLOW_BIG];
     writer
         .publish(PublishBuilder::new("a/b", &payload))
         .await
@@ -314,12 +334,11 @@ async fn blocked_connection_is_lost() {
 #[timeout(TEST_TIMEOUT)]
 #[tokio::test]
 async fn slow_upload_of_the_connection_is_not_interrupted() {
-    let (_broker, client, peer) = client(1).await;
+    let (_broker, client, peer) = slow_client().await;
 
-    peer.limit_receive_buffer(SLOW_BUFFER);
-    let peer = peer.read_slowly(BIG, 3 * 1024, Duration::from_millis(12));
+    let peer = read_slowly(peer);
     let start = Instant::now();
-    let payload = vec![0x42; BIG];
+    let payload = vec![0x42; SLOW_BIG];
     client
         .publish(PublishBuilder::new("a/b", &payload))
         .await

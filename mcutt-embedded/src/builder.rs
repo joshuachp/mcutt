@@ -170,7 +170,7 @@ where
     ///
     /// If the settings are not valid, like the client id, or the CONNECT is bigger than `TX`. Without a
     /// clean session, also if the client id is [too long](BoundedStore::MAX_CLIENT_ID) for the store. Also
-    /// if the store failed, or has the session of another client id. With a clean session the packets in the store
+    /// if a packet stored is bigger than `TX`, or the store has the session of another client id. With a clean session the packets in the store
     /// are not checked, since they are discarded.
     pub fn build<M, const RX: usize, const TX: usize>(
         self,

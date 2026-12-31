@@ -14,6 +14,7 @@ use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group};
 use mcutt::mcutt_packets::v3::Qos;
 use mcutt::mcutt_packets::v3::publish::builder::PublishBuilder;
+use mcutt::mcutt_store::asynchronous::send::AsyncStore;
 use mcutt::mcutt_store::{MemoryStore, SqliteStore, Store};
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -56,7 +57,7 @@ trait Bench {
         id: BenchmarkId,
         store: T,
     ) where
-        T: Store + Send + 'static;
+        T: AsyncStore;
 }
 
 /// Benchmark to repeat with each client and store.
@@ -147,7 +148,7 @@ impl Bench for RoundTrip<'_> {
         id: BenchmarkId,
         store: T,
     ) where
-        T: Store + Send + 'static,
+        T: AsyncStore,
     {
         let mut client = rt
             .block_on(tokio_client::connect_store(TOKIO_ID, store))
@@ -191,7 +192,7 @@ impl Bench for Inflight {
         id: BenchmarkId,
         store: T,
     ) where
-        T: Store + Send + 'static,
+        T: AsyncStore,
     {
         let (mut reader, writer) = rt
             .block_on(tokio_client::connect_store(TOKIO_ID, store))

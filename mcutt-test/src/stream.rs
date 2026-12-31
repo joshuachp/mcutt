@@ -350,11 +350,6 @@ impl AsyncStream {
         Ok(out)
     }
 
-    /// Sets the size of the receive buffer of the socket, so the system doesn't change it.
-    pub(crate) fn set_receive_buffer(&self, size: usize) -> io::Result<()> {
-        socket2::SockRef::from(&*self.socket).set_recv_buffer_size(size)
-    }
-
     /// Closes the socket, without the TLS close.
     pub(crate) fn shutdown(&self) {
         let _ = socket2::SockRef::from(&*self.socket).shutdown(Shutdown::Both);

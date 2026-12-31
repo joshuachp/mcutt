@@ -18,7 +18,7 @@ It's also available from the [`mcutt`][mcutt] crate, with the `tokio` feature.
 - Persistent sessions, the messages not acknowledged are sent again after a reconnection if the broker still
   has the session
 - Pluggable store for the messages not acknowledged, in memory or in an SQLite database with the
-  `sqlite` feature of [mcutt-store](https://docs.rs/mcutt-store)
+  `sqlite` feature of [mcutt-store](https://docs.rs/mcutt-store). A slow store never blocks the other tasks
 - Keep alive, and detection of dead connections
 - Explicit reconnection, with a helper for the backoff
 - TLS using [rustls](https://docs.rs/rustls), with the `rustls` feature

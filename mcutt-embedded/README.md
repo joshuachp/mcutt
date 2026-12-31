@@ -22,7 +22,8 @@ library and never allocates. It uses the [embassy](https://embassy.dev) timers, 
 - Persistent sessions, the messages not acknowledged are sent again after a reconnection if the broker still
   has the session
 - Store on a NOR flash with the `flash` feature, to also keep the messages after a restart. It uses
-  the flashes that implement [embedded-storage](https://docs.rs/embedded-storage)
+  the flashes that implement [embedded-storage](https://docs.rs/embedded-storage) or
+  [embedded-storage-async](https://docs.rs/embedded-storage-async)
 - Fixed size for the buffers and for the store of the messages, chosen by the application
 - Keep alive, and detection of dead connections
 - Explicit reconnection, with a helper for the backoff

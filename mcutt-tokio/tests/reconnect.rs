@@ -271,7 +271,7 @@ async fn publish_after_the_reader_is_dropped() {
     assert_eq!(err.kind(), ErrorKind::Closed);
 
     // It can still be sent by another connection
-    let store = writer.into_store().unwrap();
+    let store = writer.into_store().await.unwrap();
     assert_eq!(unacked(&store), [stored]);
     let (_broker, _client, mut peer) = resume(store, true).await;
     assert_publish(&mut peer, stored, true, b"payload").await;
@@ -352,7 +352,7 @@ async fn max_inflight_over_the_limit() {
     }
     let options = Options::new().max_inflight(NonZero::new(1).unwrap());
     let (broker, mut client, mut peer) =
-        connect_with_store(client.into_store(), builder().options(options), true).await;
+        connect_with_store(client.into_store().await, builder().options(options), true).await;
     recv_ping(&mut client, &mut peer).await;
     let pkids = peer.expect_pkids("PUBLISH", 3).await;
     lose(&mut client, peer).await;
@@ -383,7 +383,7 @@ async fn max_inflight_over_the_limit_with_a_clean_session() {
     let mut client = builder()
         .clean_session()
         .options(Options::new().max_inflight(NonZero::new(1).unwrap()))
-        .store(client.into_store())
+        .store(client.into_store().await)
         .build()
         .unwrap();
     // The packets are discarded only when the Server accepts the CONNECT

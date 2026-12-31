@@ -102,7 +102,7 @@ async fn mqtt_4_4_0_1_resend_on_reconnect() {
     peer.shutdown();
     assert!(client.recv().await.is_err());
 
-    let (_broker, mut client, mut peer) = resume(client.into_store(), true).await;
+    let (_broker, mut client, mut peer) = resume(client.into_store().await, true).await;
 
     // The packets are sent again while receiving
     assert!(tokio::time::timeout(SHORT, client.recv()).await.is_err());
@@ -124,7 +124,7 @@ async fn mqtt_4_4_0_1_resend_on_reconnect() {
     peer.send(&pubcomp(second.get())).await;
     assert!(matches!(client.recv().await.unwrap(), Packet::PubComp(_)));
 
-    assert_eq!(unacked(&client.into_store()), []);
+    assert_eq!(unacked(&client.into_store().await), []);
 }
 
 /// [MQTT-4.6.0-1] Re-sent PUBLISH packets MUST be in the original order.
@@ -143,7 +143,7 @@ async fn mqtt_4_6_0_1_resend_in_order() {
     assert_eq!(three, one, "the identifiers are not in the order sent");
 
     // It's still the same order after many connections
-    let mut store = client.into_store();
+    let mut store = client.into_store().await;
     for _ in 0..2 {
         let (_broker, client, mut peer) = resume(store, true).await;
         let new = send_publish(&client, b"new", qos1).await;
@@ -155,7 +155,7 @@ async fn mqtt_4_6_0_1_resend_in_order() {
         let publish = peer.expect_packet("new PUBLISH").await.publish();
         assert_eq!((publish.pkid, publish.dup), (Some(new.get()), false));
 
-        store = client.into_store();
+        store = client.into_store().await;
         store.remove(new).unwrap();
     }
 }
@@ -176,7 +176,7 @@ async fn mqtt_4_6_0_4_resend_pubrel_in_order() {
         assert!(matches!(client.recv().await.unwrap(), Packet::PubRec(_)));
     }
 
-    let (_broker, mut client, mut peer) = resume(client.into_store(), true).await;
+    let (_broker, mut client, mut peer) = resume(client.into_store().await, true).await;
     recv_pubrec(&mut client, &mut peer, pkids[1].get()).await;
 
     let rels: Vec<_> = peer
@@ -198,7 +198,7 @@ async fn mqtt_2_3_1_3_resend_uses_same_pkid() {
     let (_broker, client, _peer) = resume(MemoryStore::new(), false).await;
     let pkid = send_publish(&client, b"payload", qos1).await;
 
-    let (_broker, client, mut peer) = resume(client.into_store(), true).await;
+    let (_broker, client, mut peer) = resume(client.into_store().await, true).await;
     assert_ne!(client.reserve_pkid().unwrap(), pkid);
     assert_resent(&mut peer, pkid, 1, b"payload").await;
 }
@@ -212,7 +212,7 @@ async fn mqtt_3_1_2_4_client_stores_session() {
     let pkid = send_publish(&client, b"payload", qos1).await;
     client.disconnect().await.unwrap();
 
-    let store = client.into_store();
+    let store = client.into_store().await;
     assert!(store.session(|id| id == Some(CLIENT_ID)).unwrap());
     assert_eq!(unacked(&store), [pkid]);
 }
@@ -229,14 +229,15 @@ async fn mqtt_3_1_2_6_client_discards_session() {
     let sent = send_publish(&client, b"persistent", qos1).await;
     let reserved = client.reserve_pkid().unwrap();
 
-    let (_broker, client, mut peer) = connect_with_store(client.into_store(), clean, false).await;
+    let (_broker, client, mut peer) =
+        connect_with_store(client.into_store().await, clean, false).await;
     peer.assert_no_packet(SHORT).await;
     send_publish(&client, b"clean", qos1).await;
 
-    let (_broker, client, mut peer) = resume(client.into_store(), false).await;
+    let (_broker, client, mut peer) = resume(client.into_store().await, false).await;
     peer.assert_no_packet(SHORT).await;
 
-    let store = client.into_store();
+    let store = client.into_store().await;
     assert_eq!(store.state(sent).unwrap(), None);
     // It's only used by the application
     assert_eq!(store.state(reserved).unwrap(), Some(EntryState::Reserved));
@@ -251,7 +252,7 @@ async fn mqtt_3_1_3_2_client_id_identifies_session() {
     send_publish(&client, b"payload", qos1).await;
 
     let err = builder_for("other")
-        .store(client.into_store())
+        .store(client.into_store().await)
         .build()
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Invalid);
@@ -259,11 +260,11 @@ async fn mqtt_3_1_3_2_client_id_identifies_session() {
     // It can be discarded explicitly
     let (_broker, client, _peer) = resume(MemoryStore::new(), false).await;
     let pkid = send_publish(&client, b"payload", qos1).await;
-    let store = client.into_store();
+    let store = client.into_store().await;
     assert_eq!(unacked(&store), [pkid]);
     let other = builder_for("other");
     let (_broker, client, _peer) = connect_with_store(store, other.clean_session(), false).await;
-    assert_eq!(unacked(&client.into_store()), []);
+    assert_eq!(unacked(&client.into_store().await), []);
 }
 
 /// [MQTT-3.2.2-1] With CleanSession 1 the Session Present MUST be 0, otherwise it's a protocol
@@ -288,7 +289,7 @@ async fn mqtt_4_1_0_1_client_stores_session_state() {
     peer.send(&publish_qos2("a/b", 9, false, b"payload")).await;
     recv_and_ack(&mut client).await;
 
-    let (_broker, mut client, mut peer) = resume(client.into_store(), true).await;
+    let (_broker, mut client, mut peer) = resume(client.into_store().await, true).await;
     peer.send(&publish_qos2("a/b", 9, true, b"payload")).await;
     peer.send(&pubrel(9)).await;
 
@@ -298,7 +299,7 @@ async fn mqtt_4_1_0_1_client_stores_session_state() {
     assert_eq!(peer.expect_packet("PUBCOMP").await.header, 0x70);
 
     // Released, so it's a new one
-    let (_broker, mut client, mut peer) = resume(client.into_store(), true).await;
+    let (_broker, mut client, mut peer) = resume(client.into_store().await, true).await;
     peer.send(&publish_qos2("a/b", 9, false, b"new")).await;
     assert_eq!(recv_and_ack(&mut client).await.1, b"new");
 }
@@ -312,7 +313,7 @@ async fn mqtt_4_3_3_2_unacked_qos2_is_delivered_again() {
     peer.send(&publish_qos2("a/b", 9, false, b"payload")).await;
     recv_publish(&mut client).await;
 
-    let (_broker, mut client, mut peer) = resume(client.into_store(), true).await;
+    let (_broker, mut client, mut peer) = resume(client.into_store().await, true).await;
     peer.send(&publish_qos2("a/b", 9, true, b"payload")).await;
     assert_eq!(recv_and_ack(&mut client).await.1, b"payload");
 }
@@ -326,7 +327,7 @@ async fn mqtt_4_3_3_2_qos2_is_new_without_session_present() {
     peer.send(&publish_qos2("a/b", 9, false, b"old")).await;
     recv_and_ack(&mut client).await;
 
-    let (_broker, mut client, mut peer) = resume(client.into_store(), false).await;
+    let (_broker, mut client, mut peer) = resume(client.into_store().await, false).await;
     peer.send(&publish_qos2("a/b", 9, false, b"new")).await;
     assert_eq!(recv_and_ack(&mut client).await.1, b"new");
 }
@@ -468,7 +469,7 @@ async fn resend_after_a_restart_with_sqlite() {
     peer.send(&puback(first.get())).await;
     assert!(matches!(client.recv().await.unwrap(), Packet::PubAck(_)));
 
-    assert_eq!(unacked(&client.into_store()), [second, released]);
+    assert_eq!(unacked(&client.into_store().await), [second, released]);
 }
 
 /// Only the packets in flight are in the database, and all of them are sent again before the new ones.
@@ -551,7 +552,7 @@ async fn packets_are_discarded_if_the_session_is_lost() {
     let reserved = client.reserve_pkid().unwrap();
     recv_pubrec(&mut client, &mut peer, released.get()).await;
 
-    let (_broker, mut client, mut peer) = resume(client.into_store(), false).await;
+    let (_broker, mut client, mut peer) = resume(client.into_store().await, false).await;
     recv_ping(&mut client, &mut peer).await;
     peer.assert_no_packet(SHORT).await;
 
@@ -560,7 +561,7 @@ async fn packets_are_discarded_if_the_session_is_lost() {
     assert!([least, released, once].contains(&again));
     assert_publish(&mut peer, again, false, b"least").await;
 
-    let store = client.into_store();
+    let store = client.into_store().await;
     assert_eq!(unacked(&store), [again]);
     assert_eq!(store.state(reserved).unwrap(), Some(EntryState::Reserved));
 

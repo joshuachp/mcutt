@@ -328,16 +328,6 @@ impl AsyncPeer {
         })
     }
 
-    /// Limits the bytes received by the system before they are read.
-    ///
-    /// By default macOS makes the buffer bigger while receiving, and the client can write again only after
-    /// a big part of it is read.
-    pub fn limit_receive_buffer(&self, size: usize) {
-        self.stream
-            .set_receive_buffer(size)
-            .expect("set the receive buffer");
-    }
-
     /// Reads and discards some bytes at a time from another task, until they are the total.
     ///
     /// The interval is an average: if a sleep is too long, the next reads don't wait.

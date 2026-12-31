@@ -9,6 +9,9 @@
 //! - `HeaplessStore`: has a fixed size and never allocates, for the embedded client.
 //! - `FlashStore`, in the `mcutt-embedded` crate: keeps the packets on a NOR flash.
 //!
+//! The sync client uses a [`Store`], and the async ones a store of the `asynchronous` module. So the state of the client
+//! is never locked while waiting for the I/O.
+//!
 //! It's the Session state of the Client: the PUBLISH and PUBREL packets sent, and the PUBLISH packets
 //! with QoS 2 received, that are not completely acknowledged.
 //!
@@ -79,6 +82,11 @@
 //! The message is received twice if the broker had already sent it to the subscribers: when only the PUBCOMP was lost,
 //! or always with the brokers that don't wait for the PUBREL.
 //!
+//! ## Async stores
+//!
+//! With them the state changes immediately, and the store is updated after it. What is in the column _Sent_ waits until
+//! it's stored. If the client is dropped before a packet is updated or removed, it's only sent again.
+//!
 //! # Feature flags
 //!
 //! - `alloc`: Enables `MemoryStore`, and the owned `Entry`. It needs an allocator.
@@ -114,6 +122,8 @@ use mcutt_core::bytes::Error;
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 
+#[cfg(any(feature = "alloc", feature = "heapless"))]
+pub mod asynchronous;
 #[cfg(any(test, feature = "conformance"))]
 #[doc(hidden)]
 pub mod conformance;
@@ -121,28 +131,31 @@ pub mod conformance;
 mod heapless;
 #[cfg(feature = "alloc")]
 mod memory;
-#[cfg(any(feature = "alloc", feature = "heapless"))]
+#[cfg(feature = "heapless")]
 mod pkid;
 #[cfg(feature = "alloc")]
 mod pkid_set;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+pub mod table;
 
 #[cfg(feature = "heapless")]
 pub use self::heapless::HeaplessStore;
 #[cfg(feature = "alloc")]
 pub use self::memory::MemoryStore;
 #[cfg(feature = "sqlite")]
-pub use self::sqlite::{SqliteError, SqliteStore};
+pub use self::sqlite::{SqliteError, SqliteRecords, SqliteStore};
 
 /// Stores the packets sent until they are acknowledged.
 ///
 /// The clients update it, the application only has to provide one. A PUBLISH is stored only when it's
 /// sent, so there are never more than the ones in flight.
 ///
-/// The methods are called while the connection is locked, so they should not block for long. In the
-/// meantime the other operations of the client wait, and the async clients block the thread of the
-/// executor.
+/// The sync client uses it directly. The methods are called while the connection is locked, so they should not block
+/// for long: in the meantime the other operations of the client wait.
+///
+/// The async clients use the stores of the `asynchronous` module instead, that have a part for the I/O. A store that
+/// is always in memory can implement both, like `MemoryStore` and `HeaplessStore`.
 ///
 /// The message of a PUBLISH is only read to send it again on a new connection, see [`Store::get`].
 pub trait Store {
@@ -275,6 +288,20 @@ pub trait Store {
     ///
     /// If the store failed.
     fn clear_received(&mut self) -> Result<(), Error>;
+
+    /// Returns the slots of the [`Index`](asynchronous::Index) of an async store, whose packets are written later
+    /// by the clients.
+    ///
+    /// With [`None`] the store never has to wait, so the clients don't use its records. A store that wraps
+    /// another one must call the method of the other one, also for [`Store::slots_mut`].
+    fn slots(&self) -> Option<&dyn table::Slots> {
+        None
+    }
+
+    /// Like [`Store::slots`].
+    fn slots_mut(&mut self) -> Option<&mut dyn table::Slots> {
+        None
+    }
 }
 
 /// To use a store without moving it, for example from a `static`.
@@ -345,6 +372,14 @@ where
     fn clear_received(&mut self) -> Result<(), Error> {
         (**self).clear_received()
     }
+
+    fn slots(&self) -> Option<&dyn table::Slots> {
+        (**self).slots()
+    }
+
+    fn slots_mut(&mut self) -> Option<&mut dyn table::Slots> {
+        (**self).slots_mut()
+    }
 }
 
 /// Entry for a packet identifier in use.
@@ -367,6 +402,27 @@ pub enum EntryRef<'a> {
 }
 
 impl EntryRef<'_> {
+    /// Returns the length of the topic and of the payload, it's 0 if it's not a PUBLISH.
+    #[must_use]
+    pub fn message_len(&self) -> usize {
+        match self {
+            EntryRef::Publish(publish) => publish.message_len(),
+            _ => 0,
+        }
+    }
+
+    /// Returns the entry for a state, or [`None`] for a PUBLISH since it also has the message.
+    #[must_use]
+    pub fn without_message(state: EntryState) -> Option<Self> {
+        match state {
+            EntryState::Reserved => Some(EntryRef::Reserved),
+            EntryState::PubAck | EntryState::PubRec => None,
+            EntryState::PubComp => Some(EntryRef::PubRel),
+            EntryState::SubAck => Some(EntryRef::Subscribe),
+            EntryState::UnsubAck => Some(EntryRef::Unsubscribe),
+        }
+    }
+
     /// Returns the state of the entry.
     #[must_use]
     pub fn state(&self) -> EntryState {
@@ -511,6 +567,12 @@ impl defmt::Format for PublishRef<'_> {
 }
 
 impl<'a> PublishRef<'a> {
+    /// Returns the length of the topic and of the payload.
+    #[must_use]
+    pub fn message_len(&self) -> usize {
+        self.topic.len() + self.payload.len()
+    }
+
     /// Returns the packet to store, or [`None`] if it has QoS 0.
     #[must_use]
     pub fn new(publish: &PublishBuilder<'a>) -> Option<Self> {

@@ -516,7 +516,7 @@ async fn unacked_packets_are_sent_again() -> eyre::Result<()> {
         .publish(PublishBuilder::new(&topic, b"least").qos(qos))
         .await?;
 
-    let mut client = TestClient::connect_with_store(&persistent, client.into_store()).await?;
+    let mut client = TestClient::connect_with_store(&persistent, client.into_store().await).await?;
     assert!(client.session_present());
 
     let mut expected = vec![
@@ -785,7 +785,7 @@ async fn lost_session_is_sent_again_by_the_application() -> eyre::Result<()> {
         .await?;
 
     // As if the connection was lost before the PUBCOMP, and before sending the other one
-    let mut store = client.into_store();
+    let mut store = client.into_store().await;
     let released = store.reserve()?;
     store.set(released, EntryRef::PubRel)?;
     let lost = store.reserve()?;

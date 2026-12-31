@@ -1,6 +1,5 @@
 //! Store that keeps the packets in an SQLite database.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::num::NonZero;
@@ -10,8 +9,9 @@ use mcutt_core::bytes::{Error, ErrorKind};
 use mcutt_core::logging::{error, warn};
 use rusqlite::{Connection, OptionalExtension, Params, Transaction, TransactionBehavior, params};
 
-use crate::pkid_set::PkidSet;
-use crate::{EntryRef, EntryState, PublishRef, Store, StoredQos};
+use crate::asynchronous::{Index, send};
+use crate::table::{HeapTable, Slot, Slots, Stored, Table};
+use crate::{EntryRef, EntryState, PublishRef, Store, StoredPublish, StoredQos};
 
 /// Changes to the schema, the `user_version` of the database is how many were applied.
 const MIGRATIONS: &[&str] = &[
@@ -76,14 +76,6 @@ fn failed(msg: &'static str) -> impl FnOnce(rusqlite::Error) -> Error {
     }
 }
 
-/// Packet identifier in use.
-#[derive(Debug, Clone, Copy)]
-struct Slot {
-    /// Position in the order the packets were sent.
-    seq: i64,
-    state: EntryState,
-}
-
 /// Stores the packets in an SQLite database, so they are sent again after the application restarts.
 ///
 /// They are discarded instead if the Server [lost the session](crate#lost-session) in the meantime.
@@ -96,8 +88,8 @@ struct Slot {
 /// used by another one or read by other processes in the meantime. Use a different file for each
 /// client.
 ///
-/// The operations are not async. With a slow disk they block the thread of the runtime, and the other tasks
-/// that use the same client.
+/// The operations block the thread. An async client does them on the threads of the runtime for the blocking
+/// operations, so with a slow disk only the packets that must be stored wait.
 ///
 /// # Durability
 ///
@@ -118,15 +110,9 @@ struct Slot {
 /// ```
 #[derive(Debug)]
 pub struct SqliteStore {
-    conn: Connection,
-    /// Identifiers in use. Only the ones [not acknowledged](EntryState::is_unacked) are in the
-    /// database.
-    slots: BTreeMap<NonZero<u16>, Slot>,
-    next_seq: i64,
-    /// Last identifier reserved.
-    last_pkid: NonZero<u16>,
-    session: Option<String>,
-    received: PkidSet,
+    records: SqliteRecords,
+    /// Only the packets [not acknowledged](EntryState::is_unacked) are in the database.
+    table: HeapTable,
 }
 
 impl SqliteStore {
@@ -175,27 +161,31 @@ impl SqliteStore {
 
         migrate(&tx)?;
 
-        let packets = load_packets(&tx)?;
-        let received = load_received(&tx)?;
-        let session = tx
+        let mut table = HeapTable::with_packets(load_packets(&tx)?);
+        load_received(&tx, &mut table)?;
+        let session: Option<String> = tx
             .query_row("SELECT client_id FROM session", [], |row| row.get(0))
             .optional()?;
+        table
+            .set_session(session.as_deref())
+            .map_err(|_| SqliteError(Repr::Invalid("client id")))?;
 
         tx.commit()?;
 
-        let last = packets.last().copied();
-
         Ok(Self {
-            conn,
-            slots: packets.into_iter().collect(),
-            next_seq: last.map_or(0, |(_, slot)| slot.seq + 1),
-            // The next one is the first identifier
-            last_pkid: last.map_or(NonZero::<u16>::MAX, |(pkid, _)| pkid),
-            session,
-            received,
+            records: SqliteRecords { conn },
+            table,
         })
     }
+}
 
+/// Database of an [`SqliteStore`], see [`Records`](send::Records).
+#[derive(Debug)]
+pub struct SqliteRecords {
+    conn: Connection,
+}
+
+impl SqliteRecords {
     /// Runs a statement, keeping it prepared for the next time.
     fn execute(&self, sql: &str, params: impl Params) -> rusqlite::Result<usize> {
         self.conn.prepare_cached(sql)?.execute(params)
@@ -205,16 +195,16 @@ impl SqliteStore {
     fn write(
         &self,
         pkid: NonZero<u16>,
-        seq: i64,
+        seq: u64,
         kind: u8,
         publish: Option<PublishRef<'_>>,
-    ) -> rusqlite::Result<()> {
+    ) -> Result<(), Error> {
         self.execute(
             "INSERT OR REPLACE INTO packets (pkid, seq, kind, qos, retain, topic, payload) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 pkid.get(),
-                seq,
+                seq.cast_signed(),
                 kind,
                 publish.map(|publish| match publish.qos {
                     StoredQos::AtLeastOnce => 1,
@@ -224,21 +214,35 @@ impl SqliteStore {
                 publish.map(|publish| publish.topic),
                 publish.map(|publish| publish.payload),
             ],
-        )?;
+        )
+        .map_err(failed("couldn't write a packet"))?;
 
         Ok(())
     }
 
     /// Deletes a packet, if it's in the database.
-    fn delete(&self, pkid: NonZero<u16>) -> rusqlite::Result<()> {
-        let is_stored = self
-            .slots
-            .get(&pkid)
-            .is_some_and(|slot| slot.state.is_unacked());
+    fn delete(&self, pkid: NonZero<u16>) -> Result<(), Error> {
+        self.execute("DELETE FROM packets WHERE pkid = ?1", [pkid.get()])
+            .map_err(failed("couldn't remove a packet"))?;
 
-        if is_stored {
-            self.execute("DELETE FROM packets WHERE pkid = ?1", [pkid.get()])?;
-        }
+        Ok(())
+    }
+
+    /// Adds a received identifier, if it's not in the database.
+    fn insert_received(&self, pkid: NonZero<u16>) -> Result<(), Error> {
+        self.execute(
+            "INSERT OR IGNORE INTO received (pkid) VALUES (?1)",
+            [pkid.get()],
+        )
+        .map_err(failed("couldn't write a received identifier"))?;
+
+        Ok(())
+    }
+
+    /// Deletes a received identifier, if it's in the database.
+    fn delete_received(&self, pkid: NonZero<u16>) -> Result<(), Error> {
+        self.execute("DELETE FROM received WHERE pkid = ?1", [pkid.get()])
+            .map_err(failed("couldn't remove a received identifier"))?;
 
         Ok(())
     }
@@ -267,14 +271,6 @@ impl SqliteStore {
                 })
             })
             .map_err(failed("couldn't read a packet"))
-    }
-
-    /// Updates the state of an identifier after it was written, moving it last in the order.
-    fn update_slot(&mut self, pkid: NonZero<u16>, state: EntryState) {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-
-        self.slots.insert(pkid, Slot { seq, state });
     }
 }
 
@@ -312,7 +308,11 @@ fn parse_pkid(pkid: u16) -> Result<NonZero<u16>, SqliteError> {
 
 /// Reads the state of the packets, in the order they were sent.
 fn load_packets(tx: &Transaction<'_>) -> Result<Vec<(NonZero<u16>, Slot)>, SqliteError> {
-    let mut statement = tx.prepare("SELECT pkid, seq, kind, qos FROM packets ORDER BY seq")?;
+    let mut statement = tx.prepare(
+        "SELECT pkid, seq, kind, qos, \
+         coalesce(length(CAST(topic AS BLOB)) + length(payload), 0) \
+         FROM packets ORDER BY seq",
+    )?;
     let mut rows = statement.query([])?;
     let mut packets = Vec::new();
 
@@ -323,103 +323,95 @@ fn load_packets(tx: &Transaction<'_>) -> Result<Vec<(NonZero<u16>, Slot)>, Sqlit
             (KIND_PUBREL, None) => EntryState::PubComp,
             _ => return Err(SqliteError(Repr::Invalid("packet"))),
         };
-        let slot = Slot {
-            seq: row.get(1)?,
-            state,
-        };
+        let seq = u64::try_from(row.get::<_, i64>(1)?)
+            .map_err(|_| SqliteError(Repr::Invalid("position")))?;
 
-        packets.push((parse_pkid(row.get(0)?)?, slot));
+        let message_len = usize::try_from(row.get::<_, i64>(4)?)
+            .map_err(|_| SqliteError(Repr::Invalid("message")))?;
+
+        packets.push((
+            parse_pkid(row.get(0)?)?,
+            Slot::synced(Some(state), seq, message_len),
+        ));
     }
 
     Ok(packets)
 }
 
 /// Reads the identifiers of the PUBLISH received.
-fn load_received(tx: &Transaction<'_>) -> Result<PkidSet, SqliteError> {
+fn load_received(tx: &Transaction<'_>, table: &mut HeapTable) -> Result<(), SqliteError> {
     let mut statement = tx.prepare("SELECT pkid FROM received")?;
     let mut rows = statement.query([])?;
-    let mut received = PkidSet::new();
 
     while let Some(row) = rows.next()? {
-        received.insert(parse_pkid(row.get(0)?)?);
+        table
+            .insert_received(parse_pkid(row.get(0)?)?)
+            .map_err(|_| SqliteError(Repr::Invalid("received identifier")))?;
     }
 
-    Ok(received)
+    Ok(())
+}
+
+impl SqliteStore {
+    /// Deletes a packet, if it's in the database.
+    fn delete(&self, pkid: NonZero<u16>) -> Result<(), Error> {
+        if self.table.slot(pkid).stored == Stored::Nothing {
+            return Ok(());
+        }
+
+        self.records.delete(pkid)
+    }
 }
 
 // The state in memory is always updated after the database, so it's not changed on error
 impl Store for SqliteStore {
     fn reserve(&mut self) -> Result<NonZero<u16>, Error> {
-        if self.slots.len() == usize::from(u16::MAX) {
-            return Err(Error::new(
-                ErrorKind::OutOfRange,
-                "no free packet identifier",
-            ));
-        }
-
-        let mut pkid = self.last_pkid;
-        // At least one is free
-        loop {
-            pkid = pkid.checked_add(1).unwrap_or(NonZero::<u16>::MIN);
-
-            if !self.slots.contains_key(&pkid) {
-                break;
-            }
-        }
-
-        self.last_pkid = pkid;
-        self.update_slot(pkid, EntryState::Reserved);
-
-        Ok(pkid)
+        self.table.reserve()
     }
 
     fn state(&self, pkid: NonZero<u16>) -> Result<Option<EntryState>, Error> {
-        Ok(self.slots.get(&pkid).map(|slot| slot.state))
+        Ok(self.table.state(pkid))
     }
 
     fn get<F, R>(&self, pkid: NonZero<u16>, f: F) -> Result<R, Error>
     where
         F: FnOnce(Option<EntryRef<'_>>) -> R,
     {
-        let entry = match self.slots.get(&pkid).map(|slot| slot.state) {
-            None => None,
-            Some(EntryState::Reserved) => Some(EntryRef::Reserved),
-            Some(EntryState::PubAck | EntryState::PubRec) => {
-                return self.read_publish(pkid, |publish| f(Some(EntryRef::Publish(publish))));
-            }
-            Some(EntryState::PubComp) => Some(EntryRef::PubRel),
-            Some(EntryState::SubAck) => Some(EntryRef::Subscribe),
-            Some(EntryState::UnsubAck) => Some(EntryRef::Unsubscribe),
+        let Some(state) = self.table.state(pkid) else {
+            return Ok(f(None));
         };
 
-        Ok(f(entry))
+        match EntryRef::without_message(state) {
+            Some(entry) => Ok(f(Some(entry))),
+            None => self
+                .records
+                .read_publish(pkid, |publish| f(Some(EntryRef::Publish(publish)))),
+        }
     }
 
     fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error> {
-        if !self.slots.contains_key(&pkid) {
-            return Err(Error::new(ErrorKind::Invalid, "packet identifier not used"));
-        }
+        self.table.ensure_used(pkid)?;
 
-        let seq = self.next_seq;
+        let seq = self.table.take_seq();
 
         match entry {
-            EntryRef::Publish(publish) => self.write(pkid, seq, KIND_PUBLISH, Some(publish)),
-            EntryRef::PubRel => self.write(pkid, seq, KIND_PUBREL, None),
+            EntryRef::Publish(publish) => {
+                self.records.write(pkid, seq, KIND_PUBLISH, Some(publish))
+            }
+            EntryRef::PubRel => self.records.write(pkid, seq, KIND_PUBREL, None),
             // Not needed on another connection
             EntryRef::Reserved | EntryRef::Subscribe | EntryRef::Unsubscribe => self.delete(pkid),
-        }
-        .map_err(failed("couldn't write a packet"))?;
+        }?;
 
-        self.update_slot(pkid, entry.state());
+        let slot = Slot::synced(Some(entry.state()), seq, entry.message_len());
+        self.table.set_slot(pkid, slot);
 
         Ok(())
     }
 
     fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        self.delete(pkid)
-            .map_err(failed("couldn't remove a packet"))?;
-
-        self.slots.remove(&pkid);
+        self.delete(pkid)?;
+        self.table.update(pkid, None, 0);
 
         Ok(())
     }
@@ -428,113 +420,174 @@ impl Store for SqliteStore {
     where
         F: FnMut(EntryState) -> bool,
     {
-        let removed: Vec<_> = self
-            .slots
-            .iter()
-            .filter(|(_, slot)| !f(slot.state))
-            .map(|(pkid, slot)| (*pkid, slot.state))
-            .collect();
+        let mut changed = Vec::new();
+        let mut stored = Vec::new();
+        // The closure is called only once, before anything is removed
+        for (pkid, slot) in self.table.slots() {
+            let state = slot.state.filter(|state| f(*state));
+            if state.is_some_and(EntryState::is_unacked) {
+                continue;
+            }
 
-        if removed.iter().any(|(_, state)| state.is_unacked()) {
-            delete_all(&mut self.conn, &removed).map_err(failed("couldn't remove the packets"))?;
+            // Also if an async client couldn't remove it, when the identifier was free
+            if slot.stored != Stored::Nothing {
+                stored.push(pkid);
+            }
+            changed.push((pkid, Slot::synced(state, slot.seq, 0)));
         }
 
-        for (pkid, _) in removed {
-            self.slots.remove(&pkid);
+        if !stored.is_empty() {
+            delete_all(&mut self.records.conn, &stored)
+                .map_err(failed("couldn't remove the packets"))?;
+        }
+
+        for (pkid, slot) in changed {
+            self.table.set_slot(pkid, slot);
         }
 
         Ok(())
     }
 
-    fn unacked<F>(&self, mut f: F) -> Result<(), Error>
+    fn unacked<F>(&self, f: F) -> Result<(), Error>
     where
         F: FnMut(NonZero<u16>) -> Result<(), Error>,
     {
-        let mut unacked: Vec<_> = self
-            .slots
-            .iter()
-            .filter(|(_, slot)| slot.state.is_unacked())
-            .map(|(pkid, slot)| (slot.seq, *pkid))
-            .collect();
-
-        unacked.sort_unstable();
-
-        for (_, pkid) in unacked {
-            f(pkid)?;
-        }
-
-        Ok(())
+        self.table.unacked(f)
     }
 
     fn session<F, R>(&self, f: F) -> Result<R, Error>
     where
         F: FnOnce(Option<&str>) -> R,
     {
-        Ok(f(self.session.as_deref()))
+        Ok(f(self.table.session()))
     }
 
     fn set_session(&mut self, client_id: Option<&str>) -> Result<(), Error> {
         match client_id {
-            Some(client_id) => self.execute(
+            Some(client_id) => self.records.execute(
                 "INSERT OR REPLACE INTO session (id, client_id) VALUES (1, ?1)",
                 [client_id],
             ),
-            None => self.execute("DELETE FROM session", []),
+            None => self.records.execute("DELETE FROM session", []),
         }
         .map_err(failed("couldn't write the session"))?;
 
-        self.session = client_id.map(String::from);
-
-        Ok(())
+        self.table.set_session(client_id)
     }
 
     fn is_received(&self, pkid: NonZero<u16>) -> Result<bool, Error> {
-        Ok(self.received.contains(pkid))
+        Ok(self.table.is_received(pkid))
     }
 
     fn insert_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        if !self.received.contains(pkid) {
-            self.execute("INSERT INTO received (pkid) VALUES (?1)", [pkid.get()])
-                .map_err(failed("couldn't write a received identifier"))?;
-
-            self.received.insert(pkid);
+        if !self.table.is_received(pkid) {
+            self.records.insert_received(pkid)?;
+            self.table.insert_received(pkid)?;
         }
 
         Ok(())
     }
 
     fn remove_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        if self.received.contains(pkid) {
-            self.execute("DELETE FROM received WHERE pkid = ?1", [pkid.get()])
-                .map_err(failed("couldn't remove a received identifier"))?;
-
-            self.received.remove(pkid);
+        if self.table.is_received(pkid) {
+            self.records.delete_received(pkid)?;
+            self.table.remove_received(pkid);
         }
 
         Ok(())
     }
 
     fn clear_received(&mut self) -> Result<(), Error> {
-        self.execute("DELETE FROM received", [])
+        self.records
+            .execute("DELETE FROM received", [])
             .map_err(failed("couldn't remove the received identifiers"))?;
 
-        self.received = PkidSet::new();
+        self.table.clear_received();
 
         Ok(())
     }
 }
 
-/// Deletes the packets that are in the database, or none of them on error.
-fn delete_all(
-    conn: &mut Connection,
-    packets: &[(NonZero<u16>, EntryState)],
-) -> rusqlite::Result<()> {
+/// The operations block the thread, so the clients use another one for them.
+impl send::AsyncStore for SqliteStore {
+    const BLOCKING: bool = true;
+
+    type Index = Index<HeapTable>;
+
+    type Records = SqliteRecords;
+
+    fn into_parts(self) -> (Index<HeapTable>, SqliteRecords) {
+        let Self { records, table } = self;
+
+        (Index::new(table), records)
+    }
+
+    fn from_parts(index: Index<HeapTable>, records: SqliteRecords) -> Self {
+        Self {
+            records,
+            table: index.into_table(),
+        }
+    }
+}
+
+impl send::Records for SqliteRecords {
+    async fn write(
+        &mut self,
+        pkid: NonZero<u16>,
+        seq: u64,
+        publish: PublishRef<'_>,
+    ) -> Result<(), Error> {
+        SqliteRecords::write(self, pkid, seq, KIND_PUBLISH, Some(publish))
+    }
+
+    async fn write_pubrel(&mut self, pkid: NonZero<u16>, seq: u64) -> Result<(), Error> {
+        SqliteRecords::write(self, pkid, seq, KIND_PUBREL, None)
+    }
+
+    async fn read(&mut self, pkid: NonZero<u16>) -> Result<StoredPublish, Error> {
+        self.read_publish(pkid, |publish| publish.into())
+    }
+
+    async fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        self.delete(pkid)
+    }
+
+    async fn insert_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        SqliteRecords::insert_received(self, pkid)
+    }
+
+    async fn remove_received(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
+        self.delete_received(pkid)
+    }
+
+    async fn reset(&mut self, client_id: Option<&str>) -> Result<(), Error> {
+        reset(&mut self.conn, client_id).map_err(failed("couldn't discard the session"))
+    }
+}
+
+/// Discards everything and starts a new session, or nothing changes on error.
+fn reset(conn: &mut Connection, client_id: Option<&str>) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+
+    tx.execute_batch("DELETE FROM packets; DELETE FROM received; DELETE FROM session;")?;
+    if let Some(client_id) = client_id {
+        tx.execute(
+            "INSERT INTO session (id, client_id) VALUES (1, ?1)",
+            [client_id],
+        )?;
+    }
+
+    tx.commit()
+}
+
+/// Deletes the packets from the database, or none of them on error.
+fn delete_all(conn: &mut Connection, packets: &[NonZero<u16>]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
 
     {
         let mut statement = tx.prepare_cached("DELETE FROM packets WHERE pkid = ?1")?;
 
-        for (pkid, _) in packets.iter().filter(|(_, state)| state.is_unacked()) {
+        for pkid in packets {
             statement.execute([pkid.get()])?;
         }
     }
@@ -551,8 +604,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
 
-    use crate::conformance::{entry, session, unacked};
-    use crate::{Entry, StoredPublish};
+    use crate::Entry;
+    use crate::conformance::{self, Driven, entry, session, unacked};
 
     use super::*;
 
@@ -560,6 +613,125 @@ mod tests {
         || { SqliteStore::from_connection(Connection::open_in_memory().unwrap()).unwrap() },
         u16::MAX
     );
+
+    /// Used by an async client.
+    mod asynchronous {
+        use pretty_assertions::assert_eq;
+
+        use crate::asynchronous::send::AsyncStore;
+
+        use super::*;
+
+        crate::store_tests!(
+            || {
+                let conn = Connection::open_in_memory().unwrap();
+
+                Driven::new(SqliteStore::from_connection(conn).unwrap())
+            },
+            u16::MAX
+        );
+
+        /// The database is the same one with both the traits.
+        #[test]
+        fn same_content_after_reopening() {
+            let sent = Entry::Publish(publish(StoredQos::ExactlyOnce, true, b"payload"));
+
+            let filled = |fill: &dyn Fn(SqliteStore)| {
+                let (_dir, path) = database();
+                fill(SqliteStore::open(&path).unwrap());
+
+                conformance::snapshot(&SqliteStore::open(&path).unwrap())
+            };
+            let fill = |store: &mut dyn FnMut(Step)| {
+                for step in [
+                    Step::Session(Some("old")),
+                    Step::Send(1),
+                    Step::Received(1),
+                    Step::Reset(Some("id")),
+                    Step::Send(1),
+                    Step::Send(2),
+                    Step::Send(3),
+                    Step::Release(1),
+                    Step::Remove(2),
+                    Step::Received(2),
+                    Step::Received(3),
+                    Step::Released(2),
+                ] {
+                    store(step);
+                }
+            };
+
+            let sync = filled(&|mut store| fill(&mut |step| apply(&mut store, step, &sent)));
+            let asynchronous = filled(&|store| {
+                let mut store = Driven::new(store);
+                fill(&mut |step| match step {
+                    Step::Reset(client_id) => store.reset(client_id),
+                    step => apply(&mut store, step, &sent),
+                });
+            });
+
+            assert_eq!(sync.packets.len(), 2);
+            assert_eq!(sync, asynchronous);
+        }
+
+        /// An async client frees the identifiers before their packets are removed, and it could fail.
+        #[test]
+        fn retain_deletes_the_packets_not_removed() {
+            let (_dir, path) = database();
+            let sent = publish(StoredQos::AtLeastOnce, false, b"payload");
+            let mut store = SqliteStore::open(&path).unwrap();
+            let pkids = [(); 3].map(|()| store.reserve().unwrap());
+            for pkid in pkids {
+                let entry = EntryRef::Publish(sent.as_publish_ref());
+                store.set(pkid, entry).unwrap();
+            }
+
+            let (mut index, records) = store.into_parts();
+            index.remove(pkids[0]).unwrap();
+            index.remove(pkids[1]).unwrap();
+            // Used again for something that is not stored
+            let slots = index.slots_mut().unwrap();
+            let slot = slots.slot(pkids[1]);
+            let state = Some(EntryState::Reserved);
+            slots.set_slot(pkids[1], Slot { state, ..slot });
+            let mut store = SqliteStore::from_parts(index, records);
+
+            store.retain(|_| true).unwrap();
+            assert_eq!(store.state(pkids[1]).unwrap(), Some(EntryState::Reserved));
+            drop(store);
+            assert_eq!(unacked(&SqliteStore::open(&path).unwrap()), [pkids[2]]);
+        }
+
+        #[derive(Clone, Copy)]
+        enum Step {
+            Session(Option<&'static str>),
+            Reset(Option<&'static str>),
+            Send(u16),
+            Release(u16),
+            Remove(u16),
+            Received(u16),
+            Released(u16),
+        }
+
+        fn apply(store: &mut impl Store, step: Step, sent: &Entry) {
+            let id = |pkid| NonZero::new(pkid).unwrap();
+
+            match step {
+                Step::Session(client_id) => store.set_session(client_id).unwrap(),
+                Step::Reset(client_id) => conformance::reset(store, client_id),
+                Step::Send(pkid) => {
+                    while store.state(id(pkid)).unwrap().is_none() {
+                        store.reserve().unwrap();
+                    }
+                    store.set(id(pkid), sent.as_entry_ref()).unwrap();
+                }
+                Step::Release(pkid) => store.set(id(pkid), EntryRef::PubRel).unwrap(),
+                Step::Remove(pkid) => store.remove(id(pkid)).unwrap(),
+                Step::Received(pkid) => store.insert_received(id(pkid)).unwrap(),
+                Step::Released(pkid) => store.remove_received(id(pkid)).unwrap(),
+            }
+        }
+    }
 
     fn database() -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -667,18 +839,6 @@ mod tests {
     }
 
     #[test]
-    fn reserve_wraps_around_skipping_the_ones_in_use() {
-        let mut store =
-            SqliteStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
-
-        let first = store.reserve().unwrap();
-        assert_eq!(first.get(), 1);
-
-        store.last_pkid = NonZero::<u16>::MAX;
-        assert_eq!(store.reserve().unwrap().get(), 2);
-    }
-
-    #[test]
     fn only_one_store_for_a_database() {
         let (_dir, path) = database();
         let connection = || {
@@ -710,6 +870,7 @@ mod tests {
         let (_dir, path) = database();
         let synchronous = |store: &SqliteStore| -> i64 {
             store
+                .records
                 .conn
                 .pragma_query_value(None, "synchronous", |row| row.get(0))
                 .unwrap()
@@ -717,6 +878,7 @@ mod tests {
 
         let store = SqliteStore::open(&path).unwrap();
         let mode: String = store
+            .records
             .conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
@@ -792,7 +954,11 @@ mod tests {
         store.insert_received(first).unwrap();
         store.set_session(Some("id")).unwrap();
 
-        store.conn.pragma_update(None, "query_only", true).unwrap();
+        store
+            .records
+            .conn
+            .pragma_update(None, "query_only", true)
+            .unwrap();
 
         for res in [
             store.set(first, EntryRef::PubRel),
@@ -831,6 +997,7 @@ mod tests {
 
         // The deferred foreign key is checked by the commit
         store
+            .records
             .conn
             .execute_batch(
                 "PRAGMA foreign_keys = ON;

@@ -20,6 +20,18 @@
 //! 3. Call [`ClientState::finish_write`] when the [`Consumer`] can be used by another one.
 //!
 //! The packet of an operation is sent when [`ClientState::poll_written`] is ready for its [`Position`].
+//!
+//! # Async stores
+//!
+//! The I/O of an async store is done by the client, without the state locked and one operation at a time:
+//!
+//! - After every change of the state, call [`ClientState::next_operation`]. When the operation is done call
+//!   [`ClientState::finish_operation`].
+//! - Send a PUBLISH with [`ClientState::poll_publish_started`], then [`ClientState::finish_publish`] when it's stored.
+//! - Before [`ClientState::finish_connect`], discard the records if [`ClientState::start_reset`] requires it.
+//!
+//! If an operation is cancelled call [`ClientState::cancel_operation`], it will be done again if it's still needed.
+//! A packet that needs an operation is not added to the buffer before it's done.
 
 #[cfg(feature = "alloc")]
 use alloc::collections::VecDeque;
@@ -32,6 +44,7 @@ use mcutt_core::bip_buffer::{Consumer, Grant, Handle, Producer};
 use mcutt_core::bytes::{Encode, Error, ErrorKind, Sink};
 use mcutt_core::logging::{debug, info, warn};
 use mcutt_core::shared::Watched;
+use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::connect::Connect;
 use mcutt_packets::v3::connect::ack::ConnAck;
 use mcutt_packets::v3::connect::builder::ConnectBuilder;
@@ -44,9 +57,12 @@ use mcutt_packets::v3::subscribe::Subscribe;
 use mcutt_packets::v3::subscribe::builder::{SubscribeBuilder, SubscribeFilter};
 use mcutt_packets::v3::unsubscribe::Unsubscribe;
 use mcutt_packets::v3::unsubscribe::builder::UnsubscribeBuilder;
-use mcutt_store::Store;
+use mcutt_store::table::{Slot, Stored};
+use mcutt_store::{EntryRef, EntryState, PublishRef, Store};
 
 use crate::frame::SkippedPublish;
+use crate::options::len_with_header;
+use crate::records::{self, Busy, Operation, Started, ToStore};
 use crate::{
     Liveness, Options, PkidQueue, Resend, Resent, Resumed, Session, State, Status, closed_error,
     packet_len,
@@ -143,7 +159,17 @@ pub enum Unavailable {
 #[must_use = "the packet is only in the buffer"]
 pub struct Position {
     epoch: u64,
-    end: u64,
+    end: End,
+}
+
+/// End of a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum End {
+    /// The bytes added to the buffer before it.
+    Bytes(u64),
+    /// How many responses are added to the buffer before it, it's still waiting for the store.
+    Response(u64),
 }
 
 impl Position {
@@ -220,6 +246,12 @@ struct Traffic<I> {
     next_tick: Option<I>,
     /// Responses to the packets received that didn't fit in the buffer.
     responses: Responses,
+    /// The store has what is needed by the first response.
+    response_stored: bool,
+    /// Responses added to the buffer.
+    responded: u64,
+    /// Bytes added to the buffer up to the last response.
+    responses_end: u64,
     /// A PINGREQ didn't fit in the buffer.
     ping: bool,
     /// There could be packets of the previous connections to send again.
@@ -246,6 +278,9 @@ impl<I> Traffic<I> {
             liveness: None,
             next_tick: None,
             responses: Responses::default(),
+            response_stored: false,
+            responded: 0,
+            responses_end: 0,
             ping: false,
             resending: false,
             resend_len: 0,
@@ -279,6 +314,24 @@ where
     Ok(Some(grant))
 }
 
+/// Size of the biggest response.
+const MAX_RESPONSE_LEN: usize = 4;
+/// Size of a PINGREQ.
+const PINGREQ_LEN: usize = 2;
+
+/// Returns the size of a PUBLISH packet with an identifier, from the length of its topic and payload.
+///
+/// It's [`usize::MAX`] if it's too big for the protocol.
+#[must_use]
+pub fn publish_len(message_len: u32) -> usize {
+    usize::try_from(message_len)
+        .ok()
+        // The length of the topic and the identifier
+        .and_then(|len| len.checked_add(4))
+        .and_then(|remaining| len_with_header(remaining).ok())
+        .unwrap_or(usize::MAX)
+}
+
 fn no_space() -> Error {
     Error::new(ErrorKind::NotEnoughSpace, "in the send buffer")
 }
@@ -307,6 +360,12 @@ where
     reader_dropped: bool,
     /// The lock was held during a panic, so the session could be inconsistent.
     poisoned: bool,
+    /// Operation in progress on the records of the store.
+    busy: Option<Busy>,
+    /// The last operation ended, so the ones waiting for it are woken up if no other one is started.
+    freed: bool,
+    /// Why the last connection was lost, if it's for the store.
+    store_error: Option<Error>,
     /// See [`Watched`].
     changed: bool,
 }
@@ -316,7 +375,9 @@ where
     H: Handle,
 {
     fn take_changed(&mut self) -> bool {
-        core::mem::take(&mut self.changed)
+        let freed = self.busy.is_none() && core::mem::take(&mut self.freed);
+
+        core::mem::take(&mut self.changed) || freed
     }
 }
 
@@ -347,6 +408,9 @@ where
             waiting_pkid: false,
             reader_dropped: false,
             poisoned: false,
+            busy: None,
+            freed: false,
+            store_error: None,
             changed: false,
         })
     }
@@ -432,24 +496,17 @@ where
         }
     }
 
-    /// Returns whether there is something to write.
-    #[must_use]
-    pub fn has_output(&self) -> bool {
-        let traffic = &self.traffic;
-
-        self.state().is_open()
-            && (traffic.flushed < traffic.end
-                || traffic.responses.len() > 0
-                || traffic.ping
-                || traffic.resending)
-    }
-
     /// Another one can write to the socket, everyone waiting for space or for a packet is woken up.
     pub fn finish_write(&mut self) {
         self.changed = true;
     }
 
-    fn ensure_valid(&self) -> Result<(), Error> {
+    /// Checks that no one panicked while changing the state.
+    ///
+    /// # Errors
+    ///
+    /// If it's [poisoned](ClientState::poison).
+    pub fn ensure_valid(&self) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::new(ErrorKind::Invalid, "connection state poisoned"));
         }
@@ -473,8 +530,395 @@ where
     fn end(&self) -> Position {
         Position {
             epoch: self.status.epoch(),
-            end: self.traffic.end,
+            end: End::Bytes(self.traffic.end),
         }
+    }
+}
+
+/// Operations on the records of an async store, see the [module](self).
+impl<T, Q, I, H> ClientState<T, Q, I, H>
+where
+    T: Store,
+    Q: PkidQueue,
+    I: Copy + PartialOrd + Add<Duration, Output = I>,
+    H: Handle,
+{
+    /// Returns whether there is something to write, that is not waiting for the store.
+    #[must_use]
+    pub fn has_output(&self) -> bool {
+        let traffic = &self.traffic;
+
+        self.state().is_open()
+            && (traffic.flushed < traffic.end
+                || (traffic.responses.len() > 0
+                    && self.response_operation().is_none()
+                    && self.has_room(MAX_RESPONSE_LEN))
+                || (traffic.ping && self.has_room(PINGREQ_LEN))
+                || (traffic.resending && self.ready_resend().is_none()))
+    }
+
+    /// Returns whether a small packet can be added without using the space reserved by the operation in progress.
+    fn has_room(&self, len: usize) -> bool {
+        let reserved = match self.busy {
+            Some(Busy::Publish { len, .. }) => len,
+            Some(Busy::Operation(Operation::Read(pkid))) => self.stored_len(pkid),
+            _ => return true,
+        };
+
+        // If both of them fit in the same place, the second one still fits after the first is added
+        self.tx.fits(len.saturating_add(reserved))
+    }
+
+    /// Returns whether the operation in progress has some space reserved in the buffer.
+    ///
+    /// No packet of the application can be added before it, to keep the same order of the store.
+    fn is_buffer_reserved(&self) -> bool {
+        matches!(
+            self.busy,
+            Some(Busy::Publish { .. } | Busy::Operation(Operation::Read(_)))
+        )
+    }
+
+    /// Returns the size of the PUBLISH packet for a message stored.
+    fn stored_len(&self, pkid: NonZero<u16>) -> usize {
+        self.session
+            .store
+            .slots()
+            .map_or(0, |slots| publish_len(slots.slot(pkid).message_len))
+    }
+
+    /// Returns the operation needed by the first response.
+    fn response_operation(&self) -> Option<Operation> {
+        let slots = self.session.store.slots()?;
+
+        match self.traffic.responses.front()? {
+            Response::PubRel(pkid) => records::write_pubrel(slots, pkid),
+            Response::PubRec(pkid) => {
+                (!self.traffic.response_stored).then_some(Operation::InsertReceived(pkid))
+            }
+            Response::PubComp(pkid) => {
+                (!self.traffic.response_stored).then_some(Operation::RemoveReceived(pkid))
+            }
+            Response::PubAck(_) => None,
+        }
+    }
+
+    /// Returns the operation needed by the next packet to send again.
+    fn resend_operation(&self) -> Option<Operation> {
+        if !self.traffic.resending {
+            return None;
+        }
+
+        let slots = self.session.store.slots()?;
+        let pkid = self.session.resend.front()?;
+
+        match slots.slot(pkid).state? {
+            EntryState::PubAck | EntryState::PubRec => Some(Operation::Read(pkid)),
+            _ => records::write_pubrel(slots, pkid),
+        }
+    }
+
+    /// Returns the operation needed by the next packet to send again, if it can be done now.
+    ///
+    /// Otherwise the packet is added by [`ClientState::fill`], or that makes space for it.
+    fn ready_resend(&self) -> Option<Operation> {
+        self.resend_operation().filter(|operation| match operation {
+            Operation::Read(pkid) => self.tx.fits(self.stored_len(*pkid)),
+            _ => true,
+        })
+    }
+
+    /// Starts the next operation on the records, there is only one at a time.
+    ///
+    /// They are done only while connected. The changes that are left are stored on the next connection, or with
+    /// [`records::next_change`].
+    pub fn next_operation(&mut self) -> Option<Operation> {
+        self.session.store.slots()?;
+        if self.busy.is_some() || self.poisoned || !self.is_connected() {
+            return None;
+        }
+
+        let operation = self
+            .response_operation()
+            .or_else(|| self.ready_resend())
+            .or_else(|| {
+                let stale = self.session.store.slots()?.next_stale()?;
+
+                Some(Operation::Remove(stale))
+            })?;
+
+        self.busy = Some(Busy::Operation(operation));
+
+        Some(operation)
+    }
+
+    /// Returns whether an operation on the records is in progress.
+    #[must_use]
+    pub const fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    /// The operation in progress was cancelled, what it changed is unknown.
+    pub fn cancel_operation(&mut self) {
+        let Some(busy) = self.busy.take() else {
+            return;
+        };
+
+        if let Busy::Publish { .. } = busy {
+            self.in_flight = self.in_flight.saturating_sub(1);
+        }
+        self.changed = true;
+    }
+
+    /// Updates the state after an operation, for [`Operation::Read`] after [`ClientState::add_read`].
+    ///
+    /// The connection is lost on error. Returns `true` if the socket must be closed.
+    pub fn finish_operation(&mut self, operation: Operation, res: Result<(), Error>) -> bool {
+        self.busy = None;
+        self.freed = true;
+        // The others could only be waiting for the next operation
+        self.changed |= !matches!(operation, Operation::Remove(_));
+
+        let res = res.and_then(|()| {
+            if let Some(slots) = self.session.store.slots_mut() {
+                records::finish(slots, operation);
+            }
+
+            if let Operation::InsertReceived(_) | Operation::RemoveReceived(_) = operation {
+                // Only the first response can need it, and a new connection waits for the operation
+                self.traffic.response_stored = true;
+            }
+
+            self.add_responses()
+        });
+
+        self.lose_on_error(res)
+    }
+
+    /// Adds to the buffer the PUBLISH that was read by [`Operation::Read`], to send it again.
+    ///
+    /// Then the operation must be finished with the same result.
+    ///
+    /// # Errors
+    ///
+    /// If the message is not the one of the packet.
+    pub fn add_read(&mut self, pkid: NonZero<u16>, publish: PublishRef<'_>) -> Result<(), Error> {
+        // Otherwise the connection was closed in the meantime, or the packet was acknowledged
+        if self.is_connected() && self.resend_operation() == Some(Operation::Read(pkid)) {
+            let publish = publish.builder(pkid, true);
+            let Some(grant) = encode::<Publish, _, _>(&mut self.tx, &publish)? else {
+                // The size was not the one of the index
+                return Err(Error::new(
+                    ErrorKind::Store,
+                    "the message stored has another size",
+                ));
+            };
+
+            self.traffic.commit(grant);
+            self.session.resend.pop_front();
+        }
+
+        if self.session.resend.front().is_none() {
+            self.traffic.resending = false;
+        }
+
+        Ok(())
+    }
+
+    fn lose_on_error(&mut self, res: Result<(), Error>) -> bool {
+        let Err(err) = res else {
+            return false;
+        };
+
+        let epoch = self.status.epoch();
+        let must_close = self.lose(epoch);
+        if must_close {
+            warn!("closing the connection on error: {}", err);
+            self.store_error = Some(err);
+        }
+
+        must_close
+    }
+
+    /// Checks that the connection is open, like [`Status::ensure_open`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ErrorKind::Closed`] if it's not. The first time it's the error of the store, if the connection was lost
+    /// for it.
+    pub fn check_open(&mut self, epoch: u64) -> Result<(), Error> {
+        self.status
+            .ensure_open(epoch)
+            .map_err(|closed| self.store_error.take().unwrap_or(closed))
+    }
+
+    /// Sends a PUBLISH like [`ClientState::poll_publish`], that could have to be stored before it.
+    ///
+    /// It also waits for the operation in progress.
+    fn start_publish<'a>(
+        &mut self,
+        publish: &PublishBuilder<'a>,
+        unavailable: Unavailable,
+    ) -> Poll<Result<Started<'a>, Error>> {
+        let is_new = ready!(self.check_publish(publish, unavailable))?;
+
+        if is_new
+            && self.session.store.slots().is_some()
+            && let Some(pkid) = publish.pkid()
+            && let Some(to_store) = PublishRef::new(publish)
+        {
+            return self.reserve_publish(pkid, publish).map_ok(|seq| {
+                Started::Store(ToStore {
+                    pkid,
+                    seq,
+                    publish: to_store,
+                })
+            });
+        }
+
+        self.add_publish(publish).map_ok(Started::Added)
+    }
+
+    /// Reserves the space in the buffer for a PUBLISH that must be stored, returning its position in the order.
+    fn reserve_publish(
+        &mut self,
+        pkid: NonZero<u16>,
+        publish: &PublishBuilder<'_>,
+    ) -> Poll<Result<u64, Error>> {
+        if self.busy.is_some() || !self.can_add() {
+            return Poll::Pending;
+        }
+
+        let len = packet_len::<Publish, _>(publish)?;
+        if !self.tx.fits(len) {
+            return Poll::Pending;
+        }
+        // It must be valid before it's stored
+        Publish::write(&mut Sink, publish)?;
+
+        let Some(slots) = self.session.store.slots_mut() else {
+            return Poll::Pending;
+        };
+        let seq = slots.take_seq();
+        let slot = slots.slot(pkid);
+        slots.set_slot(
+            pkid,
+            Slot {
+                seq,
+                // It could be written also if it's cancelled
+                stored: Stored::Other,
+                ..slot
+            },
+        );
+
+        self.busy = Some(Busy::Publish {
+            pkid,
+            len,
+            stored: slot.stored,
+        });
+        self.in_flight += 1;
+
+        Poll::Ready(Ok(seq))
+    }
+
+    /// Adds to the buffer the PUBLISH of [`ToStore`], that was written in the records.
+    ///
+    /// It's [`None`] if the connection was lost in the meantime. The packet is stored, so it will be sent again.
+    ///
+    /// # Errors
+    ///
+    /// With the one of the store. Nothing is sent, and the packet identifier is still reserved.
+    pub fn finish_publish(
+        &mut self,
+        publish: PublishRef<'_>,
+        res: Result<(), Error>,
+    ) -> Result<Option<Position>, Error> {
+        let Some(Busy::Publish { pkid, stored, .. }) = self.busy.take() else {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "the PUBLISH was not started",
+            ));
+        };
+        self.changed = true;
+
+        let res = res.and_then(|()| self.session.store.set(pkid, EntryRef::Publish(publish)));
+
+        if let Err(err) = res {
+            self.in_flight = self.in_flight.saturating_sub(1);
+
+            // Nothing was written, so it doesn't have to be removed
+            if err.kind() == ErrorKind::PacketTooBig
+                && let Some(slots) = self.session.store.slots_mut()
+            {
+                slots.set_stored(pkid, stored);
+            }
+
+            return Err(err);
+        }
+
+        if self.ensure_connected().is_err() {
+            return Ok(None);
+        }
+
+        let publish = publish.builder(pkid, false);
+        let Some(grant) = encode::<Publish, _, _>(&mut self.tx, &publish)? else {
+            // The space was reserved, but it can always be sent from the store
+            self.session.resend.push_back(pkid)?;
+            self.traffic.resending = true;
+
+            return Ok(None);
+        };
+        self.traffic.commit(grant);
+        debug!("PUBLISH packet added to the buffer");
+
+        let position = self.end();
+        // They could have been waiting for the space
+        self.add_responses()?;
+
+        Ok(Some(position))
+    }
+
+    /// Returns whether the records must be reset before [`ClientState::finish_connect`], since the session is new.
+    ///
+    /// Then they must be reset with the [`session_id`](crate::session_id), and
+    /// [`ClientState::finish_reset`] called.
+    ///
+    /// # Errors
+    ///
+    /// Like [`ClientState::finish_connect`].
+    pub fn start_reset(
+        &mut self,
+        connect: &ConnectBuilder<'_>,
+        connack: &ConnAck,
+    ) -> Result<bool, Error> {
+        self.ensure_valid()?;
+
+        if self.session.store.slots().is_none() || self.session.resumes(connect, connack)? {
+            return Ok(false);
+        }
+
+        // Also if it fails, since the packets could be already removed
+        self.session.store.set_session(None)?;
+        self.busy = Some(Busy::Reset);
+
+        Ok(true)
+    }
+
+    /// Updates the state after the records were reset.
+    ///
+    /// # Errors
+    ///
+    /// With the one of the store, the connection must be closed.
+    pub fn finish_reset(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+        self.busy = None;
+        self.changed = true;
+        res?;
+
+        if let Some(slots) = self.session.store.slots_mut() {
+            slots.clear_stored();
+        }
+
+        Ok(())
     }
 }
 
@@ -543,6 +987,12 @@ where
     /// See [`Session::release`].
     pub fn release_pkid(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
         self.ensure_valid()?;
+        if matches!(self.busy, Some(Busy::Publish { pkid: writing, .. }) if writing == pkid) {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "the PUBLISH of the packet identifier is being stored",
+            ));
+        }
         self.session.release(pkid)?;
         self.pkid_released();
 
@@ -567,7 +1017,7 @@ where
     /// The ones of the previous connections must be sent before them [MQTT-4.4.0-1], and so are the
     /// responses, that would never fit otherwise.
     fn can_add(&self) -> bool {
-        !self.traffic.resending && self.traffic.responses.len() == 0
+        !self.traffic.resending && self.traffic.responses.len() == 0 && !self.is_buffer_reserved()
     }
 
     /// Sends a PUBLISH, storing it until the acknowledgement for QoS 1 and 2.
@@ -586,6 +1036,17 @@ where
         publish: &PublishBuilder<'_>,
         unavailable: Unavailable,
     ) -> Poll<Result<Position, Error>> {
+        ready!(self.check_publish(publish, unavailable))?;
+
+        self.add_publish(publish)
+    }
+
+    /// Checks that a PUBLISH can be sent now, returning whether it's a new one in flight.
+    fn check_publish(
+        &mut self,
+        publish: &PublishBuilder<'_>,
+        unavailable: Unavailable,
+    ) -> Poll<Result<bool, Error>> {
         self.ensure_valid()?;
         // Before waiting, since it could never be sent
         self.options.check_send_size::<Publish, _>(publish)?;
@@ -608,9 +1069,8 @@ where
         }
         self.ensure_connected()?;
 
-        if self.session.needs_slot(publish)?
-            && self.in_flight >= usize::from(self.options.get_max_inflight().get())
-        {
+        let is_new = self.session.needs_slot(publish)?;
+        if is_new && self.in_flight >= usize::from(self.options.get_max_inflight().get()) {
             if !can_wait {
                 return Poll::Ready(Err(Error::new(
                     ErrorKind::MaxInflight,
@@ -627,6 +1087,10 @@ where
             return Poll::Pending;
         }
 
+        Poll::Ready(Ok(is_new))
+    }
+
+    fn add_publish(&mut self, publish: &PublishBuilder<'_>) -> Poll<Result<Position, Error>> {
         if !self.can_add() {
             return Poll::Pending;
         }
@@ -732,6 +1196,23 @@ where
         if self.traffic.responses.len() > 0 {
             return Poll::Pending;
         }
+
+        if ack.qos() == Qos::ExactlyOnce && self.session.store.slots().is_some() {
+            self.session.accept_ack(ack)?;
+
+            // Sent like the other responses, when its identifier is stored
+            let end = End::Response(self.traffic.responded + 1);
+            self.respond(Some(Response::PubRec(ack.pkid())))?;
+
+            return Poll::Ready(Ok(Position {
+                epoch: self.status.epoch(),
+                end,
+            }));
+        }
+
+        if !self.has_room(MAX_RESPONSE_LEN) {
+            return Poll::Pending;
+        }
         let Some(grant) = encode::<PublishAck, _, _>(&mut self.tx, &ack)? else {
             return Poll::Pending;
         };
@@ -786,7 +1267,15 @@ where
     /// With [`ErrorKind::Closed`] if the connection was closed or replaced before it.
     pub fn poll_written(&self, position: Position) -> Poll<Result<(), Error>> {
         // First, since the connection could have been closed after it
-        if self.status.epoch() == position.epoch && self.traffic.flushed >= position.end {
+        let end = match position.end {
+            End::Bytes(end) => Some(end),
+            End::Response(count) => {
+                (self.traffic.responded >= count).then_some(self.traffic.responses_end)
+            }
+        };
+        if self.status.epoch() == position.epoch
+            && end.is_some_and(|end| self.traffic.flushed >= end)
+        {
             return Poll::Ready(Ok(()));
         }
         self.status.ensure_open(position.epoch)?;
@@ -813,6 +1302,31 @@ where
         };
 
         self.poll_written(position).map_ok(|()| res)
+    }
+
+    /// Sends a PUBLISH like [`ClientState::poll_publish_sent`], that could have to be stored before it.
+    ///
+    /// Then it returns the packet to write in the records, call [`ClientState::finish_publish`] after it. It's
+    /// [`None`] when the packet is sent.
+    ///
+    /// # Errors
+    ///
+    /// Like [`ClientState::poll_publish_sent`].
+    pub fn poll_publish_started<'a>(
+        &mut self,
+        added: &mut Option<Position>,
+        publish: &PublishBuilder<'a>,
+        unavailable: Unavailable,
+    ) -> Poll<Result<Option<ToStore<'a>>, Error>> {
+        if added.is_none() {
+            match ready!(self.start_publish(publish, unavailable))? {
+                Started::Added(position) => *added = Some(position),
+                Started::Store(to_store) => return Poll::Ready(Ok(Some(to_store))),
+            }
+        }
+
+        self.poll_publish_sent(added, publish, unavailable)
+            .map_ok(|()| None)
     }
 
     /// Sends a PUBLISH like [`ClientState::poll_sent`].
@@ -862,8 +1376,14 @@ where
     pub fn fill(&mut self, consumer: &mut Consumer<H>) -> Result<(), Error> {
         self.add_responses()?;
 
-        while self.traffic.resending {
-            let needed = self.traffic.resend_len;
+        // The space is reserved, so the buffer can't be replaced
+        while self.traffic.resending && !self.is_buffer_reserved() {
+            let operation = self.resend_operation();
+            let needed = match operation {
+                Some(Operation::Read(pkid)) => self.stored_len(pkid),
+                Some(_) => break,
+                None => self.traffic.resend_len,
+            };
 
             // Without reading the packet from the store again
             if !self.tx.fits(needed) {
@@ -881,6 +1401,11 @@ where
                         "to send again the packets stored",
                     ));
                 }
+            }
+
+            if operation.is_some() {
+                // There is space, it's added when it's read
+                break;
             }
 
             let Self {
@@ -926,7 +1451,10 @@ where
             return Ok(());
         }
 
-        while let Some(response) = self.traffic.responses.front() {
+        while let Some(response) = self.traffic.responses.front()
+            && self.response_operation().is_none()
+            && self.has_room(MAX_RESPONSE_LEN)
+        {
             let Some(grant) = encode::<Response, _, _>(&mut self.tx, &response)? else {
                 return Ok(());
             };
@@ -934,9 +1462,13 @@ where
             debug!("sending response {:?}", response);
             self.traffic.commit(grant);
             self.traffic.responses.pop_front();
+            self.traffic.response_stored = false;
+            self.traffic.responded += 1;
+            self.traffic.responses_end = self.traffic.end;
         }
 
         if self.traffic.ping
+            && self.has_room(PINGREQ_LEN)
             && let Some(grant) = encode::<PingReq, _, _>(&mut self.tx, &())?
         {
             debug!("sending PINGREQ");
@@ -1029,6 +1561,9 @@ where
     /// If there is no connection, the last PUBLISH was not acknowledged, or the store failed.
     pub fn start_recv(&mut self) -> Result<(), Error> {
         self.ensure_valid()?;
+        if let Some(err) = self.store_error.take() {
+            return Err(err);
+        }
         self.state().ensure_connected()?;
 
         let released = self.session.start_recv()?;
@@ -1177,11 +1712,18 @@ where
     ) -> Result<Position, Error> {
         self.ensure_valid()?;
         let status = self.status.start()?;
+        if self.is_busy() {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "an operation of the store is in progress",
+            ));
+        }
 
         self.session.reset()?;
         self.pkid_released();
 
         self.traffic = Traffic::new();
+        self.store_error = None;
         self.tx.reset(consumer);
         if self.tx.capacity() != self.capacity {
             self.tx.resize(consumer, self.capacity);
@@ -2176,5 +2718,633 @@ mod tests {
         assert_eq!(error(client.publish(&qos0)), ErrorKind::Invalid);
         // It can still be closed
         assert!(client.state.close());
+    }
+
+    /// The I/O of the store is done by the test.
+    mod async_store {
+        use alloc::collections::{BTreeMap, BTreeSet};
+        use alloc::string::String;
+
+        use mcutt_store::StoredPublish;
+        use mcutt_store::asynchronous::Index;
+        use mcutt_store::table::HeapTable;
+        use pretty_assertions::assert_eq;
+
+        use super::*;
+
+        const PUBACK: u8 = 0x40;
+        const PUBREC: u8 = 0x50;
+        const PUBREL: u8 = 0x62;
+        const PUBCOMP: u8 = 0x70;
+        const PINGREQ: u8 = 0xC0;
+
+        type AsyncClient = super::Client<Index<HeapTable>>;
+
+        fn failed() -> Error {
+            Error::new(ErrorKind::Store, "test")
+        }
+
+        /// Content of the store.
+        #[derive(Debug, Default, PartialEq, Eq)]
+        struct Records {
+            /// It's [`None`] for a PUBREL.
+            packets: BTreeMap<u16, Option<StoredPublish>>,
+            received: BTreeSet<u16>,
+            session: Option<String>,
+            reads: usize,
+        }
+
+        struct Test {
+            client: AsyncClient,
+            records: Records,
+        }
+
+        impl Test {
+            fn new(options: Options) -> Self {
+                let mut test = Self {
+                    client: AsyncClient::with_store(Index::default(), options),
+                    records: Records::default(),
+                };
+                test.connect(false);
+
+                test
+            }
+
+            fn start_connect(&mut self) -> u64 {
+                let position = self
+                    .client
+                    .state
+                    .start_connect(&connect(), &mut self.client.consumer)
+                    .unwrap();
+                self.client.flush();
+
+                position.epoch()
+            }
+
+            fn connect(&mut self, session_present: bool) {
+                let epoch = self.start_connect();
+                let connack = connack(session_present);
+                let state = &mut self.client.state;
+
+                if state.start_reset(&connect(), &connack).unwrap() {
+                    assert!(state.next_operation().is_none());
+                    self.records = Records {
+                        session: Some("client".into()),
+                        ..Records::default()
+                    };
+                    state.finish_reset(Ok(())).unwrap();
+                }
+                state
+                    .finish_connect(epoch, &connect(), &connack, secs(0))
+                    .unwrap();
+                self.client.sent.clear();
+            }
+
+            fn start<'a>(
+                &mut self,
+                publish: &PublishBuilder<'a>,
+            ) -> Poll<Result<Started<'a>, Error>> {
+                self.client.state.start_publish(publish, Unavailable::Wait)
+            }
+
+            /// Starts to store a PUBLISH.
+            fn store(&mut self, publish: &PublishBuilder<'_>) {
+                let started = ready(self.start(publish));
+                assert!(
+                    matches!(started, Started::Store(stored) if Some(stored.pkid) == publish.pkid())
+                );
+            }
+
+            fn stored(&mut self, publish: &PublishBuilder<'_>) -> Option<Position> {
+                let stored = PublishRef::new(publish).unwrap();
+                self.records
+                    .packets
+                    .insert(publish.pkid().unwrap().get(), Some(stored.into()));
+
+                self.client.state.finish_publish(stored, Ok(())).unwrap()
+            }
+
+            fn publish(&mut self, publish: &PublishBuilder<'_>) {
+                self.store(publish);
+                assert!(self.stored(publish).is_some());
+            }
+
+            fn next(&mut self) -> Option<Operation> {
+                self.client.state.next_operation()
+            }
+
+            /// Finishes an operation, changing the records.
+            fn finish(&mut self, operation: Operation) {
+                let Self { client, records } = self;
+
+                match operation {
+                    Operation::Read(pkid) => {
+                        records.reads += 1;
+                        let publish = records.packets[&pkid.get()].as_ref().unwrap();
+                        let publish = publish.as_publish_ref();
+                        client.state.add_read(pkid, publish).unwrap();
+                    }
+                    Operation::WritePubRel { pkid, .. } => {
+                        records.packets.insert(pkid.get(), None);
+                    }
+                    Operation::Remove(pkid) => {
+                        records.packets.remove(&pkid.get());
+                    }
+                    Operation::InsertReceived(pkid) => {
+                        records.received.insert(pkid.get());
+                    }
+                    Operation::RemoveReceived(pkid) => {
+                        records.received.remove(&pkid.get());
+                    }
+                }
+                assert!(!client.state.finish_operation(operation, Ok(())));
+            }
+
+            /// Does all the operations and writes everything.
+            fn settle(&mut self) {
+                loop {
+                    self.client.flush();
+                    let Some(operation) = self.next() else {
+                        break;
+                    };
+                    self.finish(operation);
+                }
+                assert!(!self.client.state.has_output());
+            }
+
+            fn sent(&mut self) -> Vec<(u8, Vec<u8>)> {
+                self.client.flush();
+
+                self.client.take_sent()
+            }
+
+            /// The keep alive needs a PINGREQ, since nothing is sent between two ticks.
+            fn ping(&mut self) {
+                for tick in 1..=2 {
+                    self.client
+                        .state
+                        .tick(secs(tick * u64::from(KEEP_ALIVE)))
+                        .unwrap();
+                }
+            }
+
+            /// The application handles the last packet.
+            fn handled(&mut self) {
+                self.client.state.start_recv().unwrap();
+            }
+
+            fn receive_qos2(&mut self, id: u8) -> PublishAck {
+                self.handled();
+                let bytes = [0x34, 6, 0, 1, b't', 0, id, b'm'];
+                let packet = Packet::consume(&bytes).unwrap();
+                assert!(self.client.state.handle(&packet).unwrap());
+                let Packet::Publish(publish) = packet else {
+                    panic!("not a PUBLISH");
+                };
+
+                publish.ack().unwrap()
+            }
+        }
+
+        fn pubrel(pkid: NonZero<u16>) -> (u8, Vec<u8>) {
+            (PUBREL, pkid.get().to_be_bytes().to_vec())
+        }
+
+        #[test]
+        fn publish_len_is_the_one_of_the_packet() {
+            let id = NonZero::<u16>::MIN;
+
+            // Around each length of the header
+            for len in [
+                0, 1, 122, 123, 124, 16_378, 16_379, 16_380, 2_097_146, 2_097_147, 2_097_148,
+            ] {
+                let payload = alloc::vec![0; len];
+                let packet = qos1(id, &payload);
+                let message_len = u32::try_from(len + 1).unwrap();
+
+                assert_eq!(
+                    publish_len(message_len),
+                    packet_len::<Publish, _>(&packet).unwrap(),
+                    "{len}"
+                );
+            }
+        }
+
+        #[test]
+        fn publish_is_sent_after_it_is_stored() {
+            let mut test = Test::new(Options::new());
+            let [first, second] = [(); 2].map(|()| test.client.reserve());
+            let publish = qos1(first, b"a");
+
+            test.store(&publish);
+            assert_eq!(test.sent(), []);
+            assert_eq!(test.client.entry(first), Some(EntryState::Reserved));
+
+            // One at a time, and the other packets can't be before it
+            assert!(test.start(&qos1(second, b"b")).is_pending());
+            assert!(test.start(&PublishBuilder::new("t", b"0")).is_pending());
+            assert_eq!(test.next(), None);
+            // The identifiers are always available
+            let third = test.client.reserve();
+            test.client.state.release_pkid(third).unwrap();
+            let err = test.client.state.release_pkid(first).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Invalid);
+
+            test.client.state.take_changed();
+            let position = test.stored(&publish).unwrap();
+            assert!(test.client.state.take_changed());
+            assert_eq!(test.client.entry(first), Some(EntryState::PubAck));
+            assert_eq!(test.sent(), [(0x32, b"a".to_vec())]);
+            ready(test.client.state.poll_written(position));
+
+            test.publish(&qos1(second, b"b"));
+            assert_eq!(test.sent(), [(0x32, b"b".to_vec())]);
+        }
+
+        /// The space is reserved, but a PINGREQ and the responses don't wait if they also fit.
+        #[test]
+        fn other_packets_while_storing() {
+            let mut test = Test::new(Options::new());
+            let pkid = test.client.reserve();
+            let ack = test.receive_qos2(7);
+            added(test.client.state.poll_ack(ack));
+            test.settle();
+            test.client.take_sent();
+
+            let publish = qos1(pkid, b"a");
+            test.store(&publish);
+            // The interval is less than the keep alive
+            test.ping();
+            assert_eq!(test.sent(), [(PINGREQ, Vec::new())]);
+            // PUBCOMP, its operation is after this one
+            assert!(test.client.receive(PUBREL, NonZero::new(7).unwrap()));
+            assert!(!test.client.state.has_output());
+
+            test.stored(&publish);
+            assert_eq!(test.sent(), [(0x32, b"a".to_vec())]);
+            test.settle();
+            assert_eq!(test.client.take_sent(), [(PUBCOMP, [0, 7].to_vec())]);
+            assert!(test.records.received.is_empty());
+        }
+
+        #[test]
+        fn biggest_publish_keeps_its_space() {
+            let mut test = Test::new(small());
+            let pkid = test.client.reserve();
+            // As big as the maximum, in a buffer for two of them
+            let publish = qos1(pkid, b"1234567890123");
+            for _ in 0..2 {
+                added(
+                    test.client
+                        .state
+                        .poll_publish(&PublishBuilder::new("t", b"12345"), Unavailable::Wait),
+                );
+            }
+
+            test.store(&publish);
+            test.ping();
+            assert!(test.client.state.traffic.ping);
+
+            assert!(test.stored(&publish).is_some());
+            let headers: Vec<_> = test.sent().iter().map(|(header, _)| *header).collect();
+            assert_eq!(headers, [0x30, 0x30, 0x32, PINGREQ]);
+            assert!(!test.client.state.has_output());
+        }
+
+        #[test]
+        fn failed_publish_is_not_sent() {
+            let mut test = Test::new(Options::new().max_inflight(NonZero::<u16>::MIN));
+            let pkid = test.client.reserve();
+            let publish = qos1(pkid, b"a");
+            let stored = PublishRef::new(&publish).unwrap();
+
+            for kind in [ErrorKind::Store, ErrorKind::PacketTooBig] {
+                test.store(&publish);
+                let res = Err(Error::new(kind, "test"));
+                let err = test.client.state.finish_publish(stored, res).unwrap_err();
+                assert_eq!(err.kind(), kind);
+                assert_eq!(test.sent(), []);
+                assert_eq!(test.client.entry(pkid), Some(EntryState::Reserved));
+            }
+
+            // It can be tried again, and it's still connected
+            test.publish(&publish);
+            assert_eq!(test.sent(), [(0x32, b"a".to_vec())]);
+        }
+
+        #[test]
+        fn cancelled_publish_is_removed() {
+            let mut test = Test::new(Options::new().max_inflight(NonZero::<u16>::MIN));
+            let pkid = test.client.reserve();
+            let publish = qos2(pkid, b"a");
+
+            test.store(&publish);
+            // It could have been written
+            let written = PublishRef::new(&publish).unwrap().into();
+            test.records.packets.insert(pkid.get(), Some(written));
+            test.client.state.cancel_operation();
+            assert_eq!(test.next(), None);
+
+            // Replaced by the next one
+            test.publish(&publish);
+            assert_eq!(test.sent().len(), 1);
+            test.client.receive(PUBREC, pkid);
+            test.client.receive(PUBCOMP, pkid);
+            test.handled();
+            test.settle();
+            assert!(test.records.packets.is_empty());
+
+            // Or removed with the identifier
+            let pkid = test.client.reserve();
+            test.store(&qos1(pkid, b"b"));
+            test.client.state.cancel_operation();
+            test.client.state.release_pkid(pkid).unwrap();
+            assert_eq!(test.next(), Some(Operation::Remove(pkid)));
+        }
+
+        #[test]
+        fn acknowledged_packets_are_removed() {
+            let mut test = Test::new(Options::new());
+            let pkid = test.client.reserve();
+            test.publish(&qos1(pkid, b"a"));
+            test.client.receive(PUBACK, pkid);
+            assert_eq!(test.next(), None);
+
+            // Free before it's removed
+            test.handled();
+            assert_eq!(test.client.reserve(), pkid);
+            assert_eq!(test.next(), None);
+            test.publish(&qos1(pkid, b"b"));
+            assert_eq!(test.records.packets.len(), 1);
+            assert_eq!(test.client.entry(pkid), Some(EntryState::PubAck));
+
+            test.client.receive(PUBACK, pkid);
+            test.handled();
+            let operation = test.next().unwrap();
+            assert_eq!(operation, Operation::Remove(pkid));
+            // Reserved again while it's removed
+            assert_eq!(test.client.reserve(), pkid);
+            assert!(test.start(&qos1(pkid, b"c")).is_pending());
+            test.finish(operation);
+            test.publish(&qos1(pkid, b"c"));
+            assert_eq!(test.next(), None);
+            assert_eq!(test.records.packets.len(), 1);
+        }
+
+        #[test]
+        fn pubrel_is_sent_after_it_is_stored() {
+            let mut test = Test::new(Options::new());
+            let pkid = test.client.reserve();
+            test.publish(&qos2(pkid, b"a"));
+            test.sent();
+            test.client.receive(PUBREC, pkid);
+            assert_eq!(test.next(), None);
+
+            test.handled();
+            assert!(!test.client.state.has_output());
+            assert_eq!(test.sent(), []);
+
+            // Done again if it's cancelled
+            let operation = test.next().unwrap();
+            assert!(matches!(operation, Operation::WritePubRel { pkid: id, .. } if id == pkid));
+            assert_eq!(test.next(), None);
+            test.client.state.cancel_operation();
+            assert_eq!(test.sent(), []);
+
+            assert_eq!(test.next(), Some(operation));
+            test.finish(operation);
+            assert_eq!(test.sent(), [pubrel(pkid)]);
+            assert_eq!(test.records.packets[&pkid.get()], None);
+            // A repeated PUBREC doesn't store it again
+            test.client.receive(PUBREC, pkid);
+            assert_eq!(test.next(), None);
+            assert_eq!(test.sent(), [pubrel(pkid)]);
+        }
+
+        #[test]
+        fn ack_is_sent_after_the_identifier_is_stored() {
+            let mut test = Test::new(Options::new());
+            let ack = test.receive_qos2(7);
+            assert_eq!(test.next(), None);
+
+            let position = ready(test.client.state.poll_ack(ack));
+            // The next packet can be received in the meantime
+            test.handled();
+            assert_eq!(test.sent(), []);
+            assert!(test.client.state.poll_written(position).is_pending());
+
+            let operation = test.next().unwrap();
+            assert_eq!(operation, Operation::InsertReceived(ack.pkid()));
+            test.finish(operation);
+            assert!(test.client.state.poll_written(position).is_pending());
+            assert_eq!(test.sent(), [(PUBREC, [0, 7].to_vec())]);
+            ready(test.client.state.poll_written(position));
+
+            // One with QoS 1 is not stored
+            let bytes = [0x32, 6, 0, 1, b't', 0, 8, b'm'];
+            let packet = Packet::consume(&bytes).unwrap();
+            assert!(test.client.state.handle(&packet).unwrap());
+            added(
+                test.client
+                    .state
+                    .poll_ack(PublishAck::PubAck(NonZero::new(8).unwrap())),
+            );
+            assert_eq!(test.next(), None);
+            assert_eq!(test.sent(), [(PUBACK, [0, 8].to_vec())]);
+        }
+
+        #[test]
+        fn failed_operation_loses_the_connection() {
+            let mut test = Test::new(Options::new());
+            let pkid = test.client.reserve();
+            test.publish(&qos2(pkid, b"a"));
+            test.client.receive(PUBREC, pkid);
+            test.handled();
+
+            let operation = test.next().unwrap();
+            assert!(test.client.state.finish_operation(operation, Err(failed())));
+            assert_eq!(test.client.state.state(), State::Lost);
+            assert_eq!(test.next(), None);
+            // The reason is returned only once
+            let err = test.client.state.start_recv().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Store);
+            let err = test.client.state.start_recv().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Closed);
+
+            // Done on the next connection, still before the PUBREL
+            test.connect(true);
+            test.client.take_sent();
+            assert_eq!(test.sent(), []);
+            test.settle();
+            assert_eq!(test.client.take_sent(), [pubrel(pkid)]);
+            assert_eq!(test.records.packets[&pkid.get()], None);
+        }
+
+        #[test]
+        fn connection_lost_while_storing() {
+            let mut test = Test::new(Options::new());
+            let pkid = test.client.reserve();
+            let publish = qos1(pkid, b"a");
+            test.store(&publish);
+            test.client.lose();
+
+            // The operation uses the records
+            let Client {
+                state, consumer, ..
+            } = &mut test.client;
+            assert!(state.is_busy());
+            state.start_connect(&connect(), consumer).unwrap_err();
+
+            assert_eq!(test.stored(&publish), None);
+            test.connect(true);
+            test.settle();
+            assert_eq!(test.client.take_sent(), [(0x3A, b"a".to_vec())]);
+            assert_eq!(test.client.state.in_flight, 1);
+
+            // The same for the ones received
+            let ack = test.receive_qos2(7);
+            let position = ready(test.client.state.poll_ack(ack));
+            let operation = test.next().unwrap();
+            test.client.lose();
+            test.finish(operation);
+            assert_eq!(
+                error(test.client.state.poll_written(position)),
+                ErrorKind::Closed
+            );
+            test.connect(true);
+            test.settle();
+            test.client.take_sent();
+            // Sent again by the Server, that didn't receive the PUBREC
+            let bytes = [0x3C, 6, 0, 1, b't', 0, 7, b'm'];
+            test.handled();
+            let packet = Packet::consume(&bytes).unwrap();
+            assert!(!test.client.state.handle(&packet).unwrap());
+            test.settle();
+            assert_eq!(test.client.take_sent(), [(PUBREC, [0, 7].to_vec())]);
+        }
+
+        #[test]
+        fn packets_are_read_once_to_send_them_again() {
+            let mut test = Test::new(small());
+            let mut pkids = Vec::new();
+            for _ in 0..5 {
+                let pkid = test.client.reserve();
+                test.publish(&qos1(pkid, b"1234567890"));
+                test.client.flush();
+                pkids.push(pkid);
+            }
+            let released = test.client.reserve();
+            test.publish(&qos2(released, b"b"));
+            test.client.flush();
+            test.client.receive(PUBREC, released);
+            test.handled();
+            test.settle();
+            assert_eq!(test.records.reads, 0);
+
+            test.client.lose();
+            test.connect(true);
+            test.settle();
+
+            let sent = test.client.take_sent();
+            assert_eq!(sent[0], pubrel(released));
+            assert_eq!(sent.len(), 6);
+            assert!(
+                sent[1..]
+                    .iter()
+                    .all(|packet| *packet == (0x3A, b"1234567890".to_vec()))
+            );
+            assert_eq!(test.records.reads, 5);
+
+            // Then the new ones
+            let pkid = test.client.reserve();
+            test.publish(&qos1(pkid, b"c"));
+            assert_eq!(test.sent(), [(0x32, b"c".to_vec())]);
+        }
+
+        #[test]
+        fn packet_stored_bigger_than_the_buffer() {
+            let mut test = Test::new(Options::new());
+            let pkid = test.client.reserve();
+            let payload = [b'a'; 100];
+            test.publish(&qos1(pkid, &payload));
+
+            let mut test = Test {
+                client: AsyncClient::with_store(test.client.state.into_store(), small()),
+                records: test.records,
+            };
+            test.connect(true);
+            test.settle();
+            assert_eq!(test.client.take_sent(), [(0x3A, payload.to_vec())]);
+        }
+
+        #[test]
+        fn failed_read_loses_the_connection() {
+            let mut test = Test::new(Options::new());
+            let pkid = test.client.reserve();
+            test.publish(&qos1(pkid, b"a"));
+            test.client.lose();
+            test.connect(true);
+
+            let operation = test.next().unwrap();
+            assert_eq!(operation, Operation::Read(pkid));
+            assert!(test.client.state.finish_operation(operation, Err(failed())));
+            assert_eq!(test.client.state.state(), State::Lost);
+
+            // Lost while reading
+            test.connect(true);
+            let operation = test.next().unwrap();
+            test.client.lose();
+            test.finish(operation);
+            test.connect(true);
+            test.settle();
+            assert_eq!(test.client.take_sent(), [(0x3A, b"a".to_vec())]);
+        }
+
+        #[test]
+        fn failed_reset_is_done_again() {
+            let mut test = Test::new(Options::new());
+            let pkid = test.client.reserve();
+            test.publish(&qos1(pkid, b"a"));
+            test.client.lose();
+
+            // The session was lost by the Server
+            test.start_connect();
+            let state = &mut test.client.state;
+            assert!(state.start_reset(&connect(), &connack(false)).unwrap());
+            let err = state.finish_reset(Err(failed())).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Store);
+            test.client.lose();
+
+            // It's not resumed anymore, since some packets could be already removed
+            test.connect(true);
+            test.settle();
+            assert_eq!(test.client.take_sent(), []);
+            assert!(test.records.packets.is_empty());
+            assert_eq!(test.client.entry(pkid), None);
+        }
+
+        #[test]
+        fn changes_left_in_the_index() {
+            let mut test = Test::new(Options::new());
+            let [removed, released, sent] = [(); 3].map(|()| test.client.reserve());
+            test.publish(&qos1(removed, b"a"));
+            test.publish(&qos2(released, b"b"));
+            test.publish(&qos1(sent, b"c"));
+            test.client.receive(PUBACK, removed);
+            test.client.receive(PUBREC, released);
+
+            // The last one is handled here
+            let mut index = test.client.state.into_store();
+            let mut changes = Vec::new();
+            while let Some(change) = records::next_change(&index).unwrap() {
+                records::finish_change(&mut index, change);
+                changes.push(change);
+            }
+            assert!(matches!(
+                changes[..],
+                [Operation::Remove(first), Operation::WritePubRel { pkid: second, .. }]
+                    if first == removed && second == released
+            ));
+        }
     }
 }

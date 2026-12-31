@@ -8,7 +8,7 @@ use mcutt_core::bytes::Error;
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::connect::KeepAlive;
 use mcutt_session::{ConnectSettings, NeedsStore, NeedsTls, Options, TlsChosen};
-use mcutt_store::Store;
+use mcutt_store::asynchronous::send::AsyncStore;
 
 use crate::Client;
 
@@ -180,15 +180,15 @@ impl<L> ClientBuilder<NeedsStore, L> {
     /// It can have the packets of a previous client. The PUBLISH and PUBREL packets not acknowledged are
     /// sent again after [`Client::connect`], with the same identifiers and before any other packet
     /// [MQTT-4.4.0-1]. Their acknowledgements are
-    /// returned by [`Receiver::recv`](crate::Receiver::recv). Use [`Store::unacked`] and
-    /// [`Store::get`] before this call to know which ones they are, for example after the application
+    /// returned by [`Receiver::recv`](crate::Receiver::recv). Use [`Store::unacked`](mcutt_store::Store::unacked) and
+    /// [`Store::get`](mcutt_store::Store::get) before this call to know which ones they are, for example after the application
     /// restarts. To replace a connection that was lost, [`Client::connect`] is enough.
     ///
     /// The packets are discarded when connecting with a clean session, if the previous connection had
     /// one [MQTT-3.1.2-6], or if the Server [lost the session](mcutt_store#lost-session). The client id must be the same of the previous client.
     pub fn store<T>(self, store: T) -> ClientBuilder<T, L>
     where
-        T: Store,
+        T: AsyncStore,
     {
         ClientBuilder {
             config: self.config,
@@ -251,7 +251,7 @@ impl<T> ClientBuilder<T, NeedsTls> {
 
 impl<T> ClientBuilder<T, TlsChosen>
 where
-    T: Store,
+    T: AsyncStore,
 {
     /// Creates the client, without connecting it.
     ///
@@ -262,7 +262,7 @@ where
     /// packet. Also if the store failed, or has the session of another client id.
     ///
     /// The store is dropped on error, so the packets of a [`MemoryStore`](mcutt_store::MemoryStore) are lost. Use
-    /// [`Store::session`] to check the client id before this call.
+    /// [`Store::session`](mcutt_store::Store::session) to check the client id before this call.
     pub fn build(self) -> Result<Client<T>, Error> {
         Client::create(self.config, self.tls, self.options, self.store)
     }

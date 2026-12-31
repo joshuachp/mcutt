@@ -5,6 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use mcutt_embedded::embedded_storage::nor_flash::{
     ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash,
 };
+use mcutt_embedded::embedded_storage_async::nor_flash::{
+    NorFlash as AsyncNorFlash, ReadNorFlash as AsyncReadNorFlash,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoPower;
@@ -15,7 +18,7 @@ impl NorFlashError for NoPower {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Inner {
     data: Vec<u8>,
     /// For each word, if it was written after the last erase.
@@ -25,6 +28,8 @@ struct Inner {
     words: usize,
     erases: usize,
     reads: usize,
+    /// How many times the async operations are pending, before each read and each word written.
+    pending: usize,
 }
 
 /// Flash with words and pages of these sizes, that checks how it's used.
@@ -42,11 +47,30 @@ impl<const WORD: usize, const PAGE: usize> MockFlash<WORD, PAGE> {
             words: 0,
             erases: 0,
             reads: 0,
+            pending: 0,
         })))
+    }
+
+    /// Returns another flash with the same content.
+    pub fn copy(&self) -> Self {
+        Self(Arc::new(Mutex::new(self.lock().clone())))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap()
+    }
+
+    /// The async operations are pending for some polls, instead of being always ready.
+    pub fn set_pending(&self, polls: usize) {
+        self.lock().pending = polls;
+    }
+
+    async fn wait(&self) {
+        let polls = self.lock().pending;
+
+        for _ in 0..polls {
+            mcutt_embedded::embassy_futures::yield_now().await;
+        }
     }
 
     /// The power is lost after some words are written, all the next operations fail.
@@ -172,6 +196,42 @@ impl<const WORD: usize, const PAGE: usize> NorFlash for MockFlash<WORD, PAGE> {
             inner.written[start / WORD] = true;
             inner.data[start..][..WORD].copy_from_slice(word);
             inner.words += 1;
+        }
+
+        Ok(())
+    }
+}
+
+/// If it's dropped, only some of the words are written.
+impl<const WORD: usize, const PAGE: usize> AsyncReadNorFlash for MockFlash<WORD, PAGE> {
+    const READ_SIZE: usize = WORD;
+
+    async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), NoPower> {
+        self.wait().await;
+
+        ReadNorFlash::read(self, offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        ReadNorFlash::capacity(self)
+    }
+}
+
+impl<const WORD: usize, const PAGE: usize> AsyncNorFlash for MockFlash<WORD, PAGE> {
+    const WRITE_SIZE: usize = WORD;
+    const ERASE_SIZE: usize = PAGE;
+
+    async fn erase(&mut self, from: u32, to: u32) -> Result<(), NoPower> {
+        self.wait().await;
+
+        NorFlash::erase(self, from, to)
+    }
+
+    async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NoPower> {
+        for (idx, word) in bytes.chunks(WORD).enumerate() {
+            self.wait().await;
+
+            NorFlash::write(self, offset + u32::try_from(idx * WORD).unwrap(), word)?;
         }
 
         Ok(())
