@@ -40,16 +40,25 @@
 //!
 //! [design]: https://ferrous-systems.com/blog/lock-free-ring-buffer/
 
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[cfg(feature = "alloc")]
 use alloc::boxed::Box;
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Debug};
 use core::ops::Range;
-use core::sync::atomic::{AtomicUsize, Ordering};
+
+use portable_atomic::{AtomicUsize, Ordering};
 
 use crate::bytes::{Error, SliceWriter, WriteBytes};
+
+#[cfg(feature = "alloc")]
+cfg_select! {
+    target_has_atomic = "ptr" => {
+        use alloc::sync::Arc;
+    }
+    _ => {
+        use portable_atomic_util::Arc;
+    }
+}
 
 mod sealed {
     use core::cell::UnsafeCell;
@@ -76,7 +85,8 @@ use self::sealed::{Reference, Storage};
 
 /// Reference to the [`BipBuffer`] owned by each end, it can't be implemented by other types.
 ///
-/// It's `&ArrayBuffer`, or `Arc<HeapBuffer>` with the `alloc` feature.
+/// It's `&ArrayBuffer`, or `Arc<HeapBuffer>` with the `alloc` feature. The `Arc` is the one of
+/// [portable-atomic-util](https://docs.rs/portable-atomic-util) on the targets where `alloc` doesn't have it.
 pub trait Handle: Reference {}
 
 impl<H> Handle for H where H: Reference {}
@@ -91,10 +101,10 @@ impl<const N: usize> Storage for Array<N> {
 }
 
 /// Bytes of a [`HeapBuffer`].
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[cfg(feature = "alloc")]
 pub struct Heap(Box<[UnsafeCell<u8>]>);
 
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[cfg(feature = "alloc")]
 impl Storage for Heap {
     fn cells(&self) -> &[UnsafeCell<u8>] {
         &self.0
@@ -105,7 +115,7 @@ impl Storage for Heap {
 pub type ArrayBuffer<const N: usize> = BipBuffer<Array<N>>;
 
 /// [`BipBuffer`] with a size chosen when it's created.
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[cfg(feature = "alloc")]
 pub type HeapBuffer = BipBuffer<Heap>;
 
 /// Circular buffer where every packet is contiguous, see the [module](self).
@@ -147,7 +157,7 @@ impl<const N: usize> Default for ArrayBuffer<N> {
     }
 }
 
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[cfg(feature = "alloc")]
 impl HeapBuffer {
     /// Allocates an empty buffer.
     #[must_use]
@@ -253,7 +263,7 @@ where
     }
 }
 
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[cfg(feature = "alloc")]
 impl Reference for Arc<HeapBuffer> {
     type Storage = Heap;
 
@@ -461,7 +471,7 @@ impl<const N: usize> Debug for Array<N> {
     }
 }
 
-#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[cfg(feature = "alloc")]
 impl Debug for Heap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Heap").finish_non_exhaustive()

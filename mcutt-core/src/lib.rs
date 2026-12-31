@@ -12,7 +12,9 @@
 //!
 //! - `std` _(default)_: Enables the I/O errors, and writing the packets to any `std::io::Write`. It also
 //!   enables `alloc`.
-//! - `alloc`: Enables the types that need an allocator.
+//! - `alloc`: Enables the types that need an allocator. On the targets without the atomic compare and swap,
+//!   the application must also enable the `critical-section` or the `unsafe-assume-single-core` feature of
+//!   [portable-atomic](https://docs.rs/portable-atomic).
 //! - `tracing`: Used by the other crates to log with [tracing](https://docs.rs/tracing), that needs an
 //!   allocator.
 //! - `log`: Used by the other crates to log with [log](https://docs.rs/log).
