@@ -66,7 +66,7 @@ impl Encode<NonZero<u16>> for PacketId {
         Ok(size_of::<Self>())
     }
 
-    fn write_sync<W>(writer: &mut W, value: &NonZero<u16>) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &NonZero<u16>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {

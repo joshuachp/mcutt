@@ -146,7 +146,7 @@ where
         })
     }
 
-    fn write_sync<W>(writer: &mut W, value: &UnsubscribeBuilder<T>) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &UnsubscribeBuilder<T>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
@@ -156,13 +156,13 @@ where
 
         let mut written = FixedHeaderBuilder::new(ControlPacketType::Unsubscribe)
             .remaining_length(rem_len)?
-            .write_sync(writer)?;
+            .write(writer)?;
 
-        written += PacketId::write_sync(writer, &value.pkid)?;
+        written += PacketId::write(writer, &value.pkid)?;
 
         value.filters.into_iter().try_fold(written, |acc, filter| {
             // Already validated
-            Buff::write_sync(writer, filter.borrow().as_bytes()).map(|written| acc + written)
+            Buff::write(writer, filter.borrow().as_bytes()).map(|written| acc + written)
         })
     }
 }
@@ -215,7 +215,7 @@ mod tests {
 
         let mut buf = Vec::new();
 
-        let written = Unsubscribe::write_sync(&mut buf, &packet).unwrap();
+        let written = Unsubscribe::write(&mut buf, &packet).unwrap();
         assert_eq!(written, buf.len());
 
         let res = Unsubscribe::consume(&buf).unwrap();
@@ -236,7 +236,7 @@ mod tests {
 
         let mut buf = Vec::new();
 
-        let err = Unsubscribe::write_sync(&mut buf, &packet).unwrap_err();
+        let err = Unsubscribe::write(&mut buf, &packet).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::Invalid);
         assert!(buf.is_empty());

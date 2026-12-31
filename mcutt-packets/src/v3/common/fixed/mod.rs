@@ -209,7 +209,7 @@ impl Encode<FixedHeaderBuilder> for FixedHeaderSlice {
         })
     }
 
-    fn write_sync<W>(writer: &mut W, value: &FixedHeaderBuilder) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &FixedHeaderBuilder) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
@@ -223,7 +223,7 @@ impl Encode<FixedHeaderBuilder> for FixedHeaderSlice {
             core::slice::from_ref(&type_and_flags),
             "writing fixed header type and flags",
         )?;
-        RemainingLengthSlice::write_sync(writer, &value.remaining_length)?;
+        RemainingLengthSlice::write(writer, &value.remaining_length)?;
 
         Ok(to_write)
     }
@@ -234,7 +234,7 @@ impl<const N: usize> Encode<FixedHeaderBuilder> for FixedHeaderArray<N> {
         Ok(size_of::<Self>())
     }
 
-    fn write_sync<W>(writer: &mut W, value: &FixedHeaderBuilder) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &FixedHeaderBuilder) -> Result<usize, Error>
     where
         W: WriteBytes,
     {

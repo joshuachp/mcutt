@@ -124,7 +124,7 @@ impl<'a> Encode<SubscribeBuilder<'a>> for Subscribe<'a> {
         })
     }
 
-    fn write_sync<W>(writer: &mut W, value: &SubscribeBuilder<'a>) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &SubscribeBuilder<'a>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
@@ -134,12 +134,12 @@ impl<'a> Encode<SubscribeBuilder<'a>> for Subscribe<'a> {
 
         let mut written = FixedHeaderBuilder::new(ControlPacketType::Subscribe)
             .remaining_length(rem_len)?
-            .write_sync(writer)?;
+            .write(writer)?;
 
-        written += PacketId::write_sync(writer, &value.pkid)?;
+        written += PacketId::write(writer, &value.pkid)?;
 
         value.filters.iter().try_fold(written, |acc, filter| {
-            TopicFilter::write_sync(writer, filter).map(|written| acc + written)
+            TopicFilter::write(writer, filter).map(|written| acc + written)
         })
     }
 }
@@ -207,7 +207,7 @@ mod tests {
 
         let mut buf = Vec::new();
 
-        let written = Subscribe::write_sync(&mut buf, &packet).unwrap();
+        let written = Subscribe::write(&mut buf, &packet).unwrap();
         assert_eq!(written, buf.len());
 
         let subscribe = Subscribe::consume(&buf).unwrap();
@@ -228,7 +228,7 @@ mod tests {
 
         let mut buf = Vec::new();
 
-        let err = Subscribe::write_sync(&mut buf, &packet).unwrap_err();
+        let err = Subscribe::write(&mut buf, &packet).unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::Invalid);
         assert!(buf.is_empty());

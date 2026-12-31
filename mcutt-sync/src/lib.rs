@@ -380,7 +380,7 @@ where
     P: Encode<V>,
     V: ?Sized,
 {
-    P::write_sync(&mut std::io::sink(), value).map(drop)
+    P::write(&mut std::io::sink(), value).map(drop)
 }
 
 /// The MQTT client, for both reading and writing.
@@ -849,7 +849,7 @@ impl<T> Shared<T> {
         // The fields of the packet are written one by one, each would be a different TLS record
         let mut writer = BufWriter::with_capacity(WRITE_BUFFER, writer);
 
-        let res = P::write_sync(&mut writer, value).and_then(|_| {
+        let res = P::write(&mut writer, value).and_then(|_| {
             writer
                 .flush()
                 .map_err(|error| Error::from_io(&error, "while flushing the writer"))

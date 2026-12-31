@@ -118,7 +118,7 @@ impl<const TX: usize> TxBuffer<TX> {
         }
 
         let mut writer = SliceWriter::new(&mut self.buf[self.len..]);
-        P::write_sync(&mut writer, value)?;
+        P::write(&mut writer, value)?;
         self.len += writer.written();
 
         Ok(())
@@ -351,7 +351,7 @@ impl<T: BoundedStore> State<T> {
     /// Returns whether the slot was taken.
     fn queue(&mut self, publish: &PublishBuilder<'_>, has_slot: bool) -> Result<bool, MqttError> {
         // An invalid one would make every connection fail
-        Publish::write_sync(&mut Sink, publish)?;
+        Publish::write(&mut Sink, publish)?;
 
         debug!("no connection, storing the PUBLISH");
 

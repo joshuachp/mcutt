@@ -192,7 +192,7 @@ where
     /// Writes the value into the buffer.
     ///
     /// It will return the number of bytes written.
-    fn write_sync<W>(writer: &mut W, value: &V) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &V) -> Result<usize, Error>
     where
         W: WriteBytes;
 }

@@ -102,7 +102,7 @@ impl Encode<Self> for ConnAck {
         Ok(core::mem::size_of::<Self>())
     }
 
-    fn write_sync<W>(writer: &mut W, value: &Self) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &Self) -> Result<usize, Error>
     where
         W: WriteBytes,
     {

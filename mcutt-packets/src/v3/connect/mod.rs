@@ -184,7 +184,7 @@ impl<'c> Encode<ConnectBuilder<'c>> for Connect<'c> {
         len.ok_or(Error::new(ErrorKind::Overflow, "CONNECT encode len"))
     }
 
-    fn write_sync<W>(writer: &mut W, value: &ConnectBuilder<'c>) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &ConnectBuilder<'c>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
@@ -197,7 +197,7 @@ impl<'c> Encode<ConnectBuilder<'c>> for Connect<'c> {
 
         let mut written = FixedHeaderBuilder::new(ControlPacketType::Connect)
             .remaining_length(rlen)?
-            .write_sync(writer)?;
+            .write(writer)?;
 
         let ConnectBuilder {
             client_id,
@@ -208,20 +208,20 @@ impl<'c> Encode<ConnectBuilder<'c>> for Connect<'c> {
             password,
         } = value;
 
-        written += ConnectHeader::write_sync(writer, value)?;
+        written += ConnectHeader::write(writer, value)?;
 
-        written += ClientId::write_sync(writer, client_id)?;
+        written += ClientId::write(writer, client_id)?;
 
         if let Some(will) = will {
-            written += WillMsg::write_sync(writer, will)?;
+            written += WillMsg::write(writer, will)?;
         }
 
         if let Some(username) = username {
-            written += MqttStr::write_sync(writer, username)?;
+            written += MqttStr::write(writer, username)?;
         }
 
         if let Some(password) = password {
-            written += Buff::write_sync(writer, password)?;
+            written += Buff::write(writer, password)?;
         }
 
         Ok(written)
@@ -324,7 +324,7 @@ impl<'a> Encode<ConnectBuilder<'a>> for ConnectHeader {
         Ok(size_of::<Self>())
     }
 
-    fn write_sync<W>(writer: &mut W, value: &ConnectBuilder<'a>) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &ConnectBuilder<'a>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
@@ -476,12 +476,12 @@ impl<'a> Encode<Will<'a>> for WillMsg<'a> {
         Ok(topic + message)
     }
 
-    fn write_sync<W>(buf: &mut W, value: &Will<'a>) -> Result<usize, Error>
+    fn write<W>(buf: &mut W, value: &Will<'a>) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
-        let topic = MqttStr::write_sync(buf, value.topic)?;
-        let msg = Buff::write_sync(buf, value.message)?;
+        let topic = MqttStr::write(buf, value.topic)?;
+        let msg = Buff::write(buf, value.message)?;
 
         Ok(topic + msg)
     }
@@ -564,13 +564,13 @@ impl<'c> Encode<str> for ClientId<'c> {
         MqttStr::encode_len(value)
     }
 
-    fn write_sync<W>(buf: &mut W, value: &str) -> Result<usize, Error>
+    fn write<W>(buf: &mut W, value: &str) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
         Self::validate_value(value)?;
 
-        MqttStr::write_sync(buf, value)
+        MqttStr::write(buf, value)
     }
 }
 
@@ -623,7 +623,7 @@ mod tests {
 
         let keepalive = KeepAlive::try_from(Duration::from_secs(10)).unwrap();
 
-        let written = Connect::write_sync(
+        let written = Connect::write(
             &mut buf,
             ConnectBuilder::create("client_id")
                 .unwrap()

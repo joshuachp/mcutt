@@ -79,7 +79,7 @@ impl Encode<[u8]> for Buff {
             .ok_or(Error::new(ErrorKind::Overflow, "buff len"))
     }
 
-    fn write_sync<W>(writer: &mut W, value: &[u8]) -> Result<usize, Error>
+    fn write<W>(writer: &mut W, value: &[u8]) -> Result<usize, Error>
     where
         W: WriteBytes,
     {
