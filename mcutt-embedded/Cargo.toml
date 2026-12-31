@@ -18,6 +18,8 @@ all-features = true
 embassy-net = ["dep:embassy-net"]
 # Enable the connector for TLS, over the one of embassy-net
 embedded-tls = ["embassy-net", "dep:embedded-tls"]
+# Enable the store on a NOR flash
+flash = ["dep:embedded-storage", "dep:embedded-storage-async", "dep:sequential-storage"]
 # Log with the log crate
 log = ["mcutt-core/log", "mcutt-session/log"]
 # Log with defmt, and implement its Format for the types
@@ -30,6 +32,7 @@ defmt = [
   "mcutt-packets/defmt",
   "mcutt-session/defmt",
   "mcutt-store/defmt",
+  "sequential-storage?/defmt",
 ]
 
 [dependencies]
@@ -39,12 +42,15 @@ embassy-net = { workspace = true, optional = true, features = ["dns", "medium-ip
 embassy-sync = { workspace = true }
 embassy-time = { workspace = true }
 embedded-io-async = { workspace = true }
+embedded-storage = { workspace = true, optional = true }
+embedded-storage-async = { workspace = true, optional = true }
 embedded-tls = { workspace = true, optional = true }
 heapless = { workspace = true }
 mcutt-core = { workspace = true, features = ["embedded-io-async"] }
 mcutt-packets = { workspace = true, features = ["mqtt_3_1_1"] }
 mcutt-session = { workspace = true, features = ["heapless"] }
 mcutt-store = { workspace = true, features = ["heapless"] }
+sequential-storage = { workspace = true, optional = true }
 
 [dev-dependencies]
 critical-section = { workspace = true, features = ["std"] }
@@ -52,6 +58,7 @@ embassy-net = { workspace = true, features = ["udp"] }
 embassy-time = { workspace = true, features = ["generic-queue-64", "std"] }
 embedded-io-async = { workspace = true, features = ["std"] }
 embedded-tls = { workspace = true, features = ["rustpki", "std"] }
+mcutt-store = { workspace = true, features = ["conformance"] }
 mcutt-test = { path = "../mcutt-test", features = ["tokio"] }
 pretty_assertions = { workspace = true }
 rand_core = { workspace = true, features = ["getrandom"] }
@@ -64,3 +71,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 [[test]]
 name = "connectors"
 required-features = ["embedded-tls"]
+
+[[test]]
+name = "flash"
+required-features = ["flash"]

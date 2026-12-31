@@ -236,7 +236,7 @@ async fn small_send_buffer() {
         qos: StoredQos::AtLeastOnce,
         retain: false,
     };
-    store.set(pkid, EntryRef::Queued(publish)).unwrap();
+    store.set(pkid, EntryRef::Publish(publish)).unwrap();
     let err = builder()
         .store(store)
         .build::<TestMutex, 32, 64>()

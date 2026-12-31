@@ -142,7 +142,7 @@ impl Handled {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[must_use]
 pub enum Resend<'a> {
-    /// PUBLISH, with the DUP flag if it was already sent.
+    /// PUBLISH, with the DUP flag.
     Publish(PublishBuilder<'a>),
     /// PUBREL for a PUBLISH with QoS 2.
     PubRel(Response),
@@ -170,7 +170,7 @@ pub type AllocSession<T> = Session<T, alloc::collections::VecDeque<NonZero<u16>>
 pub struct Resumed {
     /// The ones removed from the store, they are not in flight anymore.
     pub discarded: usize,
-    /// The ones still in flight, including the ones queued.
+    /// The ones still in flight.
     pub in_flight: usize,
 }
 
@@ -261,7 +261,7 @@ where
         Ok(())
     }
 
-    /// Returns how many PUBLISH are in flight, including the ones queued.
+    /// Returns how many PUBLISH are in flight.
     ///
     /// # Errors
     ///
@@ -284,8 +284,7 @@ where
     /// [`Session::commit_resend`], before any other one [MQTT-4.4.0-1].
     ///
     /// The SUBSCRIBE and UNSUBSCRIBE packets are never sent again. The identifiers reserved by the
-    /// application are always kept, and so are the PUBLISH [queued](EntryState::Queued): they were never
-    /// sent, so they are not part of the previous Session.
+    /// application are always kept.
     ///
     /// # Errors
     ///
@@ -314,12 +313,11 @@ where
 
         let mut discarded = 0;
         // Packets to send again, for each step
-        let (mut released, mut sent, mut queued) = (0, 0, 0);
+        let (mut released, mut sent) = (0, 0);
         self.store.retain(|state| {
             let count = match state {
                 EntryState::Reserved => return true,
                 EntryState::SubAck | EntryState::UnsubAck => return false,
-                EntryState::Queued => &mut queued,
                 _ if !resume => {
                     discarded += 1;
 
@@ -349,12 +347,10 @@ where
         self.push_resend(sent, |state| {
             matches!(state, EntryState::PubAck | EntryState::PubRec)
         })?;
-        // Always after the ones already sent, even if some of them were moved last when sent
-        self.push_resend(queued, |state| state == EntryState::Queued)?;
 
         Ok(Resumed {
             discarded,
-            in_flight: released + sent + queued,
+            in_flight: released + sent,
         })
     }
 
@@ -549,17 +545,10 @@ where
     {
         // Called only once, for the first packet that was not acknowledged
         let mut encode = Some(encode);
-        let mut queued = false;
 
         while let Some(pkid) = self.resend.front() {
             let grant = self.store.get(pkid, |entry| {
                 let packet = match entry {
-                    // Never sent before
-                    Some(EntryRef::Queued(publish)) => {
-                        queued = true;
-
-                        Resend::Publish(publish.builder(pkid, false))
-                    }
                     Some(EntryRef::Publish(publish)) => {
                         Resend::Publish(publish.builder(pkid, true))
                     }
@@ -573,11 +562,6 @@ where
 
             match grant.transpose()? {
                 Some(Some(grant)) => {
-                    if queued {
-                        // Before sending it, so it's never sent again without the DUP flag
-                        self.store.mark_sent(pkid)?;
-                    }
-
                     grant.commit();
                     self.resend.pop_front();
 
@@ -789,8 +773,6 @@ mod tests {
         fn unsubscribe(&mut self) -> Result<NonZero<u16>, Error>;
         fn ack(&mut self, ack: PublishAck) -> Result<(), Error>;
         fn resend(&mut self, packet: impl FnMut(Resend<'_>)) -> Result<bool, Error>;
-        /// Stores a PUBLISH that was never sent, like the previous versions.
-        fn queue(&mut self, publish: &PublishBuilder<'_>);
     }
 
     impl Send for AllocSession<MemoryStore> {
@@ -833,14 +815,6 @@ mod tests {
             })?;
 
             Ok(resent == Resent::Added)
-        }
-
-        fn queue(&mut self, publish: &PublishBuilder<'_>) {
-            let stored = PublishRef::new(publish).unwrap();
-
-            self.store
-                .set(publish.pkid().unwrap(), EntryRef::Queued(stored))
-                .unwrap();
         }
     }
 
@@ -1175,7 +1149,7 @@ mod tests {
             resumed(0, 0)
         );
 
-        let ids: [_; 4] = std::array::from_fn(|_| session.reserve().unwrap());
+        let ids: [_; 3] = std::array::from_fn(|_| session.reserve().unwrap());
         session.publish(&qos1(ids[0], false)).unwrap();
         session.publish(&qos2(ids[1])).unwrap();
         session.publish(&qos2(ids[2])).unwrap();
@@ -1190,56 +1164,12 @@ mod tests {
         );
         assert_eq!(session.in_flight().unwrap(), 3);
 
-        session.queue(&qos1(ids[3], false));
         let clean = connect.clean_session();
         assert_eq!(
             session.connected(&clean, &connack(false)).unwrap(),
-            resumed(3, 1)
+            resumed(3, 0)
         );
-        // The one queued
-        assert_eq!(session.in_flight().unwrap(), 1);
-    }
-
-    #[test]
-    fn queued_packets_are_sent_last_without_dup() {
-        let connect = persistent("id");
-        let mut session = session();
-        session.connected(&connect, &connack(false)).unwrap();
-
-        let ids: [_; 3] = std::array::from_fn(|_| session.reserve().unwrap());
-        session.publish(&qos2(ids[2])).unwrap();
-        session.queue(&qos1(ids[1], false));
-        session.queue(&qos2(ids[0]));
-
-        let sent = |session: &mut AllocSession<MemoryStore>, count| {
-            session.reset().unwrap();
-            session.connected(&connect, &connack(true)).unwrap();
-
-            let mut sent = Vec::new();
-            while sent.len() < count
-                && session
-                    .resend(|packet| {
-                        let Resend::Publish(publish) = packet else {
-                            panic!("unexpected {packet:?}");
-                        };
-                        sent.push((publish.pkid().unwrap(), publish.publish_qos().dup()));
-                    })
-                    .unwrap()
-            {}
-
-            sent
-        };
-
-        // Lost before the last one is sent
-        assert_eq!(sent(&mut session, 2), [(ids[2], true), (ids[1], false)]);
-        assert_eq!(
-            sent(&mut session, 9),
-            [(ids[2], true), (ids[1], true), (ids[0], false)]
-        );
-        assert_eq!(
-            sent(&mut session, 9),
-            [(ids[2], true), (ids[1], true), (ids[0], true)]
-        );
+        assert_eq!(session.in_flight().unwrap(), 0);
     }
 
     #[test]

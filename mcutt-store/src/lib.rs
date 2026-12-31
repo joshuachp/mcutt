@@ -7,6 +7,7 @@
 //! - `MemoryStore`: keeps the packets in memory, they are lost when the application exits.
 //! - `SqliteStore`: also keeps the packets when the application restarts.
 //! - `HeaplessStore`: has a fixed size and never allocates, for the embedded client.
+//! - `FlashStore`, in the `mcutt-embedded` crate: keeps the packets on a NOR flash.
 //!
 //! It's the Session state of the Client: the PUBLISH and PUBREL packets sent, and the PUBLISH packets
 //! with QoS 2 received, that are not completely acknowledged.
@@ -33,7 +34,7 @@
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "conformance", feature = "sqlite"))]
 extern crate std;
 
 #[cfg(feature = "alloc")]
@@ -46,8 +47,9 @@ use mcutt_core::bytes::Error;
 use mcutt_packets::v3::Qos;
 use mcutt_packets::v3::publish::builder::{PublishBuilder, PublishQos};
 
-#[cfg(test)]
-mod conformance;
+#[cfg(any(test, feature = "conformance"))]
+#[doc(hidden)]
+pub mod conformance;
 #[cfg(feature = "heapless")]
 mod heapless;
 #[cfg(feature = "alloc")]
@@ -68,8 +70,14 @@ pub use self::sqlite::{SqliteError, SqliteStore};
 
 /// Stores the packets sent until they are acknowledged.
 ///
-/// The clients update it, the application only has to provide one. The methods are called while the
-/// connection is locked, so they should not block for long.
+/// The clients update it, the application only has to provide one. A PUBLISH is stored only when it's
+/// sent, so there are never more than the ones in flight.
+///
+/// The methods are called while the connection is locked, so they should not block for long. In the
+/// meantime the other operations of the client wait, and the async clients block the thread of the
+/// executor.
+///
+/// The message of a PUBLISH is only read to send it again on a new connection, see [`Store::get`].
 pub trait Store {
     /// Reserves an unused packet identifier, as [`EntryRef::Reserved`].
     ///
@@ -95,6 +103,10 @@ pub trait Store {
     /// It returns the value of the closure. The entry is borrowed, so the store doesn't have to copy
     /// it.
     ///
+    /// If it fails while the packets are sent again, the connection is closed. The packets must be sent
+    /// in order [MQTT-4.6.0-1], so it's the same for the next ones until the entry can be read, or it's
+    /// discarded by a clean session.
+    ///
     /// # Errors
     ///
     /// If the store failed.
@@ -111,16 +123,6 @@ pub trait Store {
     /// [`ErrorKind::PacketTooBig`](mcutt_core::bytes::ErrorKind::PacketTooBig) if the store has no space
     /// for the message. The entry is not changed.
     fn set(&mut self, pkid: NonZero<u16>, entry: EntryRef<'_>) -> Result<(), Error>;
-
-    /// Changes an [`EntryRef::Queued`] to an [`EntryRef::Publish`], moving it last in the order of
-    /// [`Store::unacked`].
-    ///
-    /// It's called before the PUBLISH is sent for the first time.
-    ///
-    /// # Errors
-    ///
-    /// If the entry is not queued, or the store failed.
-    fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error>;
 
     /// Removes an entry, the packet identifier can be reserved again.
     ///
@@ -143,7 +145,7 @@ pub trait Store {
         F: FnMut(EntryState) -> bool;
 
     /// Calls the closure with the identifiers of the PUBLISH and PUBREL packets not acknowledged, in
-    /// the order they were sent or [queued](EntryRef::Queued).
+    /// the order they were sent.
     ///
     /// It's the order to send them on a new connection [MQTT-4.6.0-1].
     ///
@@ -232,10 +234,6 @@ where
         (**self).set(pkid, entry)
     }
 
-    fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        (**self).mark_sent(pkid)
-    }
-
     fn remove(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
         (**self).remove(pkid)
     }
@@ -288,10 +286,6 @@ where
 pub enum EntryRef<'a> {
     /// Reserved by the application, no packet was sent.
     Reserved,
-    /// PUBLISH accepted while there was no connection, it was never sent.
-    ///
-    /// The clients only store a PUBLISH when it's sent, so it's in the stores of the previous versions.
-    Queued(PublishRef<'a>),
     /// PUBLISH sent and not acknowledged by a PUBACK or PUBREC.
     Publish(PublishRef<'a>),
     /// PUBREL sent and not acknowledged by a PUBCOMP.
@@ -311,7 +305,6 @@ impl EntryRef<'_> {
     pub fn state(&self) -> EntryState {
         match self {
             EntryRef::Reserved => EntryState::Reserved,
-            EntryRef::Queued(_) => EntryState::Queued,
             EntryRef::Publish(publish) => publish.qos.sent(),
             EntryRef::PubRel => EntryState::PubComp,
             EntryRef::Subscribe => EntryState::SubAck,
@@ -327,8 +320,6 @@ impl EntryRef<'_> {
 pub enum Entry {
     /// See [`EntryRef::Reserved`].
     Reserved,
-    /// See [`EntryRef::Queued`].
-    Queued(StoredPublish),
     /// See [`EntryRef::Publish`].
     Publish(StoredPublish),
     /// See [`EntryRef::PubRel`].
@@ -346,7 +337,6 @@ impl Entry {
     pub fn as_entry_ref(&self) -> EntryRef<'_> {
         match self {
             Entry::Reserved => EntryRef::Reserved,
-            Entry::Queued(publish) => EntryRef::Queued(publish.as_publish_ref()),
             Entry::Publish(publish) => EntryRef::Publish(publish.as_publish_ref()),
             Entry::PubRel => EntryRef::PubRel,
             Entry::Subscribe => EntryRef::Subscribe,
@@ -366,7 +356,6 @@ impl From<EntryRef<'_>> for Entry {
     fn from(entry: EntryRef<'_>) -> Self {
         match entry {
             EntryRef::Reserved => Entry::Reserved,
-            EntryRef::Queued(publish) => Entry::Queued(publish.into()),
             EntryRef::Publish(publish) => Entry::Publish(publish.into()),
             EntryRef::PubRel => Entry::PubRel,
             EntryRef::Subscribe => Entry::Subscribe,
@@ -381,8 +370,6 @@ impl From<EntryRef<'_>> for Entry {
 pub enum EntryState {
     /// The packet to be sent.
     Reserved,
-    /// A connection, for a PUBLISH that was never sent.
-    Queued,
     /// PUBACK, for a PUBLISH with QoS 1.
     PubAck,
     /// PUBREC, for a PUBLISH with QoS 2.
@@ -401,7 +388,7 @@ impl EntryState {
     pub fn is_unacked(self) -> bool {
         matches!(
             self,
-            EntryState::Queued | EntryState::PubAck | EntryState::PubRec | EntryState::PubComp
+            EntryState::PubAck | EntryState::PubRec | EntryState::PubComp
         )
     }
 }

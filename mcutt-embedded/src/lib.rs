@@ -165,10 +165,22 @@
 //! The [`Client`] is big, it can be stored in a `static` with a crate like `static_cell` to not use
 //! the stack of the task.
 //!
+//! # Persistence
+//!
+//! With the [`HeaplessStore`] the packets not acknowledged are lost on a restart. The `FlashStore` keeps them on
+//! a NOR flash, with the `flash` feature. Without a [clean session](ClientBuilder::clean_session), the new client
+//! sends all of them again when it connects, before any other packet.
+//!
+//! A PUBLISH is stored only when it's sent, so only the ones in flight are. While it waits for a connection, or since
+//! there are too many in flight, it's lost on a restart and [`Sender::publish`] doesn't return.
+//!
+//! The operations of the flash block the executor, see the documentation of the `FlashStore`.
+//!
 //! # Feature flags
 //!
 //! - `embassy-net`: Enables the `TcpConnector`, for the TCP sockets of embassy-net.
 //! - `embedded-tls`: Enables the `TlsConnector`, for TLS over the `TcpConnector`.
+//! - `flash`: Enables the `FlashStore`, on the flashes that implement [embedded-storage](https://docs.rs/embedded-storage).
 //! - `log`: Logs with [log](https://docs.rs/log).
 //! - `defmt`: Logs with [defmt](https://docs.rs/defmt), and implements its `Format` for the types. It
 //!   also enables the one of embassy-net and embedded-tls, if they are used.
@@ -213,6 +225,8 @@ use self::shared::{Output, OutputMutex, Shared, Time, Turn, with_timeout};
 
 pub use self::builder::ClientBuilder;
 pub use self::error::{ConnectError, Error};
+#[cfg(feature = "flash")]
+pub use self::flash::{FlashError, FlashStore, flash_buffer_size};
 #[cfg(feature = "embassy-net")]
 pub use self::net::{TcpConnector, TcpError, TcpReader, TcpWriter};
 #[cfg(feature = "embedded-tls")]
@@ -223,6 +237,8 @@ pub use embassy_net;
 pub use embassy_sync;
 pub use embassy_time;
 pub use embedded_io_async;
+#[cfg(feature = "flash")]
+pub use embedded_storage;
 #[cfg(feature = "embedded-tls")]
 pub use embedded_tls;
 pub use mcutt_core;
@@ -236,6 +252,8 @@ pub use mcutt_store::HeaplessStore;
 
 mod builder;
 mod error;
+#[cfg(feature = "flash")]
+mod flash;
 mod macros;
 #[cfg(feature = "embassy-net")]
 mod net;
@@ -412,7 +430,7 @@ where
 {
     store.unacked(|pkid| {
         store.get(pkid, |entry| match entry {
-            Some(EntryRef::Queued(publish) | EntryRef::Publish(publish)) => {
+            Some(EntryRef::Publish(publish)) => {
                 options.check_send_size::<Publish, _>(&publish.builder(pkid, true))
             }
             _ => Ok(()),

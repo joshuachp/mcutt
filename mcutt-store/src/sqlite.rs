@@ -14,12 +14,14 @@ use crate::pkid_set::PkidSet;
 use crate::{EntryRef, EntryState, PublishRef, Store, StoredQos};
 
 /// Changes to the schema, the `user_version` of the database is how many were applied.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_queued.sql"),
+];
 /// Current version of the schema.
 const VERSION: i64 = MIGRATIONS.len() as i64;
 
 // Values of the `kind` column
-const KIND_QUEUED: u8 = 0;
 const KIND_PUBLISH: u8 = 1;
 const KIND_PUBREL: u8 = 2;
 
@@ -91,6 +93,9 @@ struct Slot {
 /// The database belongs to a single store. It's locked until the store is dropped, so it can't be
 /// used by another one or read by other processes in the meantime. Use a different file for each
 /// client.
+///
+/// The operations are not async. With a slow disk they block the thread of the runtime, and the other tasks
+/// that use the same client.
 ///
 /// # Durability
 ///
@@ -309,7 +314,6 @@ fn load_packets(tx: &Transaction<'_>) -> Result<Vec<(NonZero<u16>, Slot)>, Sqlit
 
     while let Some(row) = rows.next()? {
         let state = match (row.get(2)?, row.get::<_, Option<u8>>(3)?) {
-            (KIND_QUEUED, Some(1 | 2)) => EntryState::Queued,
             (KIND_PUBLISH, Some(1)) => EntryState::PubAck,
             (KIND_PUBLISH, Some(2)) => EntryState::PubRec,
             (KIND_PUBREL, None) => EntryState::PubComp,
@@ -376,9 +380,6 @@ impl Store for SqliteStore {
         let entry = match self.slots.get(&pkid).map(|slot| slot.state) {
             None => None,
             Some(EntryState::Reserved) => Some(EntryRef::Reserved),
-            Some(EntryState::Queued) => {
-                return self.read_publish(pkid, |publish| f(Some(EntryRef::Queued(publish))));
-            }
             Some(EntryState::PubAck | EntryState::PubRec) => {
                 return self.read_publish(pkid, |publish| f(Some(EntryRef::Publish(publish))));
             }
@@ -398,9 +399,6 @@ impl Store for SqliteStore {
         let seq = self.next_seq;
 
         match entry {
-            EntryRef::Queued(publish) => {
-                self.write(pkid, seq, KIND_QUEUED, Some(publish)).map(drop)
-            }
             EntryRef::Publish(publish) => {
                 self.write(pkid, seq, KIND_PUBLISH, Some(publish)).map(drop)
             }
@@ -411,34 +409,6 @@ impl Store for SqliteStore {
         .map_err(failed("couldn't write a packet"))?;
 
         self.update_slot(pkid, entry.state());
-
-        Ok(())
-    }
-
-    fn mark_sent(&mut self, pkid: NonZero<u16>) -> Result<(), Error> {
-        if self.state(pkid)? != Some(EntryState::Queued) {
-            return Err(Error::new(ErrorKind::Invalid, "PUBLISH not queued"));
-        }
-
-        // Without reading the message. It's not returned by the UPDATE, since reading a single row
-        // would ignore the errors of the commit
-        let qos: u8 = self
-            .conn
-            .prepare_cached("SELECT qos FROM packets WHERE pkid = ?1")
-            .and_then(|mut statement| statement.query_row([pkid.get()], |row| row.get(0)))
-            .map_err(failed("couldn't read a packet"))?;
-
-        self.execute(
-            "UPDATE packets SET kind = ?2, seq = ?3 WHERE pkid = ?1",
-            params![pkid.get(), KIND_PUBLISH, self.next_seq],
-        )
-        .map_err(failed("couldn't mark a packet as sent"))?;
-
-        let state = match qos {
-            1 => EntryState::PubAck,
-            _ => EntryState::PubRec,
-        };
-        self.update_slot(pkid, state);
 
         Ok(())
     }
@@ -611,11 +581,11 @@ mod tests {
         let mut store = SqliteStore::open(&path).unwrap();
 
         let entries = [
-            Entry::Queued(publish(StoredQos::AtLeastOnce, false, b"queued")),
+            Entry::Publish(publish(StoredQos::AtLeastOnce, false, b"first")),
             Entry::PubRel,
             Entry::Publish(publish(StoredQos::ExactlyOnce, true, b"")),
             Entry::Publish(publish(StoredQos::AtLeastOnce, false, b"\0\xff")),
-            Entry::Queued(publish(StoredQos::ExactlyOnce, true, b"queued")),
+            Entry::Publish(publish(StoredQos::ExactlyOnce, true, b"last")),
         ];
         let mut stored: Vec<_> = entries
             .into_iter()
@@ -670,11 +640,12 @@ mod tests {
         let mut store = SqliteStore::open(&path).unwrap();
 
         let pkids: [_; 5] = core::array::from_fn(|_| store.reserve().unwrap());
+        let sent = Entry::Publish(publish(StoredQos::ExactlyOnce, false, b"payload"));
         for pkid in pkids {
-            let queued = Entry::Queued(publish(StoredQos::ExactlyOnce, false, b"payload"));
-            store.set(pkid, queued.as_entry_ref()).unwrap();
+            store.set(pkid, sent.as_entry_ref()).unwrap();
         }
-        store.mark_sent(pkids[0]).unwrap();
+        // Moved last
+        store.set(pkids[0], sent.as_entry_ref()).unwrap();
         store.remove(pkids[1]).unwrap();
         store.set(pkids[2], EntryRef::Reserved).unwrap();
         store.set(pkids[3], EntryRef::PubRel).unwrap();
@@ -756,6 +727,46 @@ mod tests {
         assert_eq!(synchronous(&store), 2);
     }
 
+    /// The version 0.3.0 stored the messages while there was no connection.
+    #[test]
+    fn queued_packets_are_migrated() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO packets (pkid, seq, kind, qos, retain, topic, payload) VALUES
+                (3, 0, 1, 1, 0, 'a/è', x'00'),
+                (1, 1, 2, NULL, NULL, NULL, NULL),
+                (4, 2, 0, 2, 1, 'a/è', x'01'),
+                (2, 3, 0, 1, 0, 'a/è', x'02');",
+        )
+        .unwrap();
+
+        let store = SqliteStore::from_connection(conn).unwrap();
+
+        let expected = [
+            (
+                3,
+                Entry::Publish(publish(StoredQos::AtLeastOnce, false, b"\0")),
+            ),
+            (1, Entry::PubRel),
+            (
+                4,
+                Entry::Publish(publish(StoredQos::ExactlyOnce, true, b"\x01")),
+            ),
+            (
+                2,
+                Entry::Publish(publish(StoredQos::AtLeastOnce, false, b"\x02")),
+            ),
+        ]
+        .map(|(pkid, entry)| (NonZero::new(pkid).unwrap(), entry));
+
+        assert_eq!(unacked(&store), expected.each_ref().map(|(pkid, _)| *pkid));
+        for (pkid, sent) in &expected {
+            assert_eq!(entry(&store, *pkid).as_ref(), Some(sent));
+        }
+    }
+
     #[test]
     fn unsupported_version() {
         for version in [-1, 1000] {
@@ -771,11 +782,11 @@ mod tests {
     fn failed_writes_change_nothing() {
         let mut store =
             SqliteStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
-        let queued = Entry::Queued(publish(StoredQos::AtLeastOnce, false, b"payload"));
+        let sent = Entry::Publish(publish(StoredQos::AtLeastOnce, false, b"payload"));
 
         let [first, second, reserved] = core::array::from_fn(|_| store.reserve().unwrap());
-        store.set(first, queued.as_entry_ref()).unwrap();
-        store.set(second, queued.as_entry_ref()).unwrap();
+        store.set(first, sent.as_entry_ref()).unwrap();
+        store.set(second, sent.as_entry_ref()).unwrap();
         store.insert_received(first).unwrap();
         store.set_session(Some("id")).unwrap();
 
@@ -784,8 +795,7 @@ mod tests {
         for res in [
             store.set(first, EntryRef::PubRel),
             store.set(first, EntryRef::Reserved),
-            store.set(reserved, queued.as_entry_ref()),
-            store.mark_sent(first),
+            store.set(reserved, sent.as_entry_ref()),
             store.remove(first),
             store.retain(|_| false),
             store.insert_received(second),
@@ -799,7 +809,7 @@ mod tests {
         }
 
         assert_eq!(unacked(&store), [first, second]);
-        assert_eq!(entry(&store, first).as_ref(), Some(&queued));
+        assert_eq!(entry(&store, first).as_ref(), Some(&sent));
         assert_eq!(store.state(reserved).unwrap(), Some(EntryState::Reserved));
         assert!(store.is_received(first).unwrap());
         assert!(!store.is_received(second).unwrap());
@@ -811,11 +821,11 @@ mod tests {
     fn failed_commits_change_nothing() {
         let mut store =
             SqliteStore::from_connection(Connection::open_in_memory().unwrap()).unwrap();
-        let queued = Entry::Queued(publish(StoredQos::AtLeastOnce, false, b"payload"));
+        let sent = Entry::Publish(publish(StoredQos::AtLeastOnce, false, b"payload"));
 
         let [first, second] = core::array::from_fn(|_| store.reserve().unwrap());
-        store.set(first, queued.as_entry_ref()).unwrap();
-        store.set(second, queued.as_entry_ref()).unwrap();
+        store.set(first, sent.as_entry_ref()).unwrap();
+        store.set(second, sent.as_entry_ref()).unwrap();
 
         // The deferred foreign key is checked by the commit
         store
@@ -833,15 +843,11 @@ mod tests {
             )
             .unwrap();
 
-        for res in [
-            store.mark_sent(first),
-            store.remove(first),
-            store.retain(|_| false),
-        ] {
+        for res in [store.remove(first), store.retain(|_| false)] {
             assert_eq!(res.unwrap_err().kind(), ErrorKind::Store);
         }
 
         assert_eq!(unacked(&store), [first, second]);
-        assert_eq!(entry(&store, first).as_ref(), Some(&queued));
+        assert_eq!(entry(&store, first).as_ref(), Some(&sent));
     }
 }
