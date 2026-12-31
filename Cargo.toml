@@ -45,6 +45,7 @@ eyre = "0.6.12"
 heapless = "0.9.1"
 insta = "1.46.1"
 log = "0.4.29"
+loom = "0.7.2"
 mcutt-core = { version = "0.3.0", path = "mcutt-core", default-features = false }
 mcutt-packets = { version = "0.3.0", path = "mcutt-packets", default-features = false }
 mcutt-session = { version = "0.3.0", path = "mcutt-session" }
