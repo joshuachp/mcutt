@@ -11,12 +11,18 @@ set: [errexit, nounset, pipefail]
 vars:
   MAIN_CRATE: "mcutt"
   MSRV: 1.95
+  # Crates to check without the default features on the targets without the std
+  NO_STD_CRATES: "mcutt-core mcutt-session mcutt"
+  # Crates to check with all the combinations of features, none of them can enable the std
+  NO_STD_POWERSET_CRATES: "mcutt-embedded"
 
 env:
   IS_CRATE:
     sh: test -f ./Cargo.toml && echo true || echo false
   IS_LIBRARY: true
   IS_NO_STD: true
+  RUN_MIRI: true
+  RUN_LOOM: true
   IS_TEMPLATE: false
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
@@ -177,24 +183,28 @@ tasks:
 
   cargo-no-std:
     if: '[[ "$IS_NO_STD" = "true" ]]'
-    desc: "Check that the crate builds on targets without the std"
+    desc: "Check that the crates build on targets without the std"
+    vars:
+      TARGETS: "aarch64-unknown-none thumbv7em-none-eabi"
     cmds:
-      - for:
-          - aarch64-unknown-none
-          - thumbv7em-none-eabi
+      - cmd: rustup target add {{ .TARGETS }}
+      - for: { var: TARGETS }
         cmd: |
-          cargo hack check --target {{.ITEM}} -p mcutt-embedded --feature-powerset
-          cargo check --target {{.ITEM}} -p mcutt-core -p mcutt-session --no-default-features
-          cargo check --target {{.ITEM}} -p mcutt --no-default-features
+          for crate in {{ .NO_STD_CRATES }}; do
+            cargo check --locked --no-default-features --target '{{ .ITEM }}' -p "$crate"
+          done
+          for crate in {{ .NO_STD_POWERSET_CRATES }}; do
+            cargo hack check --locked --feature-powerset --target '{{ .ITEM }}' -p "$crate"
+          done
 
   cargo-miri:
-    if: '[[ "$IS_CRATE" = "true" ]]'
-    desc: "Check the unsafe code of the buffer with Miri"
+    if: '[[ "$RUN_MIRI" = "true" ]]'
+    desc: "Check the unsafe code with Miri"
     cmd: ./scripts/ci/miri.sh
 
   cargo-loom:
-    if: '[[ "$IS_CRATE" = "true" ]]'
-    desc: "Check the orders of the threads that use the buffer with loom"
+    if: '[[ "$RUN_LOOM" = "true" ]]'
+    desc: "Check the orders of the threads with loom"
     cmd: ./scripts/ci/loom.sh
 
   cargo-minimal-versions:

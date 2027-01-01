@@ -1,10 +1,12 @@
 [profile.default]
-# The timeout of a test can't stop an async one that blocks its thread
+# Terminate a test that hangs, even an async one that blocks its thread
 slow-timeout = { period = "30s", terminate-after = 2 }
 
 [profile.ci]
 global-timeout = "10m"
 retries = 3
+# A test that passes only after a retry is a failure, the retries only tell it from a broken one
+flaky-result = "fail"
 fail-fast = false
 
 [profile.ci.junit]

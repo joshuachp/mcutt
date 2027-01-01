@@ -13,6 +13,7 @@ changelog_update = false
 repo_url = "https://github.com/joshuachp/mcutt"
 semver_check = true
 
+# Only the main crate has a tag, a release and a changelog, they are for the whole repository
 [[package]]
 name = "mcutt"
 git_release_name = "v{{ version }}"
@@ -21,55 +22,46 @@ git_tag_enable = true
 git_release_enable = true
 changelog_update = true
 changelog_path = "./CHANGELOG.md"
+# All the other published crates
+changelog_include = [
+  "mcutt-core",
+  "mcutt-embedded",
+  "mcutt-packets",
+  "mcutt-session",
+  "mcutt-store",
+  "mcutt-sync",
+  "mcutt-tokio",
+]
+version_group = "mcutt"
 
+# The other published crates, don't enable the tag, the release or the changelog here
 [[package]]
 name = "mcutt-core"
-git_tag_name = "mcutt-core-v{{ version }}"
-git_tag_enable = true
-changelog_update = true
-changelog_path = "./mcutt-core/CHANGELOG.md"
+version_group = "mcutt"
 
 [[package]]
 name = "mcutt-embedded"
-git_tag_name = "mcutt-embedded-v{{ version }}"
-git_tag_enable = true
-changelog_update = true
-changelog_path = "./mcutt-embedded/CHANGELOG.md"
+version_group = "mcutt"
 
 [[package]]
 name = "mcutt-packets"
-git_tag_name = "mcutt-packets-v{{ version }}"
-git_tag_enable = true
-changelog_update = true
-changelog_path = "./mcutt-packets/CHANGELOG.md"
+version_group = "mcutt"
 
 [[package]]
 name = "mcutt-session"
-git_tag_name = "mcutt-session-v{{ version }}"
-git_tag_enable = true
-changelog_update = true
-changelog_path = "./mcutt-session/CHANGELOG.md"
+version_group = "mcutt"
 
 [[package]]
 name = "mcutt-store"
-git_tag_name = "mcutt-store-v{{ version }}"
-git_tag_enable = true
-changelog_update = true
-changelog_path = "./mcutt-store/CHANGELOG.md"
+version_group = "mcutt"
 
 [[package]]
 name = "mcutt-sync"
-git_tag_name = "mcutt-sync-v{{ version }}"
-git_tag_enable = true
-changelog_update = true
-changelog_path = "./mcutt-sync/CHANGELOG.md"
+version_group = "mcutt"
 
 [[package]]
 name = "mcutt-tokio"
-git_tag_name = "mcutt-tokio-v{{ version }}"
-git_tag_enable = true
-changelog_update = true
-changelog_path = "./mcutt-tokio/CHANGELOG.md"
+version_group = "mcutt"
 
 [changelog]
 trim = false

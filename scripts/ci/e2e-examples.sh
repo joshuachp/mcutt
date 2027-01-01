@@ -88,7 +88,7 @@ check_log() {
     fi
 }
 
-"$(dirname "${BASH_SOURCE[0]}")/start-broker.sh"
+./scripts/ci/start-broker.sh
 
 cargo build --locked -p mcutt --features rustls,sync,tokio --examples
 

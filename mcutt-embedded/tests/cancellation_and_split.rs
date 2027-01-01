@@ -8,7 +8,7 @@ use mcutt_embedded::mcutt_packets::v3::packet::Packet;
 use mcutt_embedded::mcutt_packets::v3::publish::builder::PublishBuilder;
 use mcutt_embedded::mcutt_packets::v3::subscribe::builder::SubscribeFilter;
 use mcutt_embedded::mcutt_packets::v3::subscribe::topic::RequestedQos;
-use mcutt_embedded::{Receiver, Sender};
+use mcutt_embedded::{Error, Receiver, Sender};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use tokio::time::timeout;
@@ -58,6 +58,33 @@ async fn read_buffer(peer: &mut AsyncPeer) -> RawPacket {
         let packet = peer.expect_packet("after the buffer").await;
         if packet.header & 0xF0 != 0x30 || packet.clone().publish().topic != b"fill" {
             return packet;
+        }
+    }
+}
+
+/// Sends PUBREL packets until the client stops receiving them, returning how many were sent and received.
+///
+/// The number depends on the bytes that the system accepts, so it's not limited. But the client must stop, or
+/// this never ends.
+async fn send_until_stopped(
+    peer: &mut AsyncPeer,
+    reader: &mut impl Receiver<Error = Error>,
+    batch: &[u8],
+) -> (usize, usize) {
+    let (mut sent, mut received) = (0, 0);
+
+    loop {
+        peer.send(batch).await;
+        sent += batch.len() / 4;
+        // For the timeout of the test
+        tokio::task::yield_now().await;
+
+        while received < sent {
+            let Ok(pkt) = timeout(SHORT, reader.recv()).await else {
+                return (sent, received);
+            };
+            assert!(matches!(pkt.unwrap(), Packet::PubRel(_)));
+            received += 1;
         }
     }
 }
@@ -236,32 +263,23 @@ async fn recv_waits_when_too_many_responses_are_not_written() {
     // The PUBCOMP packets are stored after it
     fill_buffer(&writer).await;
 
-    // Responses that can be stored, and the other ones that could fit in the buffer
     const LIMIT: usize = 16;
-    const FITTING: usize = FREE / 4;
-    const TOTAL: usize = 10 * LIMIT;
-    peer.send(&pubrel(7).repeat(TOTAL)).await;
+    const BATCH: usize = 10 * LIMIT;
+    let batch = pubrel(7).repeat(BATCH);
 
-    let mut received = 0;
-    while let Ok(pkt) = timeout(SHORT, reader.recv()).await {
-        assert!(matches!(pkt.unwrap(), Packet::PubRel(_)));
-        received += 1;
-    }
-    assert!(
-        (LIMIT..=LIMIT + FITTING).contains(&received),
-        "received {received} packets"
-    );
+    let (sent, received) = send_until_stopped(&mut peer, &mut reader, &batch).await;
+    assert!(received >= LIMIT, "received {received} packets");
 
     // It continues after the peer reads
     let recv = tokio::spawn(async move {
-        for _ in received..TOTAL {
+        for _ in received..sent {
             reader.recv().await.unwrap();
         }
         // The last responses could still have to be written
         assert!(matches!(reader.recv().await.unwrap(), Packet::PingResp(_)));
     });
     assert_eq!(read_buffer(&mut peer).await.header, 0x70);
-    for _ in 1..TOTAL {
+    for _ in 1..sent {
         assert_eq!(peer.expect_packet("PUBCOMP").await.header, 0x70);
     }
     peer.send(&pingresp()).await;

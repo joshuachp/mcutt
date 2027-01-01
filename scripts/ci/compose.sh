@@ -2,7 +2,7 @@
 
 # Runs the compose of the MQTT broker with podman, or docker. This file must be sourced.
 
-broker_compose="$(dirname "${BASH_SOURCE[0]}")/../../assets/broker/docker-compose.yaml"
+broker_compose="./assets/broker/docker-compose.yaml"
 
 # `podman compose` needs an external provider, and both could need a running service. Check that a
 # command works instead of only checking that the engine is installed.

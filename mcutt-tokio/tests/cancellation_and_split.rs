@@ -62,10 +62,10 @@ async fn small_buffer_client() -> (AsyncBroker, Client, AsyncPeer) {
     client_with(options).await
 }
 
-/// Free space that could be left by [`fill_buffer`], at the end of the buffer and before the first packet.
-const FREE: usize = 2 * 1100;
-
 /// Fills the buffer of [`small_buffer_client`], after a packet of [`BIG`] bytes that can't be written.
+///
+/// The system can accept more bytes later even if the peer never reads, for example on macOS. So the free
+/// space is not known, a test can only expect that it's a lot less than [`BIG`].
 async fn fill_buffer(writer: &WriterHalf) {
     cancel_big_publish(writer).await;
 
@@ -84,9 +84,36 @@ async fn read_buffer(peer: &mut AsyncPeer) -> RawPacket {
     assert_big(peer.next_packet(BIG_WAIT).await);
 
     loop {
-        let packet = peer.expect_packet("after the buffer").await;
+        let packet = peer.next_packet(BIG_WAIT).await.expect("after the buffer");
         if packet.header & 0xF0 != 0x30 || packet.clone().publish().topic != b"fill" {
             return packet;
+        }
+    }
+}
+
+/// Sends PUBREL packets until the client stops receiving them, returning how many were sent and received.
+///
+/// The number depends on the bytes that the system accepts, so it's not limited. But the client must stop, or
+/// this never ends.
+async fn send_until_stopped(
+    peer: &mut AsyncPeer,
+    reader: &mut impl Receiver,
+    batch: &[u8],
+) -> (usize, usize) {
+    let (mut sent, mut received) = (0, 0);
+
+    loop {
+        peer.send(batch).await;
+        sent += batch.len() / 4;
+        // For the timeout of the test
+        tokio::task::yield_now().await;
+
+        while received < sent {
+            let Ok(pkt) = timeout(SHORT, reader.recv()).await else {
+                return (sent, received);
+            };
+            assert!(matches!(pkt.unwrap(), Packet::PubRel(_)));
+            received += 1;
         }
     }
 }
@@ -202,10 +229,12 @@ async fn cancelled_publish_can_be_retried_with_the_same_pkid() {
     fill_buffer(&writer).await;
 
     let pkid = writer.reserve_pkid().unwrap();
-    let publish = PublishBuilder::new("a/b", &[0x42; FREE]).qos(qos1(pkid));
+    let payload = vec![0x42; BIG / 2];
+    let publish = PublishBuilder::new("a/b", &payload).qos(qos1(pkid));
     assert!(timeout(SHORT, writer.publish(publish)).await.is_err());
 
     let retry = tokio::spawn(async move {
+        let publish = PublishBuilder::new("a/b", &payload).qos(qos1(pkid));
         // It was not sent
         writer.publish(publish).await.unwrap();
         // Already sent
@@ -283,31 +312,22 @@ async fn recv_waits_when_too_many_responses_are_not_written() {
     fill_buffer(&writer).await;
 
     const LIMIT: usize = 16 * 1024;
-    /// Packets already in the read buffer when the limit is reached.
-    const BUFFERED: usize = BUFFER / 4;
-    const TOTAL: usize = LIMIT + 3 * BUFFERED;
-    peer.send(&pubrel(7).repeat(TOTAL)).await;
+    const BATCH: usize = LIMIT + BUFFER;
+    let batch = pubrel(7).repeat(BATCH);
 
-    let mut received = 0;
-    while let Ok(pkt) = timeout(SHORT, reader.recv()).await {
-        assert!(matches!(pkt.unwrap(), Packet::PubRel(_)));
-        received += 1;
-    }
-    assert!(
-        (LIMIT..=LIMIT + BUFFERED + FREE / 4).contains(&received),
-        "received {received} packets"
-    );
+    let (sent, received) = send_until_stopped(&mut peer, &mut reader, &batch).await;
+    assert!(received >= LIMIT, "received {received} packets");
 
     // It continues after the peer reads
     let recv = tokio::spawn(async move {
-        for _ in received..TOTAL {
+        for _ in received..sent {
             reader.recv().await.unwrap();
         }
         // The last responses still have to be written
         reader.recv().await.map(drop)
     });
     assert_eq!(read_buffer(&mut peer).await.header, 0x70);
-    for _ in 1..TOTAL {
+    for _ in 1..sent {
         assert_eq!(peer.expect_packet("PUBCOMP").await.header, 0x70);
     }
     peer.shutdown();
@@ -320,47 +340,33 @@ async fn recv_waits_when_too_many_responses_are_not_written() {
 #[tokio::test]
 async fn buffered_packets_wait_for_the_responses() {
     const LIMIT: usize = 16 * 1024;
-    const TOTAL: u16 = 50_000;
+    const BATCH: usize = 50_000;
+    let pkids = || (1..=u16::MAX).take(BATCH);
+    let batch: Vec<_> = pkids().flat_map(pubrel).collect();
 
-    // All the packets fit in the read buffer
+    // All the packets of a batch fit in the read buffer
     let options = Options::new()
         .max_send_size(BIG + 100)
         .send_buffer(SendBuffer::MIN);
     let (_broker, client, mut peer) = client_with(options).await;
     let (mut reader, writer) = client.split();
     fill_buffer(&writer).await;
-    peer.send(&(1..=TOTAL).flat_map(pubrel).collect::<Vec<_>>())
-        .await;
 
-    let mut received = 0;
-    while let Ok(pkt) = timeout(SHORT, reader.recv()).await {
-        assert!(matches!(pkt.unwrap(), Packet::PubRel(_)));
-        received += 1;
-    }
-
-    // macOS can accept more bytes for a while even if the peer never reads, and other responses
-    // fit in the buffer
-    let system = if cfg!(target_vendor = "apple") {
-        LIMIT
-    } else {
-        0
-    };
-    assert!(
-        (LIMIT..=LIMIT + FREE / 4 + system).contains(&received),
-        "received {received} packets"
-    );
+    let (sent, received) = send_until_stopped(&mut peer, &mut reader, &batch).await;
+    assert!(received >= LIMIT, "received {received} packets");
 
     let recv = tokio::spawn(async move {
-        for _ in received..usize::from(TOTAL) {
+        for _ in received..sent {
             reader.recv().await.unwrap();
         }
         // The last responses still have to be written
         reader.recv().await.map(drop)
     });
-    let first = read_buffer(&mut peer).await;
-    assert_eq!((first.header, first.pkid()), (0x70, 1));
     // Nothing was lost by dropping the future
-    for pkid in 2..=TOTAL {
+    let mut expected = pkids().cycle().take(sent);
+    let first = read_buffer(&mut peer).await;
+    assert_eq!((first.header, Some(first.pkid())), (0x70, expected.next()));
+    for pkid in expected {
         let packet = peer.expect_packet("PUBCOMP").await;
         assert_eq!((packet.header, packet.pkid()), (0x70, pkid));
     }
@@ -705,6 +711,8 @@ async fn queue_is_limited() {
     /// Size of the buffer.
     const LIMIT: usize = 256 * 1024;
     const SIZE: usize = 16 * 1024;
+    /// A lot more than the buffer and the ones of the system.
+    const DROPPED: usize = 100 * LIMIT / SIZE;
 
     let options = Options::new()
         .max_send_size(LIMIT / 2)
@@ -714,9 +722,10 @@ async fn queue_is_limited() {
     let fill = fill_socket(&writer).await;
 
     let payload = vec![0x42; SIZE];
-    for _ in 0..10 * LIMIT / SIZE {
+    for _ in 0..DROPPED {
         let publish = writer.publish(PublishBuilder::new("dropped", &payload));
-        assert!(poll_once(publish).await.is_none());
+        // The system could still accept some of them
+        let _ = poll_once(publish).await;
     }
 
     let last = tokio::spawn(async move {
@@ -730,9 +739,9 @@ async fn queue_is_limited() {
     while peer.expect_packet("PUBLISH").await.publish().topic != b"last" {
         received += 1;
     }
-    // The packet of `fill_socket` is in the buffer too
+    // The ones accepted by the system are not in the buffer, so they could be more than its size
     assert!(
-        (1..=LIMIT / SIZE).contains(&received),
+        (1..DROPPED).contains(&received),
         "received {received} packets"
     );
     last.await.unwrap();
