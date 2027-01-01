@@ -17,11 +17,10 @@ fi
 #
 # It is not stopped at the end, see e2e-post.sh to get the logs
 
-# shellcheck source=scripts/ci/compose.sh
-source "$(dirname "${BASH_SOURCE[0]}")/compose.sh"
+source ./scripts/ci/compose.sh
 
 # Create a certificate authority only for the broker, it's trusted only by the tests
-certs="$(dirname "${BASH_SOURCE[0]}")/../../assets/broker/certs"
+certs="./assets/broker/certs"
 
 if [[ ! -f $certs/ca.crt || ! -f $certs/server.crt || ! -f $certs/server.key ||
     ! -f $certs/client.crt || ! -f $certs/client.key ]]; then

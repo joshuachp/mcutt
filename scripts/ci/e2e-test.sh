@@ -14,6 +14,6 @@ fi
 #
 # The broker is not stopped at the end, see e2e-post.sh to get the logs
 
-"$(dirname "${BASH_SOURCE[0]}")/start-broker.sh"
+./scripts/ci/start-broker.sh
 
 cargo nextest run --locked -p e2e --run-ignored only
