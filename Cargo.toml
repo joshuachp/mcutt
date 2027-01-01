@@ -26,7 +26,7 @@ license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/joshuachp/mcutt"
 rust-version = "1.95"
-version = "0.4.0"
+version = "0.4.1"
 
 [workspace.dependencies]
 bitflags = "2.10.0"
@@ -48,12 +48,12 @@ heapless = "0.9.1"
 insta = "1.46.1"
 log = "0.4.29"
 loom = "0.7.2"
-mcutt-core = { version = "0.4.0", path = "mcutt-core", default-features = false }
-mcutt-packets = { version = "0.4.0", path = "mcutt-packets", default-features = false }
-mcutt-session = { version = "0.4.0", path = "mcutt-session" }
-mcutt-store = { version = "0.4.0", path = "mcutt-store" }
-mcutt-sync = { version = "0.4.0", path = "mcutt-sync", default-features = false }
-mcutt-tokio = { version = "0.4.0", path = "mcutt-tokio", default-features = false }
+mcutt-core = { version = "0.4.1", path = "mcutt-core", default-features = false }
+mcutt-packets = { version = "0.4.1", path = "mcutt-packets", default-features = false }
+mcutt-session = { version = "0.4.1", path = "mcutt-session" }
+mcutt-store = { version = "0.4.1", path = "mcutt-store" }
+mcutt-sync = { version = "0.4.1", path = "mcutt-sync", default-features = false }
+mcutt-tokio = { version = "0.4.1", path = "mcutt-tokio", default-features = false }
 memchr = { version = "2.7.6", default-features = false }
 mio = "1.1.1"
 nix = "0.32.0"
